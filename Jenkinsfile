@@ -87,10 +87,38 @@ pipeline {
 
                     cp -a apps/web/dist .release/apps/web/
 
+                    find .release -type d -name '__pycache__' -prune -exec rm -rf {} +
+                    find .release -type f -name '*.pyc' -delete
+
                     tar -C .release -czf "${PACKAGE}" .
 
                     echo "Package: ${PACKAGE}"
                     tar -tzf "${PACKAGE}"
+                '''
+            }
+        }
+
+        stage('Transfer Test Release') {
+            steps {
+                sh '''
+                    set -eu
+
+                    COMMIT_SHA="$(git rev-parse --short=12 HEAD)"
+                    PACKAGE="lingaasys360-${COMMIT_SHA}.tar.gz"
+                    REMOTE="/opt/lingaasys360/releases/${PACKAGE}"
+                    KEY="/var/lib/jenkins/.ssh/lingaasys360_test_deploy"
+
+                    echo "===== TRANSFER TEST RELEASE ====="
+                    echo "Package: ${PACKAGE}"
+                    echo "Target: 172.16.50.93"
+
+                    test -f "${PACKAGE}"
+
+                    scp                       -i "${KEY}"                       -o BatchMode=yes                       -o StrictHostKeyChecking=yes                       "${PACKAGE}"                       "administrator@172.16.50.93:${REMOTE}"
+
+                    ssh                       -i "${KEY}"                       -o BatchMode=yes                       -o StrictHostKeyChecking=yes                       administrator@172.16.50.93                       "test -s '${REMOTE}' && ls -lh '${REMOTE}'"
+
+                    echo "Transfer verified successfully."
                 '''
             }
         }
