@@ -51,6 +51,19 @@ pipeline {
                 sh '.jenkins-venv/bin/pytest apps/api/tests'
             }
         }
+
+        stage('Build Test Frontend') {
+            environment {
+                VITE_API_BASE_URL = 'http://172.16.50.93/api/v1'
+            }
+            steps {
+                sh '''
+                    echo "===== BUILD TEST FRONTEND ====="
+                    echo "Target API: ${VITE_API_BASE_URL}"
+                    npm run build
+                '''
+            }
+        }
     }
 
     post {
