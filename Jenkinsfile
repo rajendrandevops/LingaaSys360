@@ -42,7 +42,33 @@ pipeline {
 
         stage('Backend Ruff') {
             steps {
-                sh '.jenkins-venv/bin/ruff check apps/api'
+                sh '''
+                    echo "===== JENKINS RUFF DIAGNOSTICS ====="
+
+                    echo "Git commit:"
+                    git rev-parse HEAD
+
+                    echo "Git status:"
+                    git status --short
+
+                    echo "Ruff version:"
+                    .jenkins-venv/bin/ruff --version
+
+                    echo "Working env.py hash:"
+                    git hash-object apps/api/migrations/env.py
+
+                    echo "Committed env.py hash:"
+                    git rev-parse HEAD:apps/api/migrations/env.py
+
+                    echo "Ruff environment:"
+                    env | grep -i '^RUFF' || echo "No RUFF environment variables"
+
+                    echo "Ruff project settings:"
+                    .jenkins-venv/bin/ruff check apps/api/migrations/env.py --show-settings | grep -E 'project_root|config|src|extend|exclude' | head -40
+
+                    echo "===== ACTUAL RUFF CHECK ====="
+                    .jenkins-venv/bin/ruff check apps/api
+                '''
             }
         }
 
