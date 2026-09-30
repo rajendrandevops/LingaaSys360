@@ -4,7 +4,7 @@ import smtplib
 from datetime import UTC, datetime, timedelta
 
 from fastapi import APIRouter, Depends, File, HTTPException, Request, Response, UploadFile, status
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.core.audit import record_audit
@@ -187,6 +187,59 @@ def email_configuration(db: Session) -> NotificationConfiguration | None:
     )
 
 
+def active_email_otp_user_count(db: Session) -> int:
+    return (
+        db.scalar(
+            select(func.count(User.id)).where(
+                User.is_active.is_(True),
+                User.deleted_at.is_(None),
+                User.two_factor_required.is_(True),
+                User.two_factor_method == "email",
+            )
+        )
+        or 0
+    )
+
+
+def reject_if_email_otp_users_depend_on_smtp(
+    db: Session,
+    *,
+    config: NotificationConfiguration | None,
+    transport_changed: bool,
+    requested_enabled: bool,
+    actor: User,
+    request: Request,
+) -> None:
+    if (
+        not config
+        or not config.is_enabled
+        or config.test_status != "passed"
+        or active_email_otp_user_count(db) == 0
+    ):
+        return
+    disabling = not requested_enabled
+    invalidating_tested_transport = transport_changed
+    if not disabling and not invalidating_tested_transport:
+        return
+    record_audit(
+        db,
+        action="settings.notification_update_rejected",
+        actor=actor,
+        target_type="notification_configuration",
+        target_id=str(config.id),
+        source_ip=request_ip(request),
+        metadata={"provider": "smtp", "reason": "active_email_otp_users"},
+    )
+    db.commit()
+    raise HTTPException(
+        status.HTTP_409_CONFLICT,
+        {
+            "code": "active_email_otp_users",
+            "message": "Active Email OTP users depend on SMTP. Move those users to Authenticator/TOTP or reset their two-factor authentication before disabling or changing tested SMTP settings.",
+        },
+    )
+
+
 def serialize_email(config: NotificationConfiguration | None) -> dict:
     if not config:
         return {
@@ -253,6 +306,14 @@ def save_email_configuration(
         or config.auth_username
         != (payload.auth_username.strip() if payload.auth_username else None)
         or bool(payload.password)
+    )
+    reject_if_email_otp_users_depend_on_smtp(
+        db,
+        config=config,
+        transport_changed=transport_changed,
+        requested_enabled=payload.is_enabled,
+        actor=user,
+        request=request,
     )
     config.host = payload.host.strip()
     config.port = payload.port
@@ -364,7 +425,10 @@ def get_security_settings(
     _: User = Depends(require_permissions("security_settings:view")),
 ):
     setting = db.scalar(select(SystemSetting).where(SystemSetting.key == "security"))
-    return {"data": {"session_timeout_minutes": 30, "password_expiry_days": 90, "allow_email_otp": True} | (setting.value_json if setting else {})}
+    return {
+        "data": {"session_timeout_minutes": 30, "password_expiry_days": 90, "allow_email_otp": True}
+        | (setting.value_json if setting else {})
+    }
 
 
 @router.put("/settings/security")
@@ -379,12 +443,16 @@ def save_security_settings(
         setting = SystemSetting(key="security")
         db.add(setting)
     if not payload.allow_email_otp and db.scalar(
-        select(User.id).where(
-            User.is_active.is_(True), User.deleted_at.is_(None),
-            User.two_factor_method == "email"
-        ).limit(1)
+        select(User.id)
+        .where(
+            User.is_active.is_(True), User.deleted_at.is_(None), User.two_factor_method == "email"
+        )
+        .limit(1)
     ):
-        raise HTTPException(status.HTTP_409_CONFLICT, "Move active Email OTP users to authenticator apps before disabling Email OTP")
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            "Move active Email OTP users to authenticator apps before disabling Email OTP",
+        )
     setting.value_json = payload.model_dump()
     for account in db.scalars(select(User).where(User.password_never_expires.is_(False))).all():
         account.password_expires_at = account.password_changed_at + timedelta(

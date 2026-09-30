@@ -555,6 +555,8 @@ export default function AdministrationPage({
           <h2>No agents enrolled.</h2>
           <p>
             Endpoint agent development and telemetry remain explicitly deferred.
+            Enrollment-token generation becomes available only when the approved
+            agent deployment phase is enabled.
           </p>
           <button className="ops-primary" disabled>
             Generate Enrollment Token

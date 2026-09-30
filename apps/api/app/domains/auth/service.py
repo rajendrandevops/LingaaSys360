@@ -321,7 +321,6 @@ def start_totp_enrollment(db: Session, user: User, source_ip: str | None) -> dic
     else:
         enrollment = TotpEnrollment(user_id=user.id, secret_ciphertext=protect_secret(secret))
         db.add(enrollment)
-    db.query(RecoveryCode).filter(RecoveryCode.user_id == user.id).delete()
     db.flush()
     record_audit(
         db,

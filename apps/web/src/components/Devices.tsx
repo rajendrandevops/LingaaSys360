@@ -395,12 +395,10 @@ export default function Devices({
                     : `No ${view.toLowerCase()} devices.`}
                 </h2>
                 <p>
-                  Devices appear after an authorized LingaaSys360 Agent enrolls
-                  through a one-time authorization from the API.
+                  Devices will appear after the authorized LingaaSys360 Agent is
+                  deployed and enrolled during the approved agent phase.
                 </p>
-                <a className="ops-primary" href="#/agent-management">
-                  Review enrollment setup
-                </a>
+                <a href="#/agent-management">View Agent Readiness</a>
               </div>
             )}
           </section>

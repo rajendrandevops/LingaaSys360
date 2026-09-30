@@ -3,7 +3,7 @@ from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import select
 
-from app.core.security import hash_password
+from app.core.security import hash_password, hash_token, reveal_secret
 from app.domains.auth.service import _totp_code, create_pending_authentication
 from app.models.entities import (
     AuditLog,
@@ -11,6 +11,7 @@ from app.models.entities import (
     NotificationConfiguration,
     PendingAuthentication,
     Permission,
+    RecoveryCode,
     Role,
     SystemSetting,
     TotpEnrollment,
@@ -23,8 +24,6 @@ def enroll_totp(client, session_factory, headers):
     assert started.status_code == 200
     with session_factory() as db:
         enrollment = db.query(TotpEnrollment).one()
-        from app.core.security import reveal_secret
-
         secret = reveal_secret(enrollment.secret_ciphertext)
     code = _totp_code(secret, int(__import__("time").time() // 30))
     verified = client.post("/api/v1/auth/totp/verify", headers=headers, json={"code": code})
@@ -260,14 +259,99 @@ def test_totp_reenrollment_preserves_verified_factor_until_replacement(authentic
     assert restarted.status_code == 200
     with session_factory() as db:
         enrollment = db.query(TotpEnrollment).one()
-        from app.core.security import reveal_secret
-
         assert reveal_secret(enrollment.secret_ciphertext) == original
         assert enrollment.pending_secret_ciphertext is not None
         assert enrollment.verified_at is not None
     assert (
         client.get("/api/v1/auth/totp/status", headers=headers).json()["data"]["status"]
         == "enabled"
+    )
+
+
+def test_totp_reenrollment_preserves_recovery_codes_until_verified(authenticated):
+    client, session_factory, headers = authenticated
+    started = client.post("/api/v1/auth/totp/start", headers=headers).json()["data"]
+    with session_factory() as db:
+        enrollment = db.query(TotpEnrollment).one()
+        original_secret = reveal_secret(enrollment.secret_ciphertext)
+    verified = client.post(
+        "/api/v1/auth/totp/verify",
+        headers=headers,
+        json={"code": _totp_code(original_secret, int(__import__("time").time() // 30))},
+    )
+    assert started["status"] == "verification_required"
+    assert verified.status_code == 200
+    old_codes = verified.json()["data"]["recovery_codes"]
+    old_hashes = {hash_token(code.upper()) for code in old_codes}
+
+    restarted = client.post("/api/v1/auth/totp/start", headers=headers)
+    assert restarted.status_code == 200
+    with session_factory() as db:
+        assert db.query(RecoveryCode).filter(RecoveryCode.code_hash.in_(old_hashes)).count() == 10
+
+    failed = client.post("/api/v1/auth/totp/verify", headers=headers, json={"code": "000000"})
+    assert failed.status_code == 400
+    with session_factory() as db:
+        assert db.query(RecoveryCode).filter(RecoveryCode.code_hash.in_(old_hashes)).count() == 10
+        token, _ = create_pending_authentication(
+            db,
+            db.scalar(select(User).where(User.username == "admin")),
+            required_action="second_factor",
+            method="totp",
+            source_ip=None,
+            user_agent=None,
+        )
+    assert (
+        client.post(
+            "/api/v1/auth/challenge/verify",
+            json={"pending_token": token, "code": old_codes[0]},
+        ).status_code
+        == 200
+    )
+
+    with session_factory() as db:
+        enrollment = db.query(TotpEnrollment).one()
+        replacement_secret = reveal_secret(enrollment.pending_secret_ciphertext)
+    replaced = client.post(
+        "/api/v1/auth/totp/verify",
+        headers=headers,
+        json={"code": _totp_code(replacement_secret, int(__import__("time").time() // 30))},
+    )
+    assert replaced.status_code == 200
+    new_codes = replaced.json()["data"]["recovery_codes"]
+    assert set(new_codes).isdisjoint(old_codes)
+    with session_factory() as db:
+        assert db.query(RecoveryCode).filter(RecoveryCode.code_hash.in_(old_hashes)).count() == 0
+        token, _ = create_pending_authentication(
+            db,
+            db.scalar(select(User).where(User.username == "admin")),
+            required_action="second_factor",
+            method="totp",
+            source_ip=None,
+            user_agent=None,
+        )
+    assert (
+        client.post(
+            "/api/v1/auth/challenge/verify",
+            json={"pending_token": token, "code": new_codes[0]},
+        ).status_code
+        == 200
+    )
+    with session_factory() as db:
+        token, _ = create_pending_authentication(
+            db,
+            db.scalar(select(User).where(User.username == "admin")),
+            required_action="second_factor",
+            method="totp",
+            source_ip=None,
+            user_agent=None,
+        )
+    assert (
+        client.post(
+            "/api/v1/auth/challenge/verify",
+            json={"pending_token": token, "code": new_codes[0]},
+        ).status_code
+        == 400
     )
 
 
@@ -299,6 +383,153 @@ def test_smtp_secret_is_encrypted_masked_and_retest_is_required(authenticated):
         configuration = db.query(NotificationConfiguration).one()
         assert configuration.password_ciphertext != password.encode()
         assert configuration.test_status == "not_tested"
+
+
+def test_smtp_can_change_when_no_active_email_otp_users(authenticated):
+    client, session_factory, headers = authenticated
+    with session_factory() as db:
+        db.add(
+            NotificationConfiguration(
+                provider="smtp",
+                host="smtp.example.test",
+                port=587,
+                security_mode="starttls",
+                sender_address="no-reply@example.com",
+                test_recipient="admin@example.com",
+                test_status="passed",
+                is_enabled=True,
+            )
+        )
+        db.commit()
+
+    changed = client.put(
+        "/api/v1/settings/notifications/email",
+        headers=headers,
+        json={
+            "host": "smtp2.example.test",
+            "port": 587,
+            "security_mode": "starttls",
+            "sender_address": "no-reply@example.com",
+            "sender_display_name": "LingaaSys360",
+            "auth_username": None,
+            "password": None,
+            "test_recipient": "admin@example.com",
+            "timeout_seconds": 10,
+            "is_enabled": True,
+        },
+    )
+    assert changed.status_code == 200
+    data = changed.json()["data"]
+    assert data["host"] == "smtp2.example.test"
+    assert data["test_status"] == "not_tested"
+    assert data["is_enabled"] is False
+    assert "password" not in data
+
+
+def test_smtp_disable_rejected_when_active_email_otp_user_depends_on_it(authenticated):
+    client, session_factory, headers = authenticated
+    with session_factory() as db:
+        db.add_all(
+            [
+                User(
+                    username="email-dependent",
+                    display_name="Email Dependent",
+                    email="email-dependent@example.com",
+                    password_hash=hash_password("Email!DependentPassphrase88"),
+                    two_factor_required=True,
+                    two_factor_method="email",
+                ),
+                NotificationConfiguration(
+                    provider="smtp",
+                    host="smtp.example.test",
+                    port=587,
+                    security_mode="starttls",
+                    sender_address="no-reply@example.com",
+                    test_recipient="admin@example.com",
+                    test_status="passed",
+                    is_enabled=True,
+                ),
+            ]
+        )
+        db.commit()
+
+    rejected = client.put(
+        "/api/v1/settings/notifications/email",
+        headers=headers,
+        json={
+            "host": "smtp.example.test",
+            "port": 587,
+            "security_mode": "starttls",
+            "sender_address": "no-reply@example.com",
+            "sender_display_name": "LingaaSys360",
+            "auth_username": None,
+            "password": None,
+            "test_recipient": "admin@example.com",
+            "timeout_seconds": 10,
+            "is_enabled": False,
+        },
+    )
+    assert rejected.status_code == 409
+    assert rejected.json()["error"]["code"] == "active_email_otp_users"
+    with session_factory() as db:
+        configuration = db.query(NotificationConfiguration).one()
+        assert configuration.is_enabled is True
+        assert configuration.test_status == "passed"
+        assert db.scalar(
+            select(AuditLog).where(AuditLog.action == "settings.notification_update_rejected")
+        )
+
+
+def test_smtp_transport_change_rejected_when_active_email_otp_user_depends_on_it(authenticated):
+    client, session_factory, headers = authenticated
+    with session_factory() as db:
+        db.add_all(
+            [
+                User(
+                    username="email-dependent",
+                    display_name="Email Dependent",
+                    email="email-dependent@example.com",
+                    password_hash=hash_password("Email!DependentPassphrase88"),
+                    two_factor_required=True,
+                    two_factor_method="email",
+                ),
+                NotificationConfiguration(
+                    provider="smtp",
+                    host="smtp.example.test",
+                    port=587,
+                    security_mode="starttls",
+                    sender_address="no-reply@example.com",
+                    test_recipient="admin@example.com",
+                    test_status="passed",
+                    is_enabled=True,
+                ),
+            ]
+        )
+        db.commit()
+
+    rejected = client.put(
+        "/api/v1/settings/notifications/email",
+        headers=headers,
+        json={
+            "host": "smtp2.example.test",
+            "port": 587,
+            "security_mode": "starttls",
+            "sender_address": "no-reply@example.com",
+            "sender_display_name": "LingaaSys360",
+            "auth_username": None,
+            "password": None,
+            "test_recipient": "admin@example.com",
+            "timeout_seconds": 10,
+            "is_enabled": True,
+        },
+    )
+    assert rejected.status_code == 409
+    assert rejected.json()["error"]["code"] == "active_email_otp_users"
+    with session_factory() as db:
+        configuration = db.query(NotificationConfiguration).one()
+        assert configuration.host == "smtp.example.test"
+        assert configuration.is_enabled is True
+        assert configuration.test_status == "passed"
 
 
 def test_security_policy_persists_timeout_and_password_expiry(authenticated):
@@ -373,13 +604,25 @@ def test_user_deletion_retains_audit_and_revokes_sessions(authenticated):
     assert created.status_code == 201
     target_id = created.json()["data"]["id"]
     assert client.delete(f"/api/v1/admin/users/{target_id}", headers=headers).status_code == 204
-    assert all(item["id"] != target_id for item in client.get("/api/v1/admin/users", headers=headers).json()["data"])
-    assert client.patch(f"/api/v1/admin/users/{target_id}", headers=headers, json={"is_active": True}).status_code == 404
+    assert all(
+        item["id"] != target_id
+        for item in client.get("/api/v1/admin/users", headers=headers).json()["data"]
+    )
+    assert (
+        client.patch(
+            f"/api/v1/admin/users/{target_id}", headers=headers, json={"is_active": True}
+        ).status_code
+        == 404
+    )
     with session_factory() as db:
         target = db.get(User, uuid.UUID(target_id))
         assert target is not None and target.deleted_at is not None
         assert target.is_active is False and target.email is None and not target.roles
-        assert db.scalar(select(AuditLog).where(AuditLog.action == "user.deleted", AuditLog.target_id == target_id))
+        assert db.scalar(
+            select(AuditLog).where(
+                AuditLog.action == "user.deleted", AuditLog.target_id == target_id
+            )
+        )
     assert client.delete(f"/api/v1/admin/users/{target_id}", headers=headers).status_code == 404
 
 
@@ -398,18 +641,40 @@ def test_non_super_admin_cannot_change_global_branding(authenticated):
         )
         db.add(user)
         db.commit()
-    login = client.post("/api/v1/auth/login", json={"username": "normal-admin", "password": "Unique!Passphrase4711"})
+    login = client.post(
+        "/api/v1/auth/login", json={"username": "normal-admin", "password": "Unique!Passphrase4711"}
+    )
     token = login.json()["data"]["access_token"]
     user_headers = {"Authorization": f"Bearer {token}"}
     logo = b"\x89PNG\r\n\x1a\n" + b"test-image"
-    assert client.post("/api/v1/settings/organization/logo", headers=user_headers, files={"image": ("logo.png", logo, "image/png")}).status_code == 403
-    assert client.delete("/api/v1/settings/organization/logo", headers=user_headers).status_code == 403
-    assert client.post("/api/v1/settings/organization/logo", headers=headers, files={"image": ("logo.png", logo, "image/png")}).status_code == 200
+    assert (
+        client.post(
+            "/api/v1/settings/organization/logo",
+            headers=user_headers,
+            files={"image": ("logo.png", logo, "image/png")},
+        ).status_code
+        == 403
+    )
+    assert (
+        client.delete("/api/v1/settings/organization/logo", headers=user_headers).status_code == 403
+    )
+    assert (
+        client.post(
+            "/api/v1/settings/organization/logo",
+            headers=headers,
+            files={"image": ("logo.png", logo, "image/png")},
+        ).status_code
+        == 200
+    )
 
 
 def test_super_admin_not_deletable_through_user_directory(authenticated):
     client, _, headers = authenticated
-    admin = next(item for item in client.get("/api/v1/admin/users", headers=headers).json()["data"] if item["is_super_admin"])
+    admin = next(
+        item
+        for item in client.get("/api/v1/admin/users", headers=headers).json()["data"]
+        if item["is_super_admin"]
+    )
     assert client.delete(f"/api/v1/admin/users/{admin['id']}", headers=headers).status_code == 409
 
 
@@ -418,18 +683,29 @@ def test_administrator_recovery_actions_are_audited(authenticated):
     roles = client.get("/api/v1/admin/roles", headers=headers).json()["data"]
     viewer = next(item for item in roles if item["name"] == "Auditor / Read Only")
     created = client.post(
-        "/api/v1/admin/users", headers=headers,
+        "/api/v1/admin/users",
+        headers=headers,
         json={
-            "username": "recovery-target", "display_name": "Recovery Target",
+            "username": "recovery-target",
+            "display_name": "Recovery Target",
             "email": "recovery-target@example.com",
             "temporary_password": "Unique!Passphrase5481",
-            "role_ids": [viewer["id"]], "two_factor_required": True,
+            "role_ids": [viewer["id"]],
+            "two_factor_required": True,
         },
     )
     assert created.status_code == 201
     user_id = created.json()["data"]["id"]
-    assert client.post(f"/api/v1/admin/users/{user_id}/disable-2fa", headers=headers).status_code == 204
-    assert client.post(f"/api/v1/admin/users/{user_id}/force-password-change", headers=headers).status_code == 204
+    assert (
+        client.post(f"/api/v1/admin/users/{user_id}/disable-2fa", headers=headers).status_code
+        == 204
+    )
+    assert (
+        client.post(
+            f"/api/v1/admin/users/{user_id}/force-password-change", headers=headers
+        ).status_code
+        == 204
+    )
     with session_factory() as db:
         target = db.get(User, uuid.UUID(user_id))
         assert target.two_factor_required is False
@@ -440,22 +716,43 @@ def test_administrator_recovery_actions_are_audited(authenticated):
 
 def test_email_otp_requires_organization_policy_and_tested_smtp(authenticated):
     client, session_factory, headers = authenticated
-    assert client.get("/api/v1/auth/two-factor/methods", headers=headers).json()["data"]["email"] is False
+    assert (
+        client.get("/api/v1/auth/two-factor/methods", headers=headers).json()["data"]["email"]
+        is False
+    )
     with session_factory() as db:
-        db.add(NotificationConfiguration(
-            provider="smtp", host="smtp.example.test", port=587,
-            security_mode="starttls", sender_address="no-reply@example.com",
-            test_status="passed", is_enabled=True,
-        ))
+        db.add(
+            NotificationConfiguration(
+                provider="smtp",
+                host="smtp.example.test",
+                port=587,
+                security_mode="starttls",
+                sender_address="no-reply@example.com",
+                test_status="passed",
+                is_enabled=True,
+            )
+        )
         db.commit()
-    assert client.get("/api/v1/auth/two-factor/methods", headers=headers).json()["data"]["email"] is True
+    assert (
+        client.get("/api/v1/auth/two-factor/methods", headers=headers).json()["data"]["email"]
+        is True
+    )
     changed = client.put(
-        "/api/v1/settings/security", headers=headers,
+        "/api/v1/settings/security",
+        headers=headers,
         json={"session_timeout_minutes": 30, "password_expiry_days": 90, "allow_email_otp": False},
     )
     assert changed.status_code == 200
-    assert client.get("/api/v1/auth/two-factor/methods", headers=headers).json()["data"]["email"] is False
-    assert client.put("/api/v1/auth/two-factor/method", headers=headers, json={"method": "email"}).status_code == 409
+    assert (
+        client.get("/api/v1/auth/two-factor/methods", headers=headers).json()["data"]["email"]
+        is False
+    )
+    assert (
+        client.put(
+            "/api/v1/auth/two-factor/method", headers=headers, json={"method": "email"}
+        ).status_code
+        == 409
+    )
 
 
 def test_disabling_user_invalidates_pending_second_factor(authenticated):
@@ -463,12 +760,15 @@ def test_disabling_user_invalidates_pending_second_factor(authenticated):
     roles = client.get("/api/v1/admin/roles", headers=headers).json()["data"]
     viewer = next(item for item in roles if item["name"] == "Auditor / Read Only")
     created = client.post(
-        "/api/v1/admin/users", headers=headers,
+        "/api/v1/admin/users",
+        headers=headers,
         json={
-            "username": "pending-target", "display_name": "Pending Target",
+            "username": "pending-target",
+            "display_name": "Pending Target",
             "email": "pending-target@example.com",
             "temporary_password": "Unique!Passphrase5481",
-            "role_ids": [viewer["id"]], "two_factor_required": True,
+            "role_ids": [viewer["id"]],
+            "two_factor_required": True,
         },
     )
     assert created.status_code == 201
@@ -486,11 +786,19 @@ def test_disabling_user_invalidates_pending_second_factor(authenticated):
         },
     ).json()["data"]
     assert changed["authentication_state"] == "two_factor_enrollment_required"
-    assert client.patch(f"/api/v1/admin/users/{user_id}", headers=headers, json={"is_active": False}).status_code == 200
-    assert client.post(
-        "/api/v1/auth/challenge/totp/start",
-        json={"pending_token": changed["pending_token"]},
-    ).status_code == 401
+    assert (
+        client.patch(
+            f"/api/v1/admin/users/{user_id}", headers=headers, json={"is_active": False}
+        ).status_code
+        == 200
+    )
+    assert (
+        client.post(
+            "/api/v1/auth/challenge/totp/start",
+            json={"pending_token": changed["pending_token"]},
+        ).status_code
+        == 401
+    )
 
 
 def test_department_manager_cannot_reach_global_settings(authenticated):
@@ -499,38 +807,80 @@ def test_department_manager_cannot_reach_global_settings(authenticated):
     manager_role = next(item for item in roles if item["name"] == "Department Manager")
     with session_factory() as db:
         manager = User(
-            username="department-manager", display_name="Department Manager",
+            username="department-manager",
+            display_name="Department Manager",
             email="department-manager@example.com",
             password_hash=hash_password("Unique!Passphrase8214"),
             roles=[db.get(Role, uuid.UUID(manager_role["id"]))],
         )
         db.add(manager)
         db.commit()
-    login = client.post("/api/v1/auth/login", json={"username": "department-manager", "password": "Unique!Passphrase8214"})
+    login = client.post(
+        "/api/v1/auth/login",
+        json={"username": "department-manager", "password": "Unique!Passphrase8214"},
+    )
     token = login.json()["data"]["access_token"]
     manager_headers = {"Authorization": f"Bearer {token}"}
     assert client.get("/api/v1/departments", headers=manager_headers).status_code == 200
     assert client.get("/api/v1/settings/organization", headers=manager_headers).status_code == 403
     assert client.get("/api/v1/admin/users", headers=manager_headers).status_code == 403
-    assert client.post("/api/v1/settings/organization/logo", headers=manager_headers, files={"image": ("logo.png", b"\x89PNG\r\n\x1a\nX", "image/png")}).status_code == 403
+    assert (
+        client.post(
+            "/api/v1/settings/organization/logo",
+            headers=manager_headers,
+            files={"image": ("logo.png", b"\x89PNG\r\n\x1a\nX", "image/png")},
+        ).status_code
+        == 403
+    )
 
 
 def test_user_editor_cannot_escalate_account_security(authenticated):
     client, session_factory, headers = authenticated
     with session_factory() as db:
-        permissions = db.scalars(select(Permission).where(Permission.key.in_(["users:view", "users:edit"]))).all()
+        permissions = db.scalars(
+            select(Permission).where(Permission.key.in_(["users:view", "users:edit"]))
+        ).all()
         role = Role(name="Profile Editor", permissions=permissions)
         editor = User(
-            username="profile-editor", display_name="Profile Editor",
+            username="profile-editor",
+            display_name="Profile Editor",
             email="profile-editor@example.com",
-            password_hash=hash_password("Unique!Passphrase8214"), roles=[role],
+            password_hash=hash_password("Unique!Passphrase8214"),
+            roles=[role],
         )
         db.add(editor)
         db.commit()
         editor_id = str(editor.id)
-    token = client.post("/api/v1/auth/login", json={"username": "profile-editor", "password": "Unique!Passphrase8214"}).json()["data"]["access_token"]
+    token = client.post(
+        "/api/v1/auth/login",
+        json={"username": "profile-editor", "password": "Unique!Passphrase8214"},
+    ).json()["data"]["access_token"]
     editor_headers = {"Authorization": f"Bearer {token}"}
-    assert client.patch(f"/api/v1/admin/users/{editor_id}", headers=editor_headers, json={"display_name": "Edited Profile"}).status_code == 200
-    for payload in ({"is_active": False}, {"two_factor_required": False}, {"password_never_expires": True}, {"role_ids": []}):
-        assert client.patch(f"/api/v1/admin/users/{editor_id}", headers=editor_headers, json=payload).status_code == 403
-    assert client.patch(f"/api/v1/admin/users/{editor_id}", headers=editor_headers, json={"two_factor_method": "email"}).status_code == 422
+    assert (
+        client.patch(
+            f"/api/v1/admin/users/{editor_id}",
+            headers=editor_headers,
+            json={"display_name": "Edited Profile"},
+        ).status_code
+        == 200
+    )
+    for payload in (
+        {"is_active": False},
+        {"two_factor_required": False},
+        {"password_never_expires": True},
+        {"role_ids": []},
+    ):
+        assert (
+            client.patch(
+                f"/api/v1/admin/users/{editor_id}", headers=editor_headers, json=payload
+            ).status_code
+            == 403
+        )
+    assert (
+        client.patch(
+            f"/api/v1/admin/users/{editor_id}",
+            headers=editor_headers,
+            json={"two_factor_method": "email"},
+        ).status_code
+        == 422
+    )

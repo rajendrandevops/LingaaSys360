@@ -86,6 +86,7 @@ export default function Settings({
     enabled: false,
     testStatus: 'not_tested',
   });
+  const [savedEmailSignature, setSavedEmailSignature] = useState('');
   const [privacy, setPrivacy] = useState({
     monitoring: false,
     screenshots: false,
@@ -95,6 +96,22 @@ export default function Settings({
   });
   const [logoError, setLogoError] = useState('');
   const notify = useToast();
+  function emailConfigurationSignature(value: typeof email) {
+    return JSON.stringify({
+      host: value.host.trim(),
+      port: value.port.trim(),
+      mode: value.mode,
+      sender: value.sender.trim(),
+      senderName: value.senderName.trim(),
+      username: value.username.trim(),
+      passwordChanged: Boolean(value.password),
+      to: value.to.trim(),
+      enabled: value.enabled,
+    });
+  }
+  const emailHasUnsavedChanges =
+    savedEmailSignature !== '' &&
+    emailConfigurationSignature(email) !== savedEmailSignature;
   useEffect(() => {
     const onHash = () => setSection(requestedSection());
     window.addEventListener('hashchange', onHash);
@@ -123,7 +140,7 @@ export default function Settings({
         .emailConfiguration()
         .then((saved) => {
           if (!current) return;
-          setEmail({
+          const nextEmail = {
             host: saved.host,
             port: String(saved.port),
             mode: saved.security_mode.toUpperCase(),
@@ -135,7 +152,9 @@ export default function Settings({
             cc: '',
             enabled: saved.is_enabled,
             testStatus: saved.test_status,
-          });
+          };
+          setEmail(nextEmail);
+          setSavedEmailSignature(emailConfigurationSignature(nextEmail));
         })
         .catch((error) => current && notify(apiErrorMessage(error), 'error'));
     }
@@ -352,7 +371,21 @@ export default function Settings({
         timeout_seconds: 10,
         is_enabled: email.enabled,
       });
-      setEmail((current) => ({ ...current, password: '' }));
+      const nextEmail = {
+        host: saved.host,
+        port: String(saved.port),
+        mode: saved.security_mode.toUpperCase(),
+        sender: saved.sender_address,
+        senderName: saved.sender_display_name,
+        username: saved.auth_username ?? '',
+        password: '',
+        to: saved.test_recipient ?? '',
+        cc: '',
+        enabled: saved.is_enabled,
+        testStatus: saved.test_status,
+      };
+      setEmail(nextEmail);
+      setSavedEmailSignature(emailConfigurationSignature(nextEmail));
       notify(
         saved.password_configured
           ? 'Email configuration saved. Run Test Configuration before enabling Email OTP.'
@@ -363,12 +396,27 @@ export default function Settings({
     }
   }
   async function testEmail() {
+    if (emailHasUnsavedChanges) {
+      notify('Save the current email configuration before testing.', 'error');
+      return;
+    }
     try {
       const result = await api.testEmailConfiguration();
-      setEmail((current) => ({
-        ...current,
+      const nextEmail = {
+        host: result.host,
+        port: String(result.port),
+        mode: result.security_mode.toUpperCase(),
+        sender: result.sender_address,
+        senderName: result.sender_display_name,
+        username: result.auth_username ?? '',
+        password: '',
+        to: result.test_recipient ?? '',
+        cc: '',
+        enabled: result.is_enabled,
         testStatus: result.test_status,
-      }));
+      };
+      setEmail(nextEmail);
+      setSavedEmailSignature(emailConfigurationSignature(nextEmail));
       notify(
         result.test_status === 'passed'
           ? 'Test email delivered successfully.'
@@ -839,9 +887,16 @@ export default function Settings({
               <p className="ops-hint">
                 Test status: {email.testStatus.replace('_', ' ')}. Email OTP
                 cannot be enabled until a real test succeeds.
+                {emailHasUnsavedChanges
+                  ? ' Save the current email configuration before testing.'
+                  : ''}
               </p>
               <div className="ops-actions">
-                <button type="button" onClick={() => void testEmail()}>
+                <button
+                  type="button"
+                  disabled={emailHasUnsavedChanges}
+                  onClick={() => void testEmail()}
+                >
                   Test Configuration
                 </button>
                 <button className="ops-primary">Save Configuration</button>
