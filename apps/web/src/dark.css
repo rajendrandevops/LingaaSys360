@@ -1,0 +1,36 @@
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  --ink: #e8f3f2;
+  --muted: #bed0d1;
+  --line: #3b5861;
+  --surface: #1a3039;
+  --surface-soft: #24404a;
+  --sidebar: #0c2029;
+  --teal: #7be1bd;
+  --focus: #85c8ff;
+  background: #10232b;
+  color: var(--ink);
+}
+:root[data-theme='dark'] body {
+  background: #10232b;
+  color: var(--ink);
+}
+:root[data-theme='dark'] .app-shell {
+  background:
+    radial-gradient(circle at 90% 0, #1c4444, transparent 28%), #10232b;
+}
+:root[data-theme='dark'] .topbar {
+  background: #1a3039ee;
+}
+:root[data-theme='dark'] .breadcrumb {
+  color: #bdced0;
+}
+:root[data-theme='dark'] .nav-link {
+  color: #c5d7d8;
+}
+:root[data-theme='dark'] .nav-link--active {
+  color: #fff;
+}
+:root[data-theme='dark'] .page h1 {
+  color: #eaf8f4;
+}
