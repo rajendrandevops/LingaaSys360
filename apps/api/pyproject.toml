@@ -38,3 +38,7 @@ target-version = "py312"
 select = ["E", "F", "I", "B", "UP"]
 ignore = ["B008", "E501"]
 
+
+[tool.ruff.lint.isort]
+known-first-party = ["app"]
+known-third-party = ["alembic", "sqlalchemy"]
