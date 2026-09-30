@@ -138,7 +138,7 @@ def test_user_lifecycle_password_change_and_final_admin_guard(authenticated):
     assert changed.status_code == 200
     assert changed.json()["data"]["authentication_state"] == "two_factor_enrollment_required"
 
-    current_admin = client.get("/api/v1/admin/users", headers=headers).json()["data"][0]
+    current_admin = client.get("/api/v1/auth/me", headers=headers).json()["data"]
     blocked = client.patch(
         f"/api/v1/admin/users/{current_admin['id']}",
         headers=headers,
@@ -224,6 +224,7 @@ def test_email_otp_is_single_use_and_expires(api, monkeypatch):
             password_hash=hash_password("Email!LongPassphrase88"),
             two_factor_required=True,
             two_factor_method="email",
+            email_verified_at=datetime.now(UTC),
         )
         db.add_all(
             [
@@ -576,8 +577,9 @@ def test_server_smtp_configuration_is_recognized(authenticated, monkeypatch):
     assert data["port"] == 587
     assert data["security_mode"] == "starttls"
     assert data["sender_address"] == "notifications@example.com"
-    assert data["auth_username"] == "notifications@example.com"
+    assert data["authentication_configured"] is True
     assert data["password_configured"] is True
+    assert "auth_username" not in data
     assert "password" not in data
     assert_secret_absent(response.json(), secret)
 
@@ -635,6 +637,7 @@ def test_incomplete_server_smtp_does_not_expose_secret(authenticated, monkeypatc
     assert response.status_code == 200
     assert response.json()["data"]["configured"] is False
     assert response.json()["data"]["source"] == "database"
+    assert "auth_username" not in response.json()["data"]
     assert_secret_absent(response.json(), secret)
 
 
@@ -720,6 +723,7 @@ def test_email_otp_readiness_and_login_use_server_smtp(api, monkeypatch):
             password_hash=hash_password("Server!EmailPassphrase88"),
             two_factor_required=True,
             two_factor_method="email",
+            email_verified_at=datetime.now(UTC),
         )
         db.add(user)
         db.commit()
@@ -935,14 +939,21 @@ def test_non_super_admin_cannot_change_global_branding(authenticated):
     )
 
 
-def test_super_admin_not_deletable_through_user_directory(authenticated):
+def test_super_admin_hidden_and_protected_from_user_directory(authenticated):
     client, _, headers = authenticated
-    admin = next(
-        item
-        for item in client.get("/api/v1/admin/users", headers=headers).json()["data"]
-        if item["is_super_admin"]
-    )
+    admin = client.get("/api/v1/auth/me", headers=headers).json()["data"]
+    users = client.get("/api/v1/admin/users", headers=headers).json()["data"]
+    assert all(not item["is_super_admin"] for item in users)
+    assert all(item["id"] != admin["id"] for item in users)
     assert client.delete(f"/api/v1/admin/users/{admin['id']}", headers=headers).status_code == 409
+    assert (
+        client.patch(
+            f"/api/v1/admin/users/{admin['id']}",
+            headers=headers,
+            json={"is_active": False},
+        ).status_code
+        == 409
+    )
 
 
 def test_administrator_recovery_actions_are_audited(authenticated):
@@ -1151,3 +1162,283 @@ def test_user_editor_cannot_escalate_account_security(authenticated):
         ).status_code
         == 422
     )
+
+
+def test_email_otp_enrollment_uses_authenticated_user_email(authenticated, monkeypatch):
+    client, session_factory, headers = authenticated
+    configure_server_smtp(monkeypatch)
+    monkeypatch.setattr("app.domains.auth.router.secrets.randbelow", lambda _: 456789)
+    delivered = {}
+
+    def fake_send(configuration, *, recipient, subject, body):
+        delivered["source"] = configuration.source
+        delivered["recipient"] = recipient
+        delivered["subject"] = subject
+        delivered["body"] = body
+
+    monkeypatch.setattr("app.domains.auth.router.send_smtp_message", fake_send)
+    started = client.post("/api/v1/auth/email-otp/start", headers=headers)
+    assert started.status_code == 200
+    data = started.json()["data"]
+    assert data["destination"] == "a***n@example.com"
+    assert "456789" not in json.dumps(data)
+    assert delivered["source"] == "server"
+    assert delivered["recipient"] == "admin@example.com"
+    assert "456789" in delivered["body"]
+    with session_factory() as db:
+        pending = db.scalar(select(PendingAuthentication).where(PendingAuthentication.method == "email"))
+        assert pending.otp_hash != "456789"
+        assert pending.otp_hash == hash_token("456789")
+
+    verified = client.post(
+        "/api/v1/auth/email-otp/verify",
+        headers=headers,
+        json={"pending_token": data["pending_token"], "code": "456789"},
+    )
+    assert verified.status_code == 200
+    assert verified.json()["data"]["destination"] == "a***n@example.com"
+    with session_factory() as db:
+        user = db.scalar(select(User).where(User.username == "admin"))
+        assert user.email_verified_at is not None
+        assert user.two_factor_method == "email"
+        actions = set(db.scalars(select(AuditLog.action)).all())
+        assert {"auth.email_otp_sent", "auth.email_otp_verified"}.issubset(actions)
+
+
+def test_email_change_resets_verified_email_otp_state(authenticated):
+    client, session_factory, headers = authenticated
+    roles = client.get("/api/v1/admin/roles", headers=headers).json()["data"]
+    viewer = next(item for item in roles if item["name"] == "Auditor / Read Only")
+    created = client.post(
+        "/api/v1/admin/users",
+        headers=headers,
+        json={
+            "username": "email-change",
+            "display_name": "Email Change",
+            "email": "email-change@example.com",
+            "temporary_password": "Unique!Passphrase5481",
+            "role_ids": [viewer["id"]],
+            "two_factor_required": True,
+        },
+    )
+    assert created.status_code == 201
+    user_id = created.json()["data"]["id"]
+    with session_factory() as db:
+        target = db.get(User, uuid.UUID(user_id))
+        target.email_verified_at = datetime.now(UTC)
+        target.two_factor_method = "email"
+        db.commit()
+    changed = client.patch(
+        f"/api/v1/admin/users/{user_id}",
+        headers=headers,
+        json={"email": "new-email-change@example.com"},
+    )
+    assert changed.status_code == 200
+    with session_factory() as db:
+        target = db.get(User, uuid.UUID(user_id))
+        assert target.email == "new-email-change@example.com"
+        assert target.email_verified_at is None
+        assert target.two_factor_required is True
+        assert target.two_factor_method is None
+
+
+def test_user_activity_requires_audit_permission(authenticated):
+    client, session_factory, headers = authenticated
+    roles = client.get("/api/v1/admin/roles", headers=headers).json()["data"]
+    viewer = next(item for item in roles if item["name"] == "Auditor / Read Only")
+    created = client.post(
+        "/api/v1/admin/users",
+        headers=headers,
+        json={
+            "username": "activity-target",
+            "display_name": "Activity Target",
+            "email": "activity-target@example.com",
+            "temporary_password": "Unique!Passphrase5481",
+            "role_ids": [viewer["id"]],
+            "two_factor_required": False,
+        },
+    )
+    assert created.status_code == 201
+    target_id = created.json()["data"]["id"]
+    assert client.get(f"/api/v1/admin/users/{target_id}/activity", headers=headers).status_code == 200
+    with session_factory() as db:
+        permission = db.scalar(select(Permission).where(Permission.key == "users:view"))
+        role = Role(name="User Viewer Only", permissions=[permission])
+        viewer_user = User(
+            username="user-viewer",
+            display_name="User Viewer",
+            email="user-viewer@example.com",
+            password_hash=hash_password("Unique!Passphrase8214"),
+            roles=[role],
+        )
+        db.add(viewer_user)
+        db.commit()
+    token = client.post(
+        "/api/v1/auth/login",
+        json={"username": "user-viewer", "password": "Unique!Passphrase8214"},
+    ).json()["data"]["access_token"]
+    viewer_headers = {"Authorization": f"Bearer {token}"}
+    assert client.get("/api/v1/admin/users", headers=viewer_headers).status_code == 200
+    assert (
+        client.get(f"/api/v1/admin/users/{target_id}/activity", headers=viewer_headers).status_code
+        == 403
+    )
+
+
+def test_audit_metadata_excludes_sensitive_auth_values(authenticated, monkeypatch):
+    client, session_factory, headers = authenticated
+    configure_server_smtp(monkeypatch)
+    monkeypatch.setattr("app.domains.auth.router.send_smtp_message", lambda *args, **kwargs: None)
+    monkeypatch.setattr("app.domains.auth.router.secrets.randbelow", lambda _: 111222)
+    started = client.post("/api/v1/auth/email-otp/start", headers=headers).json()["data"]
+    client.post(
+        "/api/v1/auth/email-otp/verify",
+        headers=headers,
+        json={"pending_token": started["pending_token"], "code": "000000"},
+    )
+    with session_factory() as db:
+        serialized = json.dumps([item.metadata_json for item in db.scalars(select(AuditLog)).all()])
+        assert "111222" not in serialized
+        assert started["pending_token"] not in serialized
+        assert "server-smtp-secret" not in serialized
+
+
+def test_email_otp_enrollment_verify_and_resend_require_authentication(authenticated, monkeypatch):
+    client, _, headers = authenticated
+    configure_server_smtp(monkeypatch)
+    monkeypatch.setattr("app.domains.auth.router.send_smtp_message", lambda *args, **kwargs: None)
+    monkeypatch.setattr("app.domains.auth.router.secrets.randbelow", lambda _: 222333)
+    started = client.post("/api/v1/auth/email-otp/start", headers=headers)
+    assert started.status_code == 200
+    token = started.json()["data"]["pending_token"]
+
+    assert (
+        client.post(
+            "/api/v1/auth/email-otp/verify",
+            json={"pending_token": token, "code": "222333"},
+        ).status_code
+        == 401
+    )
+    assert (
+        client.post(
+            "/api/v1/auth/email-otp/resend",
+            json={"pending_token": token},
+        ).status_code
+        == 401
+    )
+
+
+def test_email_otp_enrollment_rejects_cross_user_challenge(api, monkeypatch):
+    client, session_factory = api
+    configure_server_smtp(monkeypatch)
+    monkeypatch.setattr("app.domains.auth.router.send_smtp_message", lambda *args, **kwargs: None)
+    monkeypatch.setattr("app.domains.auth.router.secrets.randbelow", lambda _: 333444)
+    with session_factory() as db:
+        role = Role(name="Enrollment Users", permissions=[])
+        user_a = User(
+            username="enroll-a",
+            display_name="Enroll A",
+            email="enroll-a@example.com",
+            password_hash=hash_password("Unique!Passphrase8214"),
+            roles=[role],
+        )
+        user_b = User(
+            username="enroll-b",
+            display_name="Enroll B",
+            email="enroll-b@example.com",
+            password_hash=hash_password("Unique!Passphrase8214"),
+            roles=[role],
+        )
+        db.add_all([role, user_a, user_b])
+        db.commit()
+
+    token_a = client.post(
+        "/api/v1/auth/login",
+        json={"username": "enroll-a", "password": "Unique!Passphrase8214"},
+    ).json()["data"]["access_token"]
+    token_b = client.post(
+        "/api/v1/auth/login",
+        json={"username": "enroll-b", "password": "Unique!Passphrase8214"},
+    ).json()["data"]["access_token"]
+    headers_a = {"Authorization": f"Bearer {token_a}"}
+    headers_b = {"Authorization": f"Bearer {token_b}"}
+    started = client.post("/api/v1/auth/email-otp/start", headers=headers_a)
+    assert started.status_code == 200
+    pending_token = started.json()["data"]["pending_token"]
+
+    assert (
+        client.post(
+            "/api/v1/auth/email-otp/verify",
+            headers=headers_b,
+            json={"pending_token": pending_token, "code": "333444"},
+        ).status_code
+        == 403
+    )
+    assert (
+        client.post(
+            "/api/v1/auth/email-otp/resend",
+            headers=headers_b,
+            json={"pending_token": pending_token},
+        ).status_code
+        == 403
+    )
+
+
+def test_email_otp_enrollment_resend_and_verify_for_owner(authenticated, monkeypatch):
+    client, session_factory, headers = authenticated
+    configure_server_smtp(monkeypatch)
+    sent_codes = []
+
+    def fake_send(configuration, *, recipient, subject, body):
+        sent_codes.append(body)
+
+    values = iter([444555, 555666])
+    monkeypatch.setattr("app.domains.auth.router.send_smtp_message", fake_send)
+    monkeypatch.setattr("app.domains.auth.router.secrets.randbelow", lambda _: next(values))
+    started = client.post("/api/v1/auth/email-otp/start", headers=headers)
+    assert started.status_code == 200
+    pending_token = started.json()["data"]["pending_token"]
+    assert "444555" in sent_codes[-1]
+
+    assert (
+        client.post(
+            "/api/v1/auth/email-otp/resend",
+            headers=headers,
+            json={"pending_token": pending_token},
+        ).status_code
+        == 429
+    )
+    with session_factory() as db:
+        pending = db.scalar(
+            select(PendingAuthentication).where(PendingAuthentication.token_hash == hash_token(pending_token))
+        )
+        pending.resend_available_at = datetime.now(UTC) - timedelta(seconds=1)
+        db.commit()
+    resent = client.post(
+        "/api/v1/auth/email-otp/resend",
+        headers=headers,
+        json={"pending_token": pending_token},
+    )
+    assert resent.status_code == 200
+    assert "555666" in sent_codes[-1]
+    verified = client.post(
+        "/api/v1/auth/email-otp/verify",
+        headers=headers,
+        json={"pending_token": pending_token, "code": "555666"},
+    )
+    assert verified.status_code == 200
+    with session_factory() as db:
+        user = db.scalar(select(User).where(User.username == "admin"))
+        assert user.two_factor_method == "email"
+        assert user.email_verified_at is not None
+
+
+def test_email_otp_enrollment_start_uses_existing_cooldown(authenticated, monkeypatch):
+    client, _, headers = authenticated
+    configure_server_smtp(monkeypatch)
+    monkeypatch.setattr("app.domains.auth.router.send_smtp_message", lambda *args, **kwargs: None)
+    monkeypatch.setattr("app.domains.auth.router.secrets.randbelow", lambda _: 777888)
+    assert client.post("/api/v1/auth/email-otp/start", headers=headers).status_code == 200
+    repeated = client.post("/api/v1/auth/email-otp/start", headers=headers)
+    assert repeated.status_code == 429
+    assert repeated.json()["error"]["code"] == "resend_cooldown"

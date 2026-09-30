@@ -15,6 +15,7 @@ from app.domains.auth.service import (
     password_expiry_for,
     user_payload,
     user_permissions,
+    utc_aware,
 )
 from app.models.entities import (
     AuditLog,
@@ -105,6 +106,42 @@ def require_user(db: Session, user_id: uuid.UUID) -> User:
     if not user or user.deleted_at:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "User not found")
     return user
+
+
+def require_managed_user(db: Session, user_id: uuid.UUID) -> User:
+    user = require_user(db, user_id)
+    if user.is_super_admin:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            "Super Admin accounts are managed through protected account security flows",
+        )
+    return user
+
+
+def user_summary(db: Session, item: User) -> dict:
+    return user_payload(item) | {
+        "created_at": item.created_at,
+        "updated_at": item.updated_at,
+        "last_login_at": db.scalar(
+            select(func.max(AuthSession.created_at)).where(AuthSession.user_id == item.id)
+        ),
+    }
+
+
+def revoke_user_sessions_and_challenges(db: Session, user: User) -> None:
+    db.execute(
+        update(PendingAuthentication)
+        .where(
+            PendingAuthentication.user_id == user.id,
+            PendingAuthentication.consumed_at.is_(None),
+        )
+        .values(consumed_at=datetime.now(UTC))
+    )
+    db.execute(
+        update(AuthSession)
+        .where(AuthSession.user_id == user.id, AuthSession.revoked_at.is_(None))
+        .values(revoked_at=datetime.now(UTC))
+    )
 
 
 def active_super_admin_count(db: Session) -> int:
@@ -217,16 +254,11 @@ def list_users(
 ):
     return {
         "data": [
-            user_payload(item)
-            | {
-                "created_at": item.created_at,
-                "updated_at": item.updated_at,
-                "last_login_at": db.scalar(
-                    select(func.max(AuthSession.created_at)).where(AuthSession.user_id == item.id)
-                ),
-            }
+            user_summary(db, item)
             for item in db.scalars(
-                select(User).where(User.deleted_at.is_(None)).order_by(User.created_at)
+                select(User)
+                .where(User.deleted_at.is_(None), User.is_super_admin.is_(False))
+                .order_by(User.created_at)
             )
             .unique()
             .all()
@@ -257,8 +289,11 @@ def create_user(
         )
     assigned_roles = roles_by_ids(db, payload.role_ids)
     grants_super_admin = any(role.name == "Super Admin" for role in assigned_roles)
-    if grants_super_admin and not actor.is_super_admin:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "Only a Super Admin can grant Super Admin")
+    if grants_super_admin:
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            "Create Super Admin accounts only through the protected bootstrap or recovery process",
+        )
     user = User(
         username=username,
         display_name=payload.display_name.strip(),
@@ -266,7 +301,7 @@ def create_user(
         password_hash=hash_password(payload.temporary_password),
         password_change_required=True,
         two_factor_required=payload.two_factor_required,
-        is_super_admin=grants_super_admin,
+        is_super_admin=False,
         roles=assigned_roles,
     )
     user.password_expires_at = password_expiry_for(db, user)
@@ -294,7 +329,7 @@ def update_user(
     db: Session = Depends(get_db),
     actor: User = Depends(require_permissions("users:edit")),
 ):
-    target = require_user(db, user_id)
+    target = require_managed_user(db, user_id)
     values = payload.model_dump(exclude_unset=True)
     if (
         set(values) & {"role_ids", "is_active", "two_factor_required", "password_never_expires"}
@@ -307,20 +342,27 @@ def update_user(
     if "display_name" in values:
         target.display_name = values["display_name"].strip()
     if "email" in values:
-        target.email = str(values["email"]).lower() if values["email"] else None
+        next_email = str(values["email"]).lower() if values["email"] else None
+        if next_email and db.scalar(
+            select(User).where(func.lower(User.email) == next_email, User.id != target.id)
+        ):
+            raise HTTPException(status.HTTP_409_CONFLICT, "Email already exists")
+        if next_email != target.email:
+            target.email = next_email
+            target.email_verified_at = None
+            if target.two_factor_method == "email":
+                target.two_factor_method = None
+                target.two_factor_required = True
+                revoke_user_sessions_and_challenges(db, target)
     if "role_ids" in values:
         assigned_roles = roles_by_ids(db, values.pop("role_ids"))
         grants_super_admin = any(role.name == "Super Admin" for role in assigned_roles)
-        if grants_super_admin and not actor.is_super_admin:
+        if grants_super_admin:
             raise HTTPException(
-                status.HTTP_403_FORBIDDEN, "Only a Super Admin can grant Super Admin"
+                status.HTTP_403_FORBIDDEN,
+                "Super Admin role changes are not available through normal user management",
             )
-        guard_final_super_admin(
-            db,
-            target,
-            removing_access=target.is_super_admin and not grants_super_admin,
-        )
-        target.is_super_admin = grants_super_admin
+        target.is_super_admin = False
         target.roles = assigned_roles
     for key in ("is_active", "two_factor_required", "password_never_expires"):
         if key in values:
@@ -361,7 +403,7 @@ def reset_password(
     db: Session = Depends(get_db),
     actor: User = Depends(require_permissions("users:administer")),
 ):
-    target = require_user(db, user_id)
+    target = require_managed_user(db, user_id)
     errors = password_policy_errors(
         payload.temporary_password, username=target.username, email=target.email or ""
     )
@@ -406,7 +448,7 @@ def reset_two_factor(
     db: Session = Depends(get_db),
     actor: User = Depends(require_permissions("users:administer")),
 ):
-    target = require_user(db, user_id)
+    target = require_managed_user(db, user_id)
     enrollment = db.scalar(select(TotpEnrollment).where(TotpEnrollment.user_id == target.id))
     if enrollment:
         enrollment.disabled_at = datetime.now(UTC)
@@ -443,7 +485,7 @@ def force_password_change(
     db: Session = Depends(get_db),
     actor: User = Depends(require_permissions("users:administer")),
 ):
-    target = require_user(db, user_id)
+    target = require_managed_user(db, user_id)
     target.password_change_required = True
     db.execute(
         update(PendingAuthentication)
@@ -475,9 +517,7 @@ def disable_two_factor(
     db: Session = Depends(get_db),
     actor: User = Depends(require_permissions("users:administer")),
 ):
-    target = require_user(db, user_id)
-    if target.is_super_admin:
-        raise HTTPException(status.HTTP_409_CONFLICT, "Super Admin 2FA cannot be disabled here")
+    target = require_managed_user(db, user_id)
     enrollment = db.scalar(select(TotpEnrollment).where(TotpEnrollment.user_id == target.id))
     if enrollment:
         enrollment.disabled_at = datetime.now(UTC)
@@ -516,7 +556,7 @@ def delete_user(
     db: Session = Depends(get_db),
     actor: User = Depends(require_permissions("users:delete")),
 ):
-    target = require_user(db, user_id)
+    target = require_managed_user(db, user_id)
     if target.id == actor.id:
         raise HTTPException(status.HTTP_409_CONFLICT, "You cannot delete your own account")
     if target.is_super_admin:
@@ -541,6 +581,7 @@ def delete_user(
     target.username = f"deleted-{target.id}"
     target.display_name = "Deleted user"
     target.email = None
+    target.email_verified_at = None
     target.password_hash = hash_password(uuid.uuid4().hex + uuid.uuid4().hex)
     target.roles = []
     target.two_factor_method = None
@@ -564,6 +605,86 @@ def delete_user(
         enrollment.secret_ciphertext = b""
         enrollment.pending_secret_ciphertext = None
     db.commit()
+
+
+@router.get("/users/{user_id}/activity")
+def user_activity(
+    user_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    _: User = Depends(require_permissions("audit_logs:view")),
+):
+    target = require_managed_user(db, user_id)
+    sessions = db.scalars(
+        select(AuthSession)
+        .where(AuthSession.user_id == target.id)
+        .order_by(AuthSession.created_at.desc())
+        .limit(20)
+    ).all()
+    events = db.scalars(
+        select(AuditLog)
+        .where(
+            (AuditLog.actor_user_id == target.id)
+            | ((AuditLog.target_type == "user") & (AuditLog.target_id == str(target.id)))
+        )
+        .order_by(AuditLog.occurred_at.desc())
+        .limit(50)
+    ).all()
+    last_logout = db.scalar(
+        select(func.max(AuditLog.occurred_at)).where(
+            AuditLog.actor_user_id == target.id, AuditLog.action == "auth.logout"
+        )
+    )
+    return {
+        "data": {
+            "user": user_summary(db, target),
+            "summary": {
+                "last_successful_login_at": db.scalar(
+                    select(func.max(AuthSession.created_at)).where(AuthSession.user_id == target.id)
+                ),
+                "last_logout_at": last_logout,
+                "active_session_count": db.scalar(
+                    select(func.count(AuthSession.id)).where(
+                        AuthSession.user_id == target.id,
+                        AuthSession.revoked_at.is_(None),
+                        AuthSession.expires_at > datetime.now(UTC),
+                    )
+                )
+                or 0,
+                "two_factor_method": target.two_factor_method,
+                "two_factor_required": target.two_factor_required,
+                "email_verified_at": target.email_verified_at,
+                "account_status": user_summary(db, target)["account_status"],
+            },
+            "sessions": [
+                {
+                    "id": item.id,
+                    "created_at": item.created_at,
+                    "last_activity_at": item.last_activity_at,
+                    "expires_at": item.expires_at,
+                    "revoked_at": item.revoked_at,
+                    "status": "revoked"
+                    if item.revoked_at
+                    else "expired"
+                    if utc_aware(item.expires_at) <= datetime.now(UTC)
+                    else "active",
+                    "source_ip": item.source_ip,
+                }
+                for item in sessions
+            ],
+            "events": [
+                {
+                    "id": item.id,
+                    "action": item.action,
+                    "target_type": item.target_type,
+                    "target_id": item.target_id,
+                    "occurred_at": item.occurred_at,
+                    "source_ip": item.source_ip,
+                    "metadata": item.metadata_json,
+                }
+                for item in events
+            ],
+        }
+    }
 
 
 @router.get("/audit")

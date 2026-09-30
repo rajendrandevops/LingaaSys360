@@ -12,6 +12,7 @@ import {
   apiErrorMessage,
   type AdminRole,
   type AdminUser,
+  type UserActivity,
 } from '../lib/api/client';
 import { pages, type PageId } from '../navigation';
 import Skeleton from './Skeleton';
@@ -26,6 +27,7 @@ type DialogState =
   | { kind: 'reset2fa'; user: AdminUser }
   | { kind: 'disable2fa'; user: AdminUser }
   | { kind: 'forcepassword'; user: AdminUser }
+  | { kind: 'activity'; user: AdminUser }
   | null;
 
 export default function AdministrationPage({
@@ -40,6 +42,7 @@ export default function AdministrationPage({
   const [users, setUsers] = useState<AdminUser[]>([]);
   const [roles, setRoles] = useState<AdminRole[]>([]);
   const [audit, setAudit] = useState<Array<Record<string, unknown>>>([]);
+  const [activity, setActivity] = useState<UserActivity | null>(null);
   const [dialog, setDialog] = useState<DialogState>(null);
   const [loading, setLoading] = useState(true);
   const [query, setQuery] = useState('');
@@ -119,7 +122,7 @@ export default function AdministrationPage({
       email: '',
       temporary_password: '',
       confirm_password: '',
-      role_id: roles[0]?.id ?? '',
+      role_id: roles.find((role) => role.name !== 'Super Admin')?.id ?? '',
       two_factor_required: true,
     });
     setError('');
@@ -258,6 +261,17 @@ export default function AdministrationPage({
     }
   }
 
+  async function openActivity(user: AdminUser) {
+    setError('');
+    setActivity(null);
+    setDialog({ kind: 'activity', user });
+    try {
+      setActivity(await api.adminUserActivity(user.id));
+    } catch (requestError) {
+      setError(apiErrorMessage(requestError));
+    }
+  }
+
   async function confirmAction() {
     if (
       !dialog ||
@@ -366,9 +380,10 @@ export default function AdministrationPage({
               <table>
                 <thead>
                   <tr>
-                    <th>User</th>
+                    <th>Name</th>
+                    <th>Official Email</th>
                     <th>Role</th>
-                    <th>Account Status</th>
+                    <th>Status</th>
                     <th>2FA</th>
                     <th>Last login</th>
                     <th>Actions</th>
@@ -379,10 +394,14 @@ export default function AdministrationPage({
                     <tr key={user.id}>
                       <th>
                         <strong>{user.display_name}</strong>
-                        <small>
-                          {user.username} · {user.email ?? 'No email'}
-                        </small>
+                        <small>{user.username}</small>
                       </th>
+                      <td>
+                        {user.email ?? 'No email'}
+                        <small>
+                          {user.email_verified_at ? 'Verified' : 'Not verified'}
+                        </small>
+                      </td>
                       <td>{user.roles.join(', ') || 'No role'}</td>
                       <td>{user.account_status.replaceAll('_', ' ')}</td>
                       <td>
@@ -401,6 +420,11 @@ export default function AdministrationPage({
                           {can('users:edit') && (
                             <button onClick={() => openEdit(user)}>
                               View / Edit
+                            </button>
+                          )}
+                          {can('audit_logs:view') && (
+                            <button onClick={() => void openActivity(user)}>
+                              View Activity
                             </button>
                           )}
                           {can('users:administer') && (
@@ -686,18 +710,20 @@ export default function AdministrationPage({
                   }
                 >
                   <option value="">Choose role</option>
-                  {roles.map((role) => (
-                    <option value={role.id} key={role.id}>
-                      {role.name}
-                    </option>
-                  ))}
+                  {roles
+                    .filter((role) => role.name !== 'Super Admin')
+                    .map((role) => (
+                      <option value={role.id} key={role.id}>
+                        {role.name}
+                      </option>
+                    ))}
                 </select>
               </label>
             )}
             {dialog.kind === 'create' && (
               <>
                 <label>
-                  Temporary Password
+                  Initial Password
                   <input
                     type="password"
                     autoComplete="new-password"
@@ -711,8 +737,9 @@ export default function AdministrationPage({
                     }
                   />
                   <small>
-                    Use at least 14 characters. The user must change this
-                    password at first sign-in.
+                    Use at least 14 characters and share it through an approved
+                    out-of-band process. The user must change it at first
+                    sign-in.
                   </small>
                 </label>
                 <label>
@@ -809,6 +836,117 @@ export default function AdministrationPage({
               <button className="ops-primary">Reset Password</button>
             </div>
           </form>
+        ) : dialog?.kind === 'activity' ? (
+          <div className="product-form">
+            <h2>{dialog.user.display_name} account activity</h2>
+            {error && (
+              <p className="ops-error" role="alert">
+                {error}
+              </p>
+            )}
+            {activity ? (
+              <>
+                <div className="ops-facts">
+                  {[
+                    [
+                      'Last login',
+                      activity.summary.last_successful_login_at
+                        ? new Date(
+                            activity.summary.last_successful_login_at,
+                          ).toLocaleString()
+                        : 'Never',
+                    ],
+                    [
+                      'Last logout',
+                      activity.summary.last_logout_at
+                        ? new Date(
+                            activity.summary.last_logout_at,
+                          ).toLocaleString()
+                        : 'No recorded logout',
+                    ],
+                    [
+                      'Active sessions',
+                      String(activity.summary.active_session_count),
+                    ],
+                    [
+                      '2FA method',
+                      activity.summary.two_factor_method ??
+                        (activity.summary.two_factor_required
+                          ? 'Enrollment required'
+                          : 'Optional'),
+                    ],
+                  ].map(([label, value]) => (
+                    <div key={label}>
+                      <span>{label}</span>
+                      <strong>{value}</strong>
+                    </div>
+                  ))}
+                </div>
+                <h3>Recent sessions</h3>
+                <div className="ops-table">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Started</th>
+                        <th>Last activity</th>
+                        <th>Status</th>
+                        <th>Source IP</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {activity.sessions.map((session) => (
+                        <tr key={session.id}>
+                          <td>
+                            {new Date(session.created_at).toLocaleString()}
+                          </td>
+                          <td>
+                            {new Date(
+                              session.last_activity_at,
+                            ).toLocaleString()}
+                          </td>
+                          <td>{session.status}</td>
+                          <td>{session.source_ip ?? '—'}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+                <h3>Recent security events</h3>
+                <div className="ops-table">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Time</th>
+                        <th>Action</th>
+                        <th>Target</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {activity.events.map((event) => (
+                        <tr key={String(event.id)}>
+                          <td>
+                            {new Date(
+                              String(event.occurred_at),
+                            ).toLocaleString()}
+                          </td>
+                          <td>{String(event.action)}</td>
+                          <td>
+                            {String(event.target_type ?? '—')} ·{' '}
+                            {String(event.target_id ?? '—')}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </>
+            ) : (
+              <Skeleton lines={6} />
+            )}
+            <div className="ops-actions">
+              <button onClick={() => setDialog(null)}>Close</button>
+            </div>
+          </div>
         ) : dialog ? (
           <div>
             <h2>

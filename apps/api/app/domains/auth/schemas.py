@@ -1,4 +1,5 @@
 import uuid
+from datetime import datetime
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, model_validator
 
@@ -61,6 +62,7 @@ class UserRead(BaseModel):
     username: str
     display_name: str
     email: str | None
+    email_verified_at: datetime | None
     is_super_admin: bool
     roles: list[str]
     permissions: list[str]

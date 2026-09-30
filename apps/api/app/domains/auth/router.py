@@ -33,6 +33,7 @@ from app.domains.auth.service import (
     start_totp_enrollment,
     totp_status,
     user_payload,
+    utc_aware,
     verify_email_otp,
     verify_login_totp,
     verify_totp_enrollment,
@@ -40,6 +41,7 @@ from app.domains.auth.service import (
 from app.domains.notifications.service import get_effective_smtp_configuration, send_smtp_message
 from app.models.entities import (
     AuthSession,
+    PendingAuthentication,
     SystemSetting,
     TotpEnrollment,
     User,
@@ -83,9 +85,27 @@ def challenge_response(
     }
 
 
-def send_email_challenge(db: Session, user: User, otp: str) -> None:
+def mask_email(address: str | None) -> str | None:
+    if not address or "@" not in address:
+        return None
+    local, domain = address.split("@", 1)
+    if len(local) <= 2:
+        visible = local[:1]
+    else:
+        visible = local[0] + "*" * max(len(local) - 2, 1) + local[-1]
+    return f"{visible}@{domain}"
+
+
+def send_email_challenge(
+    db: Session,
+    user: User,
+    otp: str,
+    *,
+    require_verified: bool,
+    purpose: str,
+) -> None:
     configuration = get_effective_smtp_configuration(db, require_ready=True)
-    if not configuration or not user.email:
+    if not configuration or not user.email or (require_verified and not user.email_verified_at):
         raise HTTPException(
             status.HTTP_503_SERVICE_UNAVAILABLE,
             {
@@ -108,6 +128,16 @@ def send_email_challenge(db: Session, user: User, otp: str) -> None:
                 "message": "Email verification could not be delivered. Try again later.",
             },
         ) from exc
+    record_audit(
+        db,
+        action="auth.email_otp_sent",
+        actor=user,
+        target_type="user",
+        target_id=str(user.id),
+        source_ip=None,
+        metadata={"purpose": purpose, "destination": mask_email(user.email)},
+    )
+    db.commit()
 
 
 def next_authentication_step(db: Session, user: User, request: Request) -> dict:
@@ -146,7 +176,9 @@ def next_authentication_step(db: Session, user: User, request: Request) -> dict:
             otp=otp,
         )
         if otp:
-            send_email_challenge(db, user, otp)
+            send_email_challenge(
+                db, user, otp, require_verified=True, purpose="login_second_factor"
+            )
         return challenge_response(token, user, state="second_factor_required", method=method)
     return session_response(db, user, request)
 
@@ -241,7 +273,9 @@ def resend_challenge(
         )
     user = db.get(User, pending.user_id)
     otp = f"{secrets.randbelow(1_000_000):06d}"
-    send_email_challenge(db, user, otp)
+    send_email_challenge(
+        db, user, otp, require_verified=True, purpose="login_second_factor_resend"
+    )
     pending.otp_hash = hash_token(otp)
     pending.expires_at = now + timedelta(minutes=get_settings().email_otp_ttl_minutes)
     pending.resend_available_at = now + timedelta(seconds=get_settings().email_otp_resend_seconds)
@@ -329,6 +363,20 @@ def email_otp_allowed(db: Session) -> bool:
     return bool((setting.value_json if setting else {}).get("allow_email_otp", True))
 
 
+def require_owned_email_otp_enrollment(
+    db: Session, token: str, user: User
+) -> PendingAuthentication:
+    pending = require_pending_authentication(
+        db, token, required_action="email_otp_enrollment"
+    )
+    if pending.user_id != user.id or pending.method != "email":
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            {"code": "challenge_forbidden", "message": "Verification challenge is unavailable."},
+        )
+    return pending
+
+
 @router.get("/auth/two-factor/methods")
 def two_factor_methods(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     return {
@@ -339,6 +387,8 @@ def two_factor_methods(user: User = Depends(get_current_user), db: Session = Dep
                 and get_effective_smtp_configuration(db, require_ready=True)
                 and user.email
             ),
+            "email_verified": bool(user.email and user.email_verified_at),
+            "email_destination": mask_email(user.email),
         }
     }
 
@@ -368,12 +418,13 @@ def set_two_factor_method(
             not email_otp_allowed(db)
             or not get_effective_smtp_configuration(db, require_ready=True)
             or not user.email
+            or not user.email_verified_at
         ):
             raise HTTPException(
                 status.HTTP_409_CONFLICT,
                 {
                     "code": "email_otp_unavailable",
-                    "message": "Test and enable SMTP and add an account email first.",
+                    "message": "Verify your official account email before selecting Email OTP.",
                 },
             )
     user.two_factor_required = True
@@ -389,6 +440,181 @@ def set_two_factor_method(
     )
     db.commit()
     return {"data": {"method": payload.method, "required": True}}
+
+
+
+
+@router.get("/auth/email-otp/status")
+def email_otp_status(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    smtp_available = bool(
+        email_otp_allowed(db) and get_effective_smtp_configuration(db, require_ready=True)
+    )
+    pending = db.scalar(
+        select(PendingAuthentication)
+        .where(
+            PendingAuthentication.user_id == user.id,
+            PendingAuthentication.required_action == "email_otp_enrollment",
+            PendingAuthentication.consumed_at.is_(None),
+        )
+        .order_by(PendingAuthentication.created_at.desc())
+    )
+    now = datetime.now(UTC)
+    status_value = (
+        "enabled"
+        if user.two_factor_method == "email" and user.email_verified_at
+        else "not_configured"
+    )
+    if pending and utc_aware(pending.expires_at) > now:
+        status_value = "verification_required"
+    if not user.email:
+        status_value = "no_email"
+    elif not smtp_available:
+        status_value = "unavailable"
+    return {
+        "data": {
+            "status": status_value,
+            "destination": mask_email(user.email),
+            "email_verified_at": user.email_verified_at,
+            "pending_token": None,
+            "cooldown_seconds": max(
+                0,
+                int((utc_aware(pending.resend_available_at or now) - now).total_seconds()),
+            )
+            if pending
+            else 0,
+        }
+    }
+
+
+@router.post("/auth/email-otp/start")
+def start_email_otp_enrollment(
+    request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)
+):
+    if not email_otp_allowed(db) or not get_effective_smtp_configuration(db, require_ready=True):
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            {"code": "email_otp_unavailable", "message": "Email OTP is not available."},
+        )
+    if not user.email:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            {"code": "email_required", "message": "Add an official account email first."},
+        )
+    now = datetime.now(UTC)
+    existing = db.scalar(
+        select(PendingAuthentication)
+        .where(
+            PendingAuthentication.user_id == user.id,
+            PendingAuthentication.required_action == "email_otp_enrollment",
+            PendingAuthentication.method == "email",
+            PendingAuthentication.consumed_at.is_(None),
+        )
+        .order_by(PendingAuthentication.created_at.desc())
+    )
+    if existing and utc_aware(existing.expires_at) > now:
+        resend_at = utc_aware(existing.resend_available_at or now)
+        if resend_at > now:
+            raise HTTPException(
+                status.HTTP_429_TOO_MANY_REQUESTS,
+                {
+                    "code": "resend_cooldown",
+                    "message": "Wait before requesting another verification code.",
+                    "cooldown_seconds": int((resend_at - now).total_seconds()),
+                },
+            )
+        existing.consumed_at = now
+    otp = f"{secrets.randbelow(1_000_000):06d}"
+    token, pending = create_pending_authentication(
+        db,
+        user,
+        required_action="email_otp_enrollment",
+        method="email",
+        source_ip=request_ip(request),
+        user_agent=request.headers.get("user-agent"),
+        otp=otp,
+    )
+    send_email_challenge(db, user, otp, require_verified=False, purpose="email_otp_enrollment")
+    return {
+        "data": {
+            "pending_token": token,
+            "destination": mask_email(user.email),
+            "expires_in_seconds": get_settings().pending_auth_ttl_minutes * 60,
+            "cooldown_seconds": get_settings().email_otp_resend_seconds,
+            "status": "verification_required",
+        }
+    }
+
+
+@router.post("/auth/email-otp/resend")
+def resend_email_otp_enrollment(
+    payload: ChallengeTokenRequest,
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    pending = require_owned_email_otp_enrollment(db, payload.pending_token, user)
+    now = datetime.now(UTC)
+    if pending.resend_available_at and utc_aware(pending.resend_available_at) > now:
+        raise HTTPException(
+            status.HTTP_429_TOO_MANY_REQUESTS,
+            {"code": "resend_cooldown", "message": "Wait before requesting another code."},
+        )
+    user = db.get(User, pending.user_id)
+    otp = f"{secrets.randbelow(1_000_000):06d}"
+    send_email_challenge(
+        db, user, otp, require_verified=False, purpose="email_otp_enrollment_resend"
+    )
+    pending.otp_hash = hash_token(otp)
+    pending.expires_at = now + timedelta(minutes=get_settings().email_otp_ttl_minutes)
+    pending.resend_available_at = now + timedelta(seconds=get_settings().email_otp_resend_seconds)
+    pending.attempt_count = 0
+    record_audit(
+        db,
+        action="auth.email_otp_resent",
+        actor=user,
+        target_type="pending_authentication",
+        target_id=str(pending.id),
+        source_ip=request_ip(request),
+        metadata={"required_action": "email_otp_enrollment"},
+    )
+    db.commit()
+    return {"data": {"resent": True, "cooldown_seconds": get_settings().email_otp_resend_seconds}}
+
+
+@router.post("/auth/email-otp/verify")
+def verify_email_otp_enrollment(
+    payload: ChallengeVerifyRequest,
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    pending = require_owned_email_otp_enrollment(db, payload.pending_token, user)
+    user = verify_email_otp(db, pending, payload.code)
+    user.email_verified_at = datetime.now(UTC)
+    user.two_factor_required = True
+    user.two_factor_method = "email"
+    record_audit(
+        db,
+        action="auth.email_otp_verified",
+        actor=user,
+        target_type="user",
+        target_id=str(user.id),
+        source_ip=request_ip(request),
+        metadata={"destination": mask_email(user.email)},
+    )
+    record_audit(
+        db,
+        action="auth.two_factor_method_changed",
+        actor=user,
+        target_type="user",
+        target_id=str(user.id),
+        source_ip=request_ip(request),
+        metadata={"method": "email"},
+    )
+    db.commit()
+    return {
+        "data": {"status": "enabled", "method": "email", "destination": mask_email(user.email)}
+    }
 
 
 @router.get("/auth/me")

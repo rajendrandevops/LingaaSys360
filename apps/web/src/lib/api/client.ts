@@ -92,7 +92,7 @@ export type EmailConfiguration = {
   security_mode: 'starttls' | 'tls' | 'none';
   sender_address: string;
   sender_display_name: string;
-  auth_username: string | null;
+  authentication_configured: boolean;
   password_configured: boolean;
   test_recipient: string | null;
   timeout_seconds: number;
@@ -114,6 +114,7 @@ export type AdminUser = {
   username: string;
   display_name: string;
   email: string | null;
+  email_verified_at: string | null;
   is_super_admin: boolean;
   roles: string[];
   permissions: string[];
@@ -127,6 +128,50 @@ export type AdminUser = {
   password_change_required: boolean;
   two_factor_required: boolean;
   two_factor_method: 'totp' | 'email' | null;
+};
+
+export type EmailOtpStatus = {
+  status:
+    | 'enabled'
+    | 'verification_required'
+    | 'not_configured'
+    | 'no_email'
+    | 'unavailable';
+  destination: string | null;
+  email_verified_at: string | null;
+  pending_token: string | null;
+  cooldown_seconds: number;
+};
+
+export type EmailOtpStart = {
+  pending_token: string;
+  destination: string | null;
+  expires_in_seconds: number;
+  cooldown_seconds: number;
+  status: 'verification_required';
+};
+
+export type UserActivity = {
+  user: AdminUser;
+  summary: {
+    last_successful_login_at: string | null;
+    last_logout_at: string | null;
+    active_session_count: number;
+    two_factor_method: 'totp' | 'email' | null;
+    two_factor_required: boolean;
+    email_verified_at: string | null;
+    account_status: AdminUser['account_status'];
+  };
+  sessions: Array<{
+    id: string;
+    created_at: string;
+    last_activity_at: string;
+    expires_at: string;
+    revoked_at: string | null;
+    status: 'active' | 'expired' | 'revoked';
+    source_ip: string | null;
+  }>;
+  events: Array<Record<string, unknown>>;
 };
 
 export type ApiPolicy = {
@@ -350,12 +395,37 @@ export const api = {
       body: JSON.stringify({ code }),
     }),
   twoFactorMethods: () =>
-    request<{ totp: boolean; email: boolean }>('/auth/two-factor/methods'),
+    request<{
+      totp: boolean;
+      email: boolean;
+      email_verified: boolean;
+      email_destination: string | null;
+    }>('/auth/two-factor/methods'),
   setTwoFactorMethod: (method: 'totp' | 'email') =>
     request<{ method: string; required: boolean }>('/auth/two-factor/method', {
       method: 'PUT',
       body: JSON.stringify({ method }),
     }),
+
+  emailOtpStatus: () => request<EmailOtpStatus>('/auth/email-otp/status'),
+  startEmailOtp: () =>
+    request<EmailOtpStart>('/auth/email-otp/start', { method: 'POST' }),
+  resendEmailOtp: (pendingTokenValue: string) =>
+    request<{ resent: boolean; cooldown_seconds: number }>(
+      '/auth/email-otp/resend',
+      {
+        method: 'POST',
+        body: JSON.stringify({ pending_token: pendingTokenValue }),
+      },
+    ),
+  verifyEmailOtp: (pendingTokenValue: string, code: string) =>
+    request<{ status: 'enabled'; method: 'email'; destination: string | null }>(
+      '/auth/email-otp/verify',
+      {
+        method: 'POST',
+        body: JSON.stringify({ pending_token: pendingTokenValue, code }),
+      },
+    ),
   changePassword: async (payload: {
     current_password: string;
     new_password: string;
@@ -542,6 +612,8 @@ export const api = {
   deleteAdminUser: (id: string) =>
     request<void>(`/admin/users/${id}`, { method: 'DELETE' }),
   auditLogs: () => request<Array<Record<string, unknown>>>('/admin/audit'),
+  adminUserActivity: (id: string) =>
+    request<UserActivity>(`/admin/users/${id}/activity`),
   monitoringSummary: () =>
     request<{
       managed_devices: number;

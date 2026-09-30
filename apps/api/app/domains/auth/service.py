@@ -217,6 +217,7 @@ def user_payload(user: User) -> dict:
         "username": user.username,
         "display_name": user.display_name,
         "email": user.email,
+        "email_verified_at": user.email_verified_at,
         "is_super_admin": user.is_super_admin,
         "roles": sorted(role.name for role in user.roles),
         "permissions": sorted(user_permissions(user)),
@@ -520,6 +521,15 @@ def verify_email_otp(db: Session, pending: PendingAuthentication, code: str) -> 
         or not hmac.compare_digest(pending.otp_hash, hash_token(code))
     ):
         pending.attempt_count += 1
+        record_audit(
+            db,
+            action="auth.email_otp_failed",
+            actor=user,
+            target_type="pending_authentication",
+            target_id=str(pending.id),
+            source_ip=pending.source_ip,
+            metadata={"required_action": pending.required_action},
+        )
         db.commit()
         raise HTTPException(
             status.HTTP_400_BAD_REQUEST,
