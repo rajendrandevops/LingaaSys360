@@ -74,6 +74,7 @@ export default function Settings({
   const [smtpReady, setSmtpReady] = useState(false);
   const [recoveryCodes, setRecoveryCodes] = useState<string[]>([]);
   const [email, setEmail] = useState({
+    source: 'database' as 'server' | 'database',
     host: '',
     port: '587',
     mode: 'STARTTLS',
@@ -85,6 +86,7 @@ export default function Settings({
     cc: '',
     enabled: false,
     testStatus: 'not_tested',
+    passwordConfigured: false,
   });
   const [savedEmailSignature, setSavedEmailSignature] = useState('');
   const [privacy, setPrivacy] = useState({
@@ -98,6 +100,7 @@ export default function Settings({
   const notify = useToast();
   function emailConfigurationSignature(value: typeof email) {
     return JSON.stringify({
+      source: value.source,
       host: value.host.trim(),
       port: value.port.trim(),
       mode: value.mode,
@@ -107,6 +110,7 @@ export default function Settings({
       passwordChanged: Boolean(value.password),
       to: value.to.trim(),
       enabled: value.enabled,
+      passwordConfigured: value.passwordConfigured,
     });
   }
   const emailHasUnsavedChanges =
@@ -141,6 +145,7 @@ export default function Settings({
         .then((saved) => {
           if (!current) return;
           const nextEmail = {
+            source: saved.source,
             host: saved.host,
             port: String(saved.port),
             mode: saved.security_mode.toUpperCase(),
@@ -152,6 +157,7 @@ export default function Settings({
             cc: '',
             enabled: saved.is_enabled,
             testStatus: saved.test_status,
+            passwordConfigured: saved.password_configured,
           };
           setEmail(nextEmail);
           setSavedEmailSignature(emailConfigurationSignature(nextEmail));
@@ -349,6 +355,10 @@ export default function Settings({
 
   async function saveEmail(event: FormEvent) {
     event.preventDefault();
+    if (email.source === 'server') {
+      notify('SMTP is managed by server environment variables.', 'error');
+      return;
+    }
     if (
       !email.host ||
       !/^\d+$/.test(email.port) ||
@@ -372,6 +382,7 @@ export default function Settings({
         is_enabled: email.enabled,
       });
       const nextEmail = {
+        source: saved.source,
         host: saved.host,
         port: String(saved.port),
         mode: saved.security_mode.toUpperCase(),
@@ -383,6 +394,7 @@ export default function Settings({
         cc: '',
         enabled: saved.is_enabled,
         testStatus: saved.test_status,
+        passwordConfigured: saved.password_configured,
       };
       setEmail(nextEmail);
       setSavedEmailSignature(emailConfigurationSignature(nextEmail));
@@ -396,13 +408,14 @@ export default function Settings({
     }
   }
   async function testEmail() {
-    if (emailHasUnsavedChanges) {
+    if (email.source === 'database' && emailHasUnsavedChanges) {
       notify('Save the current email configuration before testing.', 'error');
       return;
     }
     try {
-      const result = await api.testEmailConfiguration();
+      const result = await api.testEmailConfiguration(email.to.trim() || null);
       const nextEmail = {
+        source: result.source,
         host: result.host,
         port: String(result.port),
         mode: result.security_mode.toUpperCase(),
@@ -410,10 +423,11 @@ export default function Settings({
         senderName: result.sender_display_name,
         username: result.auth_username ?? '',
         password: '',
-        to: result.test_recipient ?? '',
+        to: result.test_recipient ?? email.to.trim(),
         cc: '',
         enabled: result.is_enabled,
         testStatus: result.test_status,
+        passwordConfigured: result.password_configured,
       };
       setEmail(nextEmail);
       setSavedEmailSignature(emailConfigurationSignature(nextEmail));
@@ -789,122 +803,181 @@ export default function Settings({
                 evaluation → alert → notification service → Zimbra SMTP →
                 configured recipients. Agents do not send administrative email.
               </p>
-              <div className="product-form__grid">
-                <label>
-                  SMTP Host
-                  <input
-                    value={email.host}
-                    onChange={(event) =>
-                      setEmail({ ...email, host: event.target.value })
-                    }
-                    autoComplete="off"
-                  />
-                </label>
-                <label>
-                  SMTP Port
-                  <input
-                    inputMode="numeric"
-                    value={email.port}
-                    onChange={(event) =>
-                      setEmail({ ...email, port: event.target.value })
-                    }
-                  />
-                </label>
-                <label>
-                  Security Mode
-                  <select
-                    value={email.mode}
-                    onChange={(event) =>
-                      setEmail({ ...email, mode: event.target.value })
-                    }
-                  >
-                    <option>STARTTLS</option>
-                    <option>TLS</option>
-                  </select>
-                </label>
-                <label>
-                  Sender Address
-                  <input
-                    type="email"
-                    value={email.sender}
-                    onChange={(event) =>
-                      setEmail({ ...email, sender: event.target.value })
-                    }
-                  />
-                </label>
-                <label>
-                  Sender Display Name
-                  <input
-                    value={email.senderName}
-                    onChange={(event) =>
-                      setEmail({ ...email, senderName: event.target.value })
-                    }
-                  />
-                </label>
-                <label>
-                  Authentication Username
-                  <input
-                    value={email.username}
-                    onChange={(event) =>
-                      setEmail({ ...email, username: event.target.value })
-                    }
-                    autoComplete="off"
-                  />
-                </label>
-                <label>
-                  Password / App Password
-                  <input
-                    type="password"
-                    value={email.password}
-                    onChange={(event) =>
-                      setEmail({ ...email, password: event.target.value })
-                    }
-                    autoComplete="new-password"
-                  />
-                </label>
-                <label>
-                  Test recipient
-                  <input
-                    value={email.to}
-                    onChange={(event) =>
-                      setEmail({ ...email, to: event.target.value })
-                    }
-                    placeholder="administrator@example.com"
-                  />
-                </label>
-              </div>
-              <label className="ops-check">
-                <input
-                  type="checkbox"
-                  checked={email.enabled}
-                  disabled={email.testStatus !== 'passed'}
-                  onChange={(event) =>
-                    setEmail({ ...email, enabled: event.target.checked })
-                  }
-                />
-                Enable SMTP for Email OTP and notifications
-              </label>
-              <p className="ops-hint">
-                Test status: {email.testStatus.replace('_', ' ')}. Email OTP
-                cannot be enabled until a real test succeeds.
-                {emailHasUnsavedChanges
-                  ? ' Save the current email configuration before testing.'
-                  : ''}
-              </p>
-              <div className="ops-actions">
-                <button
-                  type="button"
-                  disabled={emailHasUnsavedChanges}
-                  onClick={() => void testEmail()}
-                >
-                  Test Configuration
-                </button>
-                <button className="ops-primary">Save Configuration</button>
-              </div>
-              <p className="ops-hint">
-                The password field clears after Save or Test. SMTP secrets are
-                encrypted server-side and never returned for display.
-              </p>
+              {email.source === 'server' ? (
+                <>
+                  <div className="ops-facts">
+                    {[
+                      ['Configuration source', 'Server environment'],
+                      ['SMTP Host', email.host || 'Not configured'],
+                      ['SMTP Port', email.port],
+                      ['Security', email.mode],
+                      ['Sender', email.sender || 'Not configured'],
+                      ['Sender Name', email.senderName || 'LingaaSys360'],
+                      [
+                        'Authentication',
+                        email.username ? 'Configured' : 'Not configured',
+                      ],
+                      [
+                        'Password',
+                        email.passwordConfigured
+                          ? 'Configured securely on server'
+                          : 'Not configured',
+                      ],
+                      [
+                        'Email OTP',
+                        email.enabled ? 'Available' : 'Unavailable',
+                      ],
+                    ].map(([label, value]) => (
+                      <div key={label}>
+                        <span>{label}</span>
+                        <strong>{value}</strong>
+                      </div>
+                    ))}
+                  </div>
+                  <label>
+                    Test recipient
+                    <input
+                      type="email"
+                      value={email.to}
+                      onChange={(event) =>
+                        setEmail({ ...email, to: event.target.value })
+                      }
+                      placeholder="administrator@example.com"
+                    />
+                  </label>
+                  <p className="ops-hint">
+                    SMTP credentials are read from server environment variables.
+                    The password is never returned to this console.
+                  </p>
+                  <div className="ops-actions">
+                    <button type="button" onClick={() => void testEmail()}>
+                      Send Test Email
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <p className="ops-hint">
+                    Configuration source: Administration database configuration.
+                  </p>
+                  <div className="product-form__grid">
+                    <label>
+                      SMTP Host
+                      <input
+                        value={email.host}
+                        onChange={(event) =>
+                          setEmail({ ...email, host: event.target.value })
+                        }
+                        autoComplete="off"
+                      />
+                    </label>
+                    <label>
+                      SMTP Port
+                      <input
+                        inputMode="numeric"
+                        value={email.port}
+                        onChange={(event) =>
+                          setEmail({ ...email, port: event.target.value })
+                        }
+                      />
+                    </label>
+                    <label>
+                      Security Mode
+                      <select
+                        value={email.mode}
+                        onChange={(event) =>
+                          setEmail({ ...email, mode: event.target.value })
+                        }
+                      >
+                        <option>STARTTLS</option>
+                        <option>TLS</option>
+                      </select>
+                    </label>
+                    <label>
+                      Sender Address
+                      <input
+                        type="email"
+                        value={email.sender}
+                        onChange={(event) =>
+                          setEmail({ ...email, sender: event.target.value })
+                        }
+                      />
+                    </label>
+                    <label>
+                      Sender Display Name
+                      <input
+                        value={email.senderName}
+                        onChange={(event) =>
+                          setEmail({ ...email, senderName: event.target.value })
+                        }
+                      />
+                    </label>
+                    <label>
+                      Authentication Username
+                      <input
+                        value={email.username}
+                        onChange={(event) =>
+                          setEmail({ ...email, username: event.target.value })
+                        }
+                        autoComplete="off"
+                      />
+                    </label>
+                    <label>
+                      Password / App Password
+                      <input
+                        type="password"
+                        value={email.password}
+                        onChange={(event) =>
+                          setEmail({ ...email, password: event.target.value })
+                        }
+                        autoComplete="new-password"
+                      />
+                    </label>
+                    <label>
+                      Test recipient
+                      <input
+                        value={email.to}
+                        onChange={(event) =>
+                          setEmail({ ...email, to: event.target.value })
+                        }
+                        placeholder="administrator@example.com"
+                      />
+                    </label>
+                  </div>
+                  <label className="ops-check">
+                    <input
+                      type="checkbox"
+                      checked={email.enabled}
+                      disabled={email.testStatus !== 'passed'}
+                      onChange={(event) =>
+                        setEmail({ ...email, enabled: event.target.checked })
+                      }
+                    />
+                    Enable SMTP for Email OTP and notifications
+                  </label>
+                  <p className="ops-hint">
+                    Test status: {email.testStatus.replace('_', ' ')}. Email OTP
+                    cannot be enabled until a real test succeeds.
+                    {emailHasUnsavedChanges
+                      ? ' Save the current email configuration before testing.'
+                      : ''}
+                  </p>
+                  <div className="ops-actions">
+                    <button
+                      type="button"
+                      disabled={emailHasUnsavedChanges}
+                      onClick={() => void testEmail()}
+                    >
+                      Test Configuration
+                    </button>
+                    <button className="ops-primary">Save Configuration</button>
+                  </div>
+                  <p className="ops-hint">
+                    The password field clears after Save or Test. SMTP secrets
+                    are encrypted server-side and never returned for display.
+                  </p>
+                </>
+              )}
             </form>
           )}
           {section === 'privacy' && canSee('privacy') && (

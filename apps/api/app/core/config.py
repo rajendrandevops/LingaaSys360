@@ -16,6 +16,14 @@ class Settings(BaseSettings):
     pending_auth_ttl_minutes: int = Field(default=5, ge=2, le=15)
     email_otp_ttl_minutes: int = Field(default=5, ge=2, le=15)
     email_otp_resend_seconds: int = Field(default=60, ge=30, le=600)
+    smtp_host: str | None = None
+    smtp_port: int = Field(default=587, ge=1, le=65535)
+    smtp_username: str | None = None
+    smtp_password: str | None = None
+    smtp_from_email: str | None = None
+    smtp_from_name: str = "LingaaSys360"
+    smtp_security_mode: str = "starttls"
+    smtp_timeout_seconds: int = Field(default=10, ge=3, le=60)
 
 
 @lru_cache

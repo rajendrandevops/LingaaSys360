@@ -86,6 +86,7 @@ export type OrganizationProfile = {
 
 export type EmailConfiguration = {
   configured: boolean;
+  source: 'server' | 'database';
   host: string;
   port: number;
   security_mode: 'starttls' | 'tls' | 'none';
@@ -397,9 +398,10 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify(payload),
     }),
-  testEmailConfiguration: () =>
+  testEmailConfiguration: (testRecipient?: string | null) =>
     request<EmailConfiguration>('/settings/notifications/email/test', {
       method: 'POST',
+      body: JSON.stringify({ test_recipient: testRecipient || null }),
     }),
   securitySettings: () =>
     request<{

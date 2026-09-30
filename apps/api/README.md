@@ -26,8 +26,10 @@ only as digests.
 
 FastAPI permission dependencies are authoritative. Administrative mutations
 create audit records that exclude passwords, OTPs, encryption keys, SMTP
-passwords, and session tokens. Email delivery stays disabled until SMTP is
-saved, tested successfully, and explicitly enabled.
+passwords, and session tokens. Email delivery can use authoritative server-managed `LINGAASYS_SMTP_*`
+configuration when complete and valid. If server SMTP is absent or incomplete,
+the API falls back to the database SMTP configuration, which stays disabled
+until saved, tested successfully, and explicitly enabled.
 
 ## Commands
 

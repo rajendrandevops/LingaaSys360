@@ -1,10 +1,14 @@
+import json
 import uuid
 from datetime import UTC, datetime, timedelta
 
+import pytest
 from sqlalchemy import select
 
+from app.core.config import get_settings
 from app.core.security import hash_password, hash_token, reveal_secret
 from app.domains.auth.service import _totp_code, create_pending_authentication
+from app.domains.notifications.service import EffectiveSmtpConfiguration, send_smtp_message
 from app.models.entities import (
     AuditLog,
     AuthSession,
@@ -17,6 +21,34 @@ from app.models.entities import (
     TotpEnrollment,
     User,
 )
+
+
+@pytest.fixture(autouse=True)
+def clear_settings_cache():
+    get_settings.cache_clear()
+    yield
+    get_settings.cache_clear()
+
+
+def configure_server_smtp(monkeypatch, *, password="<server-smtp-secret>"):
+    values = {
+        "LINGAASYS_SMTP_HOST": "mail.example.com",
+        "LINGAASYS_SMTP_PORT": "587",
+        "LINGAASYS_SMTP_USERNAME": "notifications@example.com",
+        "LINGAASYS_SMTP_PASSWORD": password,
+        "LINGAASYS_SMTP_FROM_EMAIL": "notifications@example.com",
+        "LINGAASYS_SMTP_FROM_NAME": "LingaaSys360",
+        "LINGAASYS_SMTP_SECURITY_MODE": "starttls",
+        "LINGAASYS_SMTP_TIMEOUT_SECONDS": "10",
+    }
+    for key, value in values.items():
+        monkeypatch.setenv(key, value)
+    get_settings.cache_clear()
+    return password
+
+
+def assert_secret_absent(payload, secret):
+    assert secret not in json.dumps(payload)
 
 
 def enroll_totp(client, session_factory, headers):
@@ -530,6 +562,241 @@ def test_smtp_transport_change_rejected_when_active_email_otp_user_depends_on_it
         assert configuration.host == "smtp.example.test"
         assert configuration.is_enabled is True
         assert configuration.test_status == "passed"
+
+
+def test_server_smtp_configuration_is_recognized(authenticated, monkeypatch):
+    client, _, headers = authenticated
+    secret = configure_server_smtp(monkeypatch)
+    response = client.get("/api/v1/settings/notifications/email", headers=headers)
+    assert response.status_code == 200
+    data = response.json()["data"]
+    assert data["configured"] is True
+    assert data["source"] == "server"
+    assert data["host"] == "mail.example.com"
+    assert data["port"] == 587
+    assert data["security_mode"] == "starttls"
+    assert data["sender_address"] == "notifications@example.com"
+    assert data["auth_username"] == "notifications@example.com"
+    assert data["password_configured"] is True
+    assert "password" not in data
+    assert_secret_absent(response.json(), secret)
+
+
+def test_server_smtp_takes_precedence_over_database_smtp(authenticated, monkeypatch):
+    client, session_factory, headers = authenticated
+    configure_server_smtp(monkeypatch)
+    with session_factory() as db:
+        db.add(
+            NotificationConfiguration(
+                provider="smtp",
+                host="database-smtp.example.test",
+                port=587,
+                security_mode="starttls",
+                sender_address="db-no-reply@example.com",
+                test_recipient="admin@example.com",
+                test_status="passed",
+                is_enabled=True,
+            )
+        )
+        db.commit()
+    data = client.get("/api/v1/settings/notifications/email", headers=headers).json()["data"]
+    assert data["source"] == "server"
+    assert data["host"] == "mail.example.com"
+
+
+def test_missing_server_smtp_falls_back_to_database_configuration(authenticated):
+    client, session_factory, headers = authenticated
+    with session_factory() as db:
+        db.add(
+            NotificationConfiguration(
+                provider="smtp",
+                host="database-smtp.example.test",
+                port=587,
+                security_mode="starttls",
+                sender_address="db-no-reply@example.com",
+                test_recipient="admin@example.com",
+                test_status="passed",
+                is_enabled=True,
+            )
+        )
+        db.commit()
+    data = client.get("/api/v1/settings/notifications/email", headers=headers).json()["data"]
+    assert data["source"] == "database"
+    assert data["host"] == "database-smtp.example.test"
+
+
+def test_incomplete_server_smtp_does_not_expose_secret(authenticated, monkeypatch):
+    client, _, headers = authenticated
+    secret = "<incomplete-server-smtp-secret>"
+    monkeypatch.setenv("LINGAASYS_SMTP_HOST", "mail.example.com")
+    monkeypatch.setenv("LINGAASYS_SMTP_PASSWORD", secret)
+    get_settings.cache_clear()
+    response = client.get("/api/v1/settings/notifications/email", headers=headers)
+    assert response.status_code == 200
+    assert response.json()["data"]["configured"] is False
+    assert response.json()["data"]["source"] == "database"
+    assert_secret_absent(response.json(), secret)
+
+
+def test_test_email_uses_server_smtp_and_supplied_recipient(authenticated, monkeypatch):
+    client, _, headers = authenticated
+    configure_server_smtp(monkeypatch)
+    delivered = {}
+
+    def fake_send(configuration, *, recipient, subject, body):
+        delivered["source"] = configuration.source
+        delivered["host"] = configuration.host
+        delivered["recipient"] = recipient
+        delivered["subject"] = subject
+
+    monkeypatch.setattr("app.domains.settings.router.send_smtp_message", fake_send)
+    response = client.post(
+        "/api/v1/settings/notifications/email/test",
+        headers=headers,
+        json={"test_recipient": "owner@example.com"},
+    )
+    assert response.status_code == 200
+    assert response.json()["data"]["source"] == "server"
+    assert delivered == {
+        "source": "server",
+        "host": "mail.example.com",
+        "recipient": "owner@example.com",
+        "subject": "LingaaSys360 email configuration test",
+    }
+
+
+def test_database_smtp_test_still_uses_saved_recipient(authenticated, monkeypatch):
+    client, session_factory, headers = authenticated
+    delivered = {}
+
+    def fake_send(configuration, *, recipient, subject, body):
+        delivered["source"] = configuration.source
+        delivered["host"] = configuration.host
+        delivered["recipient"] = recipient
+
+    monkeypatch.setattr("app.domains.settings.router.send_smtp_message", fake_send)
+    with session_factory() as db:
+        db.add(
+            NotificationConfiguration(
+                provider="smtp",
+                host="database-smtp.example.test",
+                port=587,
+                security_mode="starttls",
+                sender_address="db-no-reply@example.com",
+                test_recipient="admin@example.com",
+                test_status="not_tested",
+                is_enabled=False,
+            )
+        )
+        db.commit()
+    response = client.post("/api/v1/settings/notifications/email/test", headers=headers)
+    assert response.status_code == 200
+    assert response.json()["data"]["source"] == "database"
+    assert delivered == {
+        "source": "database",
+        "host": "database-smtp.example.test",
+        "recipient": "admin@example.com",
+    }
+
+
+def test_email_otp_readiness_and_login_use_server_smtp(api, monkeypatch):
+    client, session_factory = api
+    configure_server_smtp(monkeypatch)
+    monkeypatch.setattr("app.domains.auth.router.secrets.randbelow", lambda _: 123456)
+    delivered = {}
+
+    def fake_send(configuration, *, recipient, subject, body):
+        delivered["source"] = configuration.source
+        delivered["host"] = configuration.host
+        delivered["recipient"] = recipient
+        delivered["body"] = body
+
+    monkeypatch.setattr("app.domains.auth.router.send_smtp_message", fake_send)
+    with session_factory() as db:
+        user = User(
+            username="server-email-user",
+            display_name="Server Email User",
+            email="server-email-user@example.com",
+            password_hash=hash_password("Server!EmailPassphrase88"),
+            two_factor_required=True,
+            two_factor_method="email",
+        )
+        db.add(user)
+        db.commit()
+    token = client.post(
+        "/api/v1/auth/login",
+        json={"username": "server-email-user", "password": "Server!EmailPassphrase88"},
+    ).json()["data"]["pending_token"]
+    assert delivered["source"] == "server"
+    assert delivered["host"] == "mail.example.com"
+    assert delivered["recipient"] == "server-email-user@example.com"
+    assert "123456" in delivered["body"]
+    verified = client.post(
+        "/api/v1/auth/challenge/verify",
+        json={"pending_token": token, "code": "123456"},
+    )
+    assert verified.status_code == 200
+
+
+def test_email_otp_methods_recognize_server_smtp(authenticated, monkeypatch):
+    client, _, headers = authenticated
+    configure_server_smtp(monkeypatch)
+    response = client.get("/api/v1/auth/two-factor/methods", headers=headers)
+    assert response.status_code == 200
+    assert response.json()["data"]["email"] is True
+
+
+def test_starttls_uses_verified_ssl_context(monkeypatch):
+    context = object()
+    events = {}
+
+    class FakeSmtp:
+        def __init__(self, host, port, timeout):
+            events["host"] = host
+            events["port"] = port
+            events["timeout"] = timeout
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def starttls(self, *, context):
+            events["starttls_context"] = context
+
+        def login(self, username, password):
+            events["login"] = (username, password)
+
+        def send_message(self, message):
+            events["to"] = message["To"]
+
+    monkeypatch.setattr(
+        "app.domains.notifications.service.ssl.create_default_context", lambda: context
+    )
+    monkeypatch.setattr("app.domains.notifications.service.smtplib.SMTP", FakeSmtp)
+    configuration = EffectiveSmtpConfiguration(
+        source="server",
+        host="mail.example.com",
+        port=587,
+        security_mode="starttls",
+        sender_address="notifications@example.com",
+        sender_display_name="LingaaSys360",
+        auth_username="notifications@example.com",
+        password="<server-smtp-secret>",
+        timeout_seconds=10,
+    )
+    send_smtp_message(
+        configuration,
+        recipient="owner@example.com",
+        subject="Test",
+        body="Body",
+    )
+    assert events["host"] == "mail.example.com"
+    assert events["port"] == 587
+    assert events["starttls_context"] is context
+    assert events["login"] == ("notifications@example.com", "<server-smtp-secret>")
+    assert not hasattr(get_settings(), "smtp_skip_ssl_verify")
 
 
 def test_security_policy_persists_timeout_and_password_expiry(authenticated):

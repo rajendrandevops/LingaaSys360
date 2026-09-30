@@ -28,6 +28,12 @@ in LINGAASYS_SECRET_ENCRYPTION_KEY. The local npm run db:setup helper generates
 both secrets without displaying them. The environment file is ignored by Git.
 Never place production or SMTP credentials in this repository.
 
+Server-managed SMTP/Zimbra can be supplied with `LINGAASYS_SMTP_*` variables
+in a protected server environment file. When those variables form a complete
+valid SMTP configuration, they are authoritative and the Administration UI
+shows SMTP as read-only server-managed configuration. Use placeholders only in
+repository examples; real SMTP passwords must never be committed.
+
 ## 2. Start the API
 
 From the repository root:

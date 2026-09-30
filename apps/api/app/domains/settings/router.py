@@ -11,9 +11,15 @@ from app.core.audit import record_audit
 from app.core.database import get_db
 from app.core.security import protect_secret
 from app.domains.auth.dependencies import request_ip, require_permissions
-from app.domains.notifications.service import send_smtp_message
+from app.domains.notifications.service import (
+    EffectiveSmtpConfiguration,
+    get_effective_smtp_configuration,
+    send_smtp_message,
+    server_smtp_configuration,
+)
 from app.domains.settings.schemas import (
     EmailConfigurationUpdate,
+    EmailTestRequest,
     OrganizationUpdate,
     PrivacyUpdate,
     SecuritySettingsUpdate,
@@ -240,10 +246,11 @@ def reject_if_email_otp_users_depend_on_smtp(
     )
 
 
-def serialize_email(config: NotificationConfiguration | None) -> dict:
+def serialize_email(config: EffectiveSmtpConfiguration | None) -> dict:
     if not config:
         return {
             "configured": False,
+            "source": "database",
             "host": "",
             "port": 587,
             "security_mode": "starttls",
@@ -259,13 +266,14 @@ def serialize_email(config: NotificationConfiguration | None) -> dict:
         }
     return {
         "configured": True,
+        "source": config.source,
         "host": config.host,
         "port": config.port,
         "security_mode": config.security_mode,
         "sender_address": config.sender_address,
         "sender_display_name": config.sender_display_name,
         "auth_username": config.auth_username,
-        "password_configured": bool(config.password_ciphertext),
+        "password_configured": config.password_configured,
         "test_recipient": config.test_recipient,
         "timeout_seconds": config.timeout_seconds,
         "is_enabled": config.is_enabled,
@@ -279,7 +287,7 @@ def get_email_configuration(
     db: Session = Depends(get_db),
     _: User = Depends(require_permissions("notification_settings:view")),
 ):
-    return {"data": serialize_email(email_configuration(db))}
+    return {"data": serialize_email(get_effective_smtp_configuration(db))}
 
 
 @router.put("/settings/notifications/email")
@@ -289,6 +297,14 @@ def save_email_configuration(
     db: Session = Depends(get_db),
     user: User = Depends(require_permissions("notification_settings:configure")),
 ):
+    if server_smtp_configuration():
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            {
+                "code": "server_smtp_authoritative",
+                "message": "SMTP is managed by server environment variables. Database SMTP settings cannot override it.",
+            },
+        )
     config = email_configuration(db)
     if not config:
         config = NotificationConfiguration(
@@ -340,49 +356,62 @@ def save_email_configuration(
     )
     db.commit()
     db.refresh(config)
-    return {"data": serialize_email(config)}
+    return {"data": serialize_email(get_effective_smtp_configuration(db))}
 
 
 @router.post("/settings/notifications/email/test")
 def test_email_configuration(
     request: Request,
+    payload: EmailTestRequest | None = None,
     db: Session = Depends(get_db),
     user: User = Depends(require_permissions("notification_settings:configure")),
 ):
-    config = email_configuration(db)
-    if not config or not config.test_recipient:
+    config = get_effective_smtp_configuration(db)
+    recipient = str(payload.test_recipient).lower() if payload and payload.test_recipient else None
+    if not config:
         raise HTTPException(
             status.HTTP_409_CONFLICT,
-            {"code": "smtp_incomplete", "message": "Save a test recipient before testing email."},
+            {"code": "smtp_incomplete", "message": "Configure SMTP before testing email."},
+        )
+    if config.source == "database" and not recipient:
+        recipient = config.test_recipient
+    if not recipient:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            {"code": "smtp_incomplete", "message": "Enter a test recipient before testing email."},
         )
     try:
         send_smtp_message(
             config,
-            recipient=config.test_recipient,
+            recipient=recipient,
             subject="LingaaSys360 email configuration test",
             body="Your LingaaSys360 server-side SMTP configuration is working.",
         )
     except (OSError, RuntimeError, smtplib.SMTPException) as exc:
-        config.test_status = "failed"
-        config.last_tested_at = datetime.now(UTC)
-        db.commit()
+        db_config = email_configuration(db) if config.source == "database" else None
+        if db_config:
+            db_config.test_status = "failed"
+            db_config.last_tested_at = datetime.now(UTC)
+            db.commit()
         raise HTTPException(
             status.HTTP_502_BAD_GATEWAY,
             {"code": "smtp_test_failed", "message": "The email server test did not succeed."},
         ) from exc
-    config.test_status = "passed"
-    config.last_tested_at = datetime.now(UTC)
+    db_config = email_configuration(db) if config.source == "database" else None
+    if db_config:
+        db_config.test_status = "passed"
+        db_config.last_tested_at = datetime.now(UTC)
     record_audit(
         db,
         action="settings.notification_tested",
         actor=user,
         target_type="notification_configuration",
-        target_id=str(config.id),
+        target_id=str(db_config.id) if db_config else "server",
         source_ip=request_ip(request),
-        metadata={"provider": "smtp", "result": "passed"},
+        metadata={"provider": "smtp", "result": "passed", "source": config.source},
     )
     db.commit()
-    return {"data": serialize_email(config)}
+    return {"data": serialize_email(get_effective_smtp_configuration(db))}
 
 
 @router.get("/settings/privacy")

@@ -37,10 +37,9 @@ from app.domains.auth.service import (
     verify_login_totp,
     verify_totp_enrollment,
 )
-from app.domains.notifications.service import send_smtp_message
+from app.domains.notifications.service import get_effective_smtp_configuration, send_smtp_message
 from app.models.entities import (
     AuthSession,
-    NotificationConfiguration,
     SystemSetting,
     TotpEnrollment,
     User,
@@ -84,18 +83,8 @@ def challenge_response(
     }
 
 
-def smtp_configuration(db: Session) -> NotificationConfiguration | None:
-    return db.scalar(
-        select(NotificationConfiguration).where(
-            NotificationConfiguration.provider == "smtp",
-            NotificationConfiguration.is_enabled.is_(True),
-            NotificationConfiguration.test_status == "passed",
-        )
-    )
-
-
 def send_email_challenge(db: Session, user: User, otp: str) -> None:
-    configuration = smtp_configuration(db)
+    configuration = get_effective_smtp_configuration(db, require_ready=True)
     if not configuration or not user.email:
         raise HTTPException(
             status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -342,10 +331,16 @@ def email_otp_allowed(db: Session) -> bool:
 
 @router.get("/auth/two-factor/methods")
 def two_factor_methods(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    return {"data": {
-        "totp": True,
-        "email": bool(email_otp_allowed(db) and smtp_configuration(db) and user.email),
-    }}
+    return {
+        "data": {
+            "totp": True,
+            "email": bool(
+                email_otp_allowed(db)
+                and get_effective_smtp_configuration(db, require_ready=True)
+                and user.email
+            ),
+        }
+    }
 
 
 @router.put("/auth/two-factor/method")
@@ -369,7 +364,11 @@ def set_two_factor_method(
                 {"code": "totp_not_verified", "message": "Verify an authenticator app first."},
             )
     else:
-        if not email_otp_allowed(db) or not smtp_configuration(db) or not user.email:
+        if (
+            not email_otp_allowed(db)
+            or not get_effective_smtp_configuration(db, require_ready=True)
+            or not user.email
+        ):
             raise HTTPException(
                 status.HTTP_409_CONFLICT,
                 {

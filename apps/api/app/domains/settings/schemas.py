@@ -7,6 +7,10 @@ class OrganizationUpdate(BaseModel):
     timezone: str = Field(default="Asia/Kolkata", min_length=3, max_length=80)
 
 
+class EmailTestRequest(BaseModel):
+    test_recipient: EmailStr | None = None
+
+
 class EmailConfigurationUpdate(BaseModel):
     host: str = Field(min_length=1, max_length=255, pattern=r"^[A-Za-z0-9][A-Za-z0-9.-]*$")
     port: int = Field(ge=1, le=65535)
