@@ -64,6 +64,36 @@ pipeline {
                 '''
             }
         }
+
+        stage('Package Test Release') {
+            steps {
+                sh '''
+                    set -eu
+
+                    COMMIT_SHA="$(git rev-parse --short=12 HEAD)"
+                    PACKAGE="lingaasys360-${COMMIT_SHA}.tar.gz"
+
+                    echo "===== PACKAGE TEST RELEASE ====="
+                    echo "Commit: ${COMMIT_SHA}"
+
+                    rm -rf .release
+                    mkdir -p .release/apps/api
+                    mkdir -p .release/apps/web
+
+                    cp -a apps/api/app .release/apps/api/
+                    cp -a apps/api/migrations .release/apps/api/
+                    cp apps/api/alembic.ini .release/apps/api/
+                    cp apps/api/pyproject.toml .release/apps/api/
+
+                    cp -a apps/web/dist .release/apps/web/
+
+                    tar -C .release -czf "${PACKAGE}" .
+
+                    echo "Package: ${PACKAGE}"
+                    tar -tzf "${PACKAGE}"
+                '''
+            }
+        }
     }
 
     post {
