@@ -22,7 +22,7 @@ import './departments.css';
 
 type Department = OperationalDepartment;
 type Draft = Omit<Department, 'id'> & { id?: string };
-type DetailTab = 'employees' | 'devices' | 'activity' | 'settings';
+type DetailTab = 'overview' | 'employees' | 'devices' | 'settings';
 const emptyDraft: Draft = {
   name: '',
   code: '',
@@ -30,10 +30,19 @@ const emptyDraft: Draft = {
   manager: '',
   status: 'Active',
 };
+function hashParams() {
+  return new URLSearchParams(window.location.hash.split('?')[1] ?? '');
+}
 function requestedDepartment() {
-  return new URLSearchParams(window.location.hash.split('?')[1] ?? '').get(
-    'department',
-  );
+  return hashParams().get('department');
+}
+function requestedTab(): DetailTab {
+  const section = hashParams().get('section');
+  return section === 'employees' ||
+    section === 'devices' ||
+    section === 'settings'
+    ? section
+    : 'overview';
 }
 
 export default function Departments({
@@ -50,7 +59,7 @@ export default function Departments({
   const [draft, setDraft] = useState<Draft | null>(null);
   const [errors, setErrors] = useState<{ name?: string; code?: string }>({});
   const [deleteTarget, setDeleteTarget] = useState<Department | null>(null);
-  const [tab, setTab] = useState<DetailTab>('employees');
+  const [tab, setTab] = useState<DetailTab>(requestedTab);
   const formRef = useRef<HTMLDialogElement>(null);
   const deleteRef = useRef<HTMLDialogElement>(null);
   useEffect(() => {
@@ -59,7 +68,7 @@ export default function Departments({
   useEffect(() => {
     const onHash = () => {
       setSelectedId(requestedDepartment());
-      setTab('employees');
+      setTab(requestedTab());
     };
     window.addEventListener('hashchange', onHash);
     return () => window.removeEventListener('hashchange', onHash);
@@ -278,14 +287,19 @@ export default function Departments({
             role="tablist"
             aria-label="Department details"
           >
-            {(['employees', 'devices', 'activity', 'settings'] as const).map(
+            {(['overview', 'employees', 'devices', 'settings'] as const).map(
               (item) => (
                 <button
                   type="button"
                   role="tab"
                   aria-selected={tab === item}
                   key={item}
-                  onClick={() => setTab(item)}
+                  onClick={() => {
+                    setTab(item);
+                    window.location.hash = `#/departments?department=${encodeURIComponent(
+                      selected.id,
+                    )}&section=${item}`;
+                  }}
                 >
                   {item[0].toUpperCase() + item.slice(1)}
                 </button>
@@ -293,7 +307,43 @@ export default function Departments({
             )}
           </div>
           <section className="org-dept__detail" role="tabpanel">
-            {tab === 'employees' ? (
+            {tab === 'overview' ? (
+              <>
+                <h2>Overview</h2>
+                <p>
+                  Department identity, staffing, and device assignment summary.
+                </p>
+                <div className="ops-facts">
+                  {[
+                    ['Department code', selected.code || 'Not set'],
+                    ['Manager', selected.manager || 'Manager not assigned'],
+                    [
+                      'Employees',
+                      String(
+                        employees.filter(
+                          (employee) => employee.departmentId === selected.id,
+                        ).length,
+                      ),
+                    ],
+                    [
+                      'Assigned devices',
+                      String(
+                        devices.filter(
+                          (device) =>
+                            device.assignment?.departmentId === selected.id,
+                        ).length,
+                      ),
+                    ],
+                    ['Status', selected.status],
+                  ].map(([label, value]) => (
+                    <div key={label}>
+                      <span>{label}</span>
+                      <strong>{value}</strong>
+                    </div>
+                  ))}
+                </div>
+              </>
+            ) : tab === 'employees' ? (
               <>
                 <h2>Employees</h2>
                 {employees.filter(
@@ -307,12 +357,14 @@ export default function Departments({
                       .map((employee) => (
                         <a
                           className="org-dept__employee-card"
-                          href={`#/employees?employee=${encodeURIComponent(employee.id)}`}
+                          href={`#/employees/${encodeURIComponent(
+                            employee.id,
+                          )}?department=${encodeURIComponent(selected.id)}`}
                           key={employee.id}
                         >
                           <strong>{employee.name}</strong>
                           <span>
-                            {employee.id} ·{' '}
+                            {employee.employeeCode} ·{' '}
                             {employee.devices[0]?.observedSessions[0]
                               ?.username || 'No session observed'}
                           </span>
@@ -369,15 +421,6 @@ export default function Departments({
                 ) : (
                   <p>No devices are assigned to this department.</p>
                 )}
-              </>
-            ) : tab === 'activity' ? (
-              <>
-                <h2>Activity</h2>
-                <p>Activity is not available for this department.</p>
-                <small>
-                  Future activity views require authorized managed devices and
-                  the monitoring agent.
-                </small>
               </>
             ) : (
               <>

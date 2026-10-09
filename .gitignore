@@ -13,3 +13,28 @@ __pycache__/
 .DS_Store
 *.log
 *.tsbuildinfo
+
+# Local certificates, private keys, and trust material
+local-certs/
+*.pem
+*.key
+*.crt
+*.cert
+*.p12
+*.pfx
+
+# Database backups and local database snapshots
+*.sql
+*.dump
+*.bak
+*.sqlite
+
+# Generated agent binaries and installer artifacts
+apps/agent/dist/
+apps/agent/build/
+apps/agent/*.exe
+apps/agent/*.msi
+apps/agent/*.zip
+apps/agent/*.tar.gz
+apps/agent/*.whl
+apps/agent/*.spec.bak

@@ -19,9 +19,29 @@ export type ApiDevice = {
   connection_status: 'online' | 'offline' | 'idle';
   first_seen_at: string;
   last_seen_at: string | null;
+  employee_id: string | null;
   employee_code: string | null;
   employee_name: string | null;
   department_id: string | null;
+};
+
+export type AgentEnrollmentToken = {
+  enrollment_token: string;
+  expires_at: string;
+  warning: string;
+};
+
+export type AgentArtifact = {
+  id: string;
+  platform: 'windows';
+  architecture: 'x64' | 'arm64';
+  version: string;
+  filename: string;
+  size: number;
+  sha256: string;
+  status: 'published';
+  created_at: string | null;
+  published_at: string | null;
 };
 
 export type ApiCategory = {
@@ -53,13 +73,18 @@ export type AuthResult = {
   authentication_state: AuthState;
   requires_second_factor: boolean;
   pending_token: string | null;
-  method: 'totp' | 'email' | null;
+  method: 'totp' | null;
+  expires_in_seconds: number;
   recovery_codes?: string[];
 };
 
 export type TotpStatus = {
   status: 'not_configured' | 'verification_required' | 'enabled';
   verified_at: string | null;
+};
+
+export type TotpCancel = {
+  status: 'not_configured' | 'enabled';
 };
 
 export type TotpStart = {
@@ -72,6 +97,12 @@ export type TotpStart = {
 export type TotpVerify = {
   status: 'enabled';
   recovery_codes: string[];
+};
+
+export type TotpDisable = {
+  status: 'disabled';
+  method: null;
+  two_factor_required: false;
 };
 
 export type OrganizationProfile = {
@@ -127,28 +158,7 @@ export type AdminUser = {
   last_login_at?: string | null;
   password_change_required: boolean;
   two_factor_required: boolean;
-  two_factor_method: 'totp' | 'email' | null;
-};
-
-export type EmailOtpStatus = {
-  status:
-    | 'enabled'
-    | 'verification_required'
-    | 'not_configured'
-    | 'no_email'
-    | 'unavailable';
-  destination: string | null;
-  email_verified_at: string | null;
-  pending_token: string | null;
-  cooldown_seconds: number;
-};
-
-export type EmailOtpStart = {
-  pending_token: string;
-  destination: string | null;
-  expires_in_seconds: number;
-  cooldown_seconds: number;
-  status: 'verification_required';
+  two_factor_method: 'totp' | null;
 };
 
 export type UserActivity = {
@@ -157,7 +167,7 @@ export type UserActivity = {
     last_successful_login_at: string | null;
     last_logout_at: string | null;
     active_session_count: number;
-    two_factor_method: 'totp' | 'email' | null;
+    two_factor_method: 'totp' | null;
     two_factor_required: boolean;
     email_verified_at: string | null;
     account_status: AdminUser['account_status'];
@@ -172,6 +182,17 @@ export type UserActivity = {
     source_ip: string | null;
   }>;
   events: Array<Record<string, unknown>>;
+};
+
+export type AuditRecord = {
+  id: string;
+  actor_user_id: string | null;
+  action: string;
+  target_type: string | null;
+  target_id: string | null;
+  occurred_at: string;
+  source_ip: string | null;
+  metadata: Record<string, unknown>;
 };
 
 export type ApiPolicy = {
@@ -201,6 +222,39 @@ export type SearchResult = {
   href: string;
 };
 
+export type EmployeeDetailDevice = {
+  id: string;
+  device_uid: string;
+  hostname: string;
+  ip_address: string | null;
+  operating_system: string | null;
+  agent_version: string | null;
+  enrollment_status: string;
+  connection_status: string;
+  first_seen_at: string;
+  last_seen_at: string | null;
+  assigned_at: string;
+  assignment_status: string;
+};
+
+export type EmployeeDetail = {
+  id: string;
+  employee_code: string;
+  display_name: string;
+  department_id: string | null;
+  department_name: string | null;
+  department_status: string | null;
+  status: string;
+  created_at: string;
+  updated_at: string;
+  assignment: {
+    device_id: string;
+    device_hostname: string;
+    assigned_at: string;
+  } | null;
+  devices: EmployeeDetailDevice[];
+};
+
 type Envelope<T> = { data: T };
 type ErrorEnvelope = {
   error?: { code?: string; message?: string; details?: unknown };
@@ -212,6 +266,14 @@ let accessToken: string | null = null;
 let pendingToken: string | null = null;
 let pendingState: AuthState | null = null;
 let pendingMethod: AuthResult['method'] = null;
+let sessionTimeoutMs = 15 * 60 * 1000;
+
+type AuthExpiredReason = 'api_401' | 'inactivity' | 'manual';
+type AuthExpiredListener = (event: {
+  reason: AuthExpiredReason;
+  message: string;
+}) => void;
+const authExpiredListeners = new Set<AuthExpiredListener>();
 
 export class ApiError extends Error {
   constructor(
@@ -238,6 +300,19 @@ export function clearAccessToken() {
   pendingToken = null;
   pendingState = null;
   pendingMethod = null;
+}
+
+export function getSessionTimeoutMs() {
+  return sessionTimeoutMs;
+}
+
+export function addAuthExpiredListener(listener: AuthExpiredListener) {
+  authExpiredListeners.add(listener);
+  return () => authExpiredListeners.delete(listener);
+}
+
+function emitAuthExpired(reason: AuthExpiredReason, message: string) {
+  for (const listener of authExpiredListeners) listener({ reason, message });
 }
 
 export function assetUrl(path: string | null) {
@@ -268,7 +343,13 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     Envelope<T> | ErrorEnvelope;
   if (!response.ok) {
     const error = (body as ErrorEnvelope).error;
-    if (response.status === 401 && path !== '/auth/login') accessToken = null;
+    if (response.status === 401 && accessToken) {
+      clearAccessToken();
+      emitAuthExpired(
+        'api_401',
+        error?.message ?? 'Session is invalid or expired',
+      );
+    }
     throw new ApiError(
       error?.message ?? 'The request could not be completed.',
       response.status,
@@ -282,11 +363,13 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
 function acceptAuth(result: AuthResult) {
   if (result.authentication_state === 'authenticated' && result.access_token) {
     accessToken = result.access_token;
+    sessionTimeoutMs = Math.max(5, result.expires_in_seconds / 60) * 60 * 1000;
     pendingToken = null;
     pendingState = null;
     pendingMethod = null;
   } else {
     accessToken = null;
+    sessionTimeoutMs = Math.max(5, result.expires_in_seconds / 60) * 60 * 1000;
     pendingToken = result.pending_token;
     pendingState = result.authentication_state;
     pendingMethod = result.method;
@@ -387,6 +470,16 @@ export const api = {
       clearAccessToken();
     }
   },
+  recordSessionTimeout: async () => {
+    try {
+      if (accessToken) {
+        await request<void>('/auth/session-timeout', { method: 'POST' });
+      }
+    } finally {
+      clearAccessToken();
+      emitAuthExpired('inactivity', 'Session expired due to inactivity.');
+    }
+  },
   totpStatus: () => request<TotpStatus>('/auth/totp/status'),
   startTotp: () => request<TotpStart>('/auth/totp/start', { method: 'POST' }),
   verifyTotp: (code: string) =>
@@ -394,38 +487,16 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ code }),
     }),
-  twoFactorMethods: () =>
-    request<{
-      totp: boolean;
-      email: boolean;
-      email_verified: boolean;
-      email_destination: string | null;
-    }>('/auth/two-factor/methods'),
-  setTwoFactorMethod: (method: 'totp' | 'email') =>
-    request<{ method: string; required: boolean }>('/auth/two-factor/method', {
-      method: 'PUT',
-      body: JSON.stringify({ method }),
+  cancelTotp: () =>
+    request<TotpCancel>('/auth/totp/cancel', { method: 'POST' }),
+  disableTotp: (code: string) =>
+    request<TotpDisable>('/auth/totp/disable', {
+      method: 'POST',
+      body: JSON.stringify({ code }),
     }),
+  twoFactorMethods: () =>
+    request<{ totp: boolean }>('/auth/two-factor/methods'),
 
-  emailOtpStatus: () => request<EmailOtpStatus>('/auth/email-otp/status'),
-  startEmailOtp: () =>
-    request<EmailOtpStart>('/auth/email-otp/start', { method: 'POST' }),
-  resendEmailOtp: (pendingTokenValue: string) =>
-    request<{ resent: boolean; cooldown_seconds: number }>(
-      '/auth/email-otp/resend',
-      {
-        method: 'POST',
-        body: JSON.stringify({ pending_token: pendingTokenValue }),
-      },
-    ),
-  verifyEmailOtp: (pendingTokenValue: string, code: string) =>
-    request<{ status: 'enabled'; method: 'email'; destination: string | null }>(
-      '/auth/email-otp/verify',
-      {
-        method: 'POST',
-        body: JSON.stringify({ pending_token: pendingTokenValue, code }),
-      },
-    ),
   changePassword: async (payload: {
     current_password: string;
     new_password: string;
@@ -477,12 +548,10 @@ export const api = {
     request<{
       session_timeout_minutes: number;
       password_expiry_days: number;
-      allow_email_otp: boolean;
     }>('/settings/security'),
   saveSecuritySettings: (
     session_timeout_minutes: number,
     password_expiry_days: number,
-    allow_email_otp: boolean,
   ) =>
     request<{
       session_timeout_minutes: number;
@@ -492,7 +561,6 @@ export const api = {
       body: JSON.stringify({
         session_timeout_minutes,
         password_expiry_days,
-        allow_email_otp,
       }),
     }),
   privacy: () => request<Record<string, boolean | number>>('/settings/privacy'),
@@ -518,6 +586,31 @@ export const api = {
   deleteDepartment: (id: string) =>
     request<void>(`/departments/${id}`, { method: 'DELETE' }),
   devices: () => request<ApiDevice[]>('/devices'),
+  createAgentEnrollment: () =>
+    request<AgentEnrollmentToken>('/agent-enrollments', { method: 'POST' }),
+  agentArtifacts: () => request<AgentArtifact[]>('/agent-artifacts'),
+  downloadAgentArtifact: async (id: string) => {
+    const headers = new Headers();
+    if (accessToken) headers.set('Authorization', `Bearer ${accessToken}`);
+    const response = await fetch(
+      `${API_ROOT}/agent-artifacts/${encodeURIComponent(id)}/download`,
+      { headers },
+    );
+    if (!response.ok) {
+      throw new ApiError(
+        'Agent artifact could not be downloaded.',
+        response.status,
+      );
+    }
+    const disposition = response.headers.get('content-disposition') ?? '';
+    const filename = /filename\*=UTF-8''([^;]+)/.exec(disposition)?.[1];
+    return {
+      blob: await response.blob(),
+      filename: filename
+        ? decodeURIComponent(filename)
+        : 'LingaaSys360Agent.msi',
+    };
+  },
   assignDevice: (
     id: string,
     payload: {
@@ -611,7 +704,7 @@ export const api = {
     }),
   deleteAdminUser: (id: string) =>
     request<void>(`/admin/users/${id}`, { method: 'DELETE' }),
-  auditLogs: () => request<Array<Record<string, unknown>>>('/admin/audit'),
+  auditLogs: () => request<AuditRecord[]>('/admin/audit'),
   adminUserActivity: (id: string) =>
     request<UserActivity>(`/admin/users/${id}/activity`),
   monitoringSummary: () =>
@@ -626,6 +719,13 @@ export const api = {
     }>('/monitoring/summary'),
   search: (query: string) =>
     request<SearchResult[]>(`/search?q=${encodeURIComponent(query)}`),
+  /** Employee 360 profile keyed by the stable database primary key. */
+  getEmployeeById: (employeeId: string) =>
+    request<EmployeeDetail>(`/employees/id/${encodeURIComponent(employeeId)}`),
+  employeeDevicesById: (employeeId: string) =>
+    request<EmployeeDetailDevice[]>(
+      `/employees/id/${encodeURIComponent(employeeId)}/devices`,
+    ),
 };
 
 function validationDetailMessage(details: unknown) {

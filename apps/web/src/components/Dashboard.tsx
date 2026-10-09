@@ -41,23 +41,55 @@ export default function Dashboard({
     };
   }, []);
   const counters = [
-    ['Managed Devices', summary.managed_devices, '#/devices', 'devices'],
-    ['Online', summary.online_devices, '#/devices?status=online', 'devices'],
-    ['Offline', summary.offline_devices, '#/devices?status=offline', 'devices'],
-    ['Active', 0, '#/activity', 'activity'],
+    [
+      'Managed Devices',
+      summary.managed_devices,
+      '#/devices',
+      'devices',
+      'View devices',
+    ],
+    [
+      'Online',
+      summary.online_devices,
+      '#/devices?status=online',
+      'devices',
+      'View online devices',
+    ],
+    [
+      'Offline',
+      summary.offline_devices,
+      '#/devices?status=offline',
+      'devices',
+      'View offline devices',
+    ],
+    [
+      'Active',
+      0,
+      '#/activity?state=active',
+      'activity',
+      'View active activity',
+    ],
     [
       'Idle',
       devices.filter((d) => d.connectionStatus === 'Idle').length,
       '#/devices?status=idle',
       'devices',
+      'View idle devices',
     ],
     [
       'Unassigned',
       devices.filter((d) => d.enrollmentStatus === 'Unassigned').length,
       '#/devices?status=unassigned',
       'devices',
+      'View unassigned devices',
     ],
-    ['Open Alerts', summary.open_alerts, '#/alerts', 'alerts'],
+    [
+      'Open Alerts',
+      summary.open_alerts,
+      '#/alerts?status=open',
+      'alerts',
+      'View open alerts',
+    ],
   ] as const;
   return (
     <div className="ops dashboard-command">
@@ -75,14 +107,12 @@ export default function Dashboard({
       </div>
       {canSearch && <GlobalSearch />}
       <div className="ops-metrics ops-metrics--dashboard">
-        {counters.map(([label, value, href, destination]) => {
+        {counters.map(([label, value, href, destination, action]) => {
           const content = (
             <>
               <span>{label}</span>
               <strong>{value}</strong>
-              {canNavigate(destination) && (
-                <small>Open {label.toLowerCase()} →</small>
-              )}
+              {canNavigate(destination) && <small>{action} →</small>}
             </>
           );
           return canNavigate(destination) ? (

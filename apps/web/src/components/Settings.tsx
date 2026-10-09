@@ -5,15 +5,26 @@ import {
   apiErrorMessage,
   assetUrl,
   type AdminUser,
+  type EmailConfiguration,
 } from '../lib/api/client';
 import { useToast } from './Toast';
 import './operations.css';
-type Section = 'organization' | 'branding' | 'security' | 'privacy';
+type Section =
+  | 'organization'
+  | 'branding'
+  | 'security'
+  | 'privacy'
+  | 'agent'
+  | 'notifications'
+  | 'retention';
 const sections: { id: Section; label: string }[] = [
   { id: 'organization', label: 'Organization' },
   { id: 'branding', label: 'Branding' },
   { id: 'security', label: 'Security' },
   { id: 'privacy', label: 'Monitoring & Privacy' },
+  { id: 'agent', label: 'Agent' },
+  { id: 'notifications', label: 'Notifications' },
+  { id: 'retention', label: 'Data & Retention' },
 ];
 function requestedSection(): Section {
   const value = new URLSearchParams(
@@ -46,58 +57,35 @@ export default function Settings({
       currentUser?.is_super_admin ||
       currentUser?.permissions.includes(permission),
     );
-  const canSee = (item: Section) =>
-    item === 'security' ||
-    (item === 'branding'
-      ? Boolean(currentUser?.is_super_admin)
-      : can('organization_settings:view'));
+  const canSee = (item: Section) => {
+    if (item === 'security') return true;
+    if (item === 'branding') return Boolean(currentUser?.is_super_admin);
+    if (item === 'notifications') return can('notification_settings:view');
+    if (item === 'agent') return can('agents:view');
+    return can('organization_settings:view');
+  };
   const [organization, setOrganization] = useState({
     name: '',
     contactEmail: '',
     timezone: 'Asia/Kolkata',
   });
   const [security, setSecurity] = useState({
-    timeout: '30',
+    timeout: '15',
     customTimeout: '45',
     passwordExpiry: '90',
-    allowEmailOtp: true,
     factorState: 'Not configured' as
-      'Not configured' | 'Setup required' | 'Verification required' | 'Enabled',
-    factorMethod: '' as '' | 'Authenticator App' | 'Email OTP',
+      | 'Not configured'
+      | 'Setup incomplete'
+      | 'Verification required'
+      | 'Enabled',
+    factorMethod: '' as '' | 'Authenticator App',
     factorCode: '',
   });
   const [securityBusy, setSecurityBusy] = useState(false);
   const [totpQr, setTotpQr] = useState('');
-  const [smtpReady, setSmtpReady] = useState(false);
   const [recoveryCodes, setRecoveryCodes] = useState<string[]>([]);
-  const [emailOtp, setEmailOtp] = useState({
-    status: 'not_configured' as
-      | 'enabled'
-      | 'verification_required'
-      | 'not_configured'
-      | 'no_email'
-      | 'unavailable',
-    destination: null as string | null,
-    verifiedAt: null as string | null,
-    pendingToken: '',
-    code: '',
-    cooldownSeconds: 0,
-  });
-  const [email, setEmail] = useState({
-    source: 'database' as 'server' | 'database',
-    host: '',
-    port: '587',
-    mode: 'STARTTLS',
-    sender: '',
-    senderName: '',
-    authenticationConfigured: false,
-    password: '',
-    to: '',
-    cc: '',
-    enabled: false,
-    testStatus: 'not_tested',
-    passwordConfigured: false,
-  });
+  const [disableTotpRequested, setDisableTotpRequested] = useState(false);
+  const [disableTotpCode, setDisableTotpCode] = useState('');
   const [privacy, setPrivacy] = useState({
     monitoring: false,
     screenshots: false,
@@ -106,6 +94,9 @@ export default function Settings({
     retention: '90',
   });
   const [logoError, setLogoError] = useState('');
+  const [emailConfig, setEmailConfig] = useState<EmailConfiguration | null>(
+    null,
+  );
   const notify = useToast();
   useEffect(() => {
     const onHash = () => setSection(requestedSection());
@@ -130,30 +121,6 @@ export default function Settings({
         })
         .catch((error) => current && notify(apiErrorMessage(error), 'error'));
     }
-    if (section === 'security' && can('notification_settings:view')) {
-      api
-        .emailConfiguration()
-        .then((saved) => {
-          if (!current) return;
-          const nextEmail = {
-            source: saved.source,
-            host: saved.host,
-            port: String(saved.port),
-            mode: saved.security_mode.toUpperCase(),
-            sender: saved.sender_address,
-            senderName: saved.sender_display_name,
-            authenticationConfigured: saved.authentication_configured,
-            password: '',
-            to: saved.test_recipient ?? '',
-            cc: '',
-            enabled: saved.is_enabled,
-            testStatus: saved.test_status,
-            passwordConfigured: saved.password_configured,
-          };
-          setEmail(nextEmail);
-        })
-        .catch((error) => current && notify(apiErrorMessage(error), 'error'));
-    }
     if (section === 'privacy' && can('organization_settings:view')) {
       api
         .privacy()
@@ -166,6 +133,14 @@ export default function Settings({
             usbMonitoring: Boolean(saved.usb_enabled),
             retention: String(saved.retention_days ?? 90),
           });
+        })
+        .catch((error) => current && notify(apiErrorMessage(error), 'error'));
+    }
+    if (section === 'notifications' && can('notification_settings:view')) {
+      api
+        .emailConfiguration()
+        .then((saved) => {
+          if (current) setEmailConfig(saved);
         })
         .catch((error) => current && notify(apiErrorMessage(error), 'error'));
     }
@@ -238,7 +213,7 @@ export default function Settings({
     status: 'not_configured' | 'verification_required' | 'enabled',
   ) {
     if (status === 'enabled') return 'Enabled';
-    if (status === 'verification_required') return 'Verification required';
+    if (status === 'verification_required') return 'Setup incomplete';
     return 'Not configured';
   }
 
@@ -254,54 +229,22 @@ export default function Settings({
             ...value,
             timeout: String(saved.session_timeout_minutes),
             passwordExpiry: String(saved.password_expiry_days),
-            allowEmailOtp: saved.allow_email_otp,
           }));
         })
         .catch((error) => {
           if (current) notify(apiErrorMessage(error), 'error');
         });
     api
-      .twoFactorMethods()
-      .then((methods) => {
-        if (current) {
-          setSmtpReady(methods.email);
-          setEmailOtp((value) => ({
-            ...value,
-            destination: methods.email_destination,
-            status: methods.email_verified ? value.status : value.status,
-          }));
-        }
-      })
-      .catch(() => setSmtpReady(false));
-    api
-      .emailOtpStatus()
-      .then((status) => {
-        if (!current) return;
-        setEmailOtp((value) => ({
-          ...value,
-          status: status.status,
-          destination: status.destination,
-          verifiedAt: status.email_verified_at,
-          cooldownSeconds: status.cooldown_seconds,
-        }));
-      })
-      .catch(() => undefined);
-    api
       .totpStatus()
       .then((status) => {
         if (!current) return;
         setSecurity((value) => ({
           ...value,
-          factorState:
-            currentUser?.two_factor_method === 'email'
-              ? 'Enabled'
-              : totpStatusLabel(status.status),
+          factorState: totpStatusLabel(status.status),
           factorMethod:
-            currentUser?.two_factor_method === 'email'
-              ? 'Email OTP'
-              : status.status === 'not_configured'
-                ? value.factorMethod
-                : 'Authenticator App',
+            status.status === 'not_configured' ? '' : 'Authenticator App',
+          factorCode:
+            status.status === 'verification_required' ? '' : value.factorCode,
         }));
       })
       .catch((error) => {
@@ -315,6 +258,8 @@ export default function Settings({
   async function startAuthenticatorSetup() {
     setSecurityBusy(true);
     setRecoveryCodes([]);
+    setDisableTotpRequested(false);
+    setDisableTotpCode('');
     try {
       const setup = await api.startTotp();
       const qr = await QRCode.toDataURL(setup.otpauth_uri, {
@@ -332,6 +277,26 @@ export default function Settings({
       notify(
         'Authenticator QR code generated. Scan it, then enter the six-digit code.',
       );
+    } catch (error) {
+      notify(apiErrorMessage(error), 'error');
+    } finally {
+      setSecurityBusy(false);
+    }
+  }
+
+  async function cancelAuthenticatorSetup() {
+    setSecurityBusy(true);
+    try {
+      await api.cancelTotp();
+      setTotpQr('');
+      setRecoveryCodes([]);
+      setSecurity((value) => ({
+        ...value,
+        factorState: 'Not configured',
+        factorMethod: '',
+        factorCode: '',
+      }));
+      notify('Authenticator setup canceled.');
     } catch (error) {
       notify(apiErrorMessage(error), 'error');
     } finally {
@@ -363,117 +328,34 @@ export default function Settings({
     }
   }
 
-  async function startEmailOtpSetup() {
-    setSecurityBusy(true);
-    try {
-      const result = await api.startEmailOtp();
-      setEmailOtp((value) => ({
-        ...value,
-        status: result.status,
-        destination: result.destination,
-        pendingToken: result.pending_token,
-        cooldownSeconds: result.cooldown_seconds,
-        code: '',
-      }));
-      setSecurity((value) => ({
-        ...value,
-        factorState: 'Verification required',
-        factorMethod: 'Email OTP',
-        factorCode: '',
-      }));
-      notify('Verification code sent to your official email address.');
-    } catch (error) {
-      notify(apiErrorMessage(error), 'error');
-    } finally {
-      setSecurityBusy(false);
-    }
-  }
-
-  async function verifyEmailOtpSetup() {
-    if (!emailOtp.pendingToken || !/^\d{6}$/.test(emailOtp.code)) {
-      notify('Enter the six-digit code sent to your official email.', 'error');
+  async function disableAuthenticatorApp() {
+    if (!/^\d{6}$/.test(disableTotpCode)) {
+      notify('Enter the current six-digit authenticator code.', 'error');
       return;
     }
     setSecurityBusy(true);
     try {
-      const result = await api.verifyEmailOtp(
-        emailOtp.pendingToken,
-        emailOtp.code,
-      );
-      setEmailOtp((value) => ({
-        ...value,
-        status: 'enabled',
-        destination: result.destination,
-        verifiedAt: new Date().toISOString(),
-        pendingToken: '',
-        code: '',
-        cooldownSeconds: 0,
-      }));
+      await api.disableTotp(disableTotpCode);
+      setDisableTotpRequested(false);
+      setDisableTotpCode('');
+      setTotpQr('');
+      setRecoveryCodes([]);
       setSecurity((value) => ({
         ...value,
-        factorState: 'Enabled',
-        factorMethod: 'Email OTP',
+        factorState: 'Not configured',
+        factorMethod: '',
         factorCode: '',
       }));
-      notify('Email OTP verified and enabled for future sign-ins.');
-    } catch (error) {
-      notify(apiErrorMessage(error), 'error');
-    } finally {
-      setSecurityBusy(false);
-    }
-  }
-
-  async function resendEmailOtpSetup() {
-    if (!emailOtp.pendingToken) return;
-    setSecurityBusy(true);
-    try {
-      const result = await api.resendEmailOtp(emailOtp.pendingToken);
-      setEmailOtp((value) => ({
-        ...value,
-        cooldownSeconds: result.cooldown_seconds,
-        code: '',
-      }));
-      notify('A new verification code was sent.');
-    } catch (error) {
-      notify(apiErrorMessage(error), 'error');
-    } finally {
-      setSecurityBusy(false);
-    }
-  }
-
-  async function testEmail() {
-    if (!email.to.trim()) {
-      notify('Enter a test recipient email address.', 'error');
-      return;
-    }
-    try {
-      const result = await api.testEmailConfiguration(email.to.trim() || null);
-      const nextEmail = {
-        source: result.source,
-        host: result.host,
-        port: String(result.port),
-        mode: result.security_mode.toUpperCase(),
-        sender: result.sender_address,
-        senderName: result.sender_display_name,
-        authenticationConfigured: result.authentication_configured,
-        password: '',
-        to: result.test_recipient ?? email.to.trim(),
-        cc: '',
-        enabled: result.is_enabled,
-        testStatus: result.test_status,
-        passwordConfigured: result.password_configured,
-      };
-      setEmail(nextEmail);
       notify(
-        result.test_status === 'passed'
-          ? 'Test email delivered successfully.'
-          : 'Email test did not pass.',
-        result.test_status === 'passed' ? 'success' : 'error',
+        'Authenticator App disabled. You can enable a new second factor from Security settings when ready.',
       );
     } catch (error) {
       notify(apiErrorMessage(error), 'error');
+    } finally {
+      setSecurityBusy(false);
     }
   }
+
   const timeout =
     security.timeout === 'custom' ? security.customTimeout : security.timeout;
   return (
@@ -601,74 +483,169 @@ export default function Settings({
             <div className="product-form">
               <h2>Two-Factor Authentication</h2>
               <p>
-                Status: <strong>{security.factorState}</strong>
+                Status:{' '}
+                <strong>
+                  {security.factorState === 'Enabled'
+                    ? 'Enabled'
+                    : 'Not configured'}
+                </strong>
               </p>
-              <div className="ops-grid">
-                <button
-                  type="button"
-                  className="product-choice"
-                  disabled={securityBusy}
-                  onClick={() => {
-                    setSecurity({
-                      ...security,
-                      factorState: 'Setup required',
-                      factorMethod: 'Authenticator App',
-                      factorCode: '',
-                    });
-                    void startAuthenticatorSetup();
-                  }}
-                >
-                  <strong>Authenticator App</strong>
-                  <span>Server-issued TOTP secret with scannable QR setup</span>
-                </button>
-                <button
-                  type="button"
-                  className="product-choice"
-                  disabled={
-                    securityBusy || !smtpReady || emailOtp.status === 'no_email'
-                  }
-                  onClick={() => void startEmailOtpSetup()}
-                >
-                  <strong>Email OTP</strong>
-                  <span>
-                    {emailOtp.status === 'enabled'
-                      ? `Verified destination ${emailOtp.destination ?? ''}`
-                      : smtpReady
-                        ? 'Verify your official email before enabling Email OTP'
-                        : 'Available after the server mail service is configured'}
-                  </span>
-                </button>
+              <div
+                className="product-choice"
+                role="group"
+                aria-label="Authenticator App"
+              >
+                <strong>Authenticator App</strong>
+                <span>
+                  Use Google Authenticator, Microsoft Authenticator, 1Password,
+                  Bitwarden, or another compatible TOTP app.
+                </span>
+                <span>
+                  Status:{' '}
+                  <strong>
+                    {security.factorState === 'Enabled'
+                      ? 'Enabled'
+                      : security.factorState === 'Verification required'
+                        ? 'Verification pending'
+                        : security.factorState === 'Setup incomplete'
+                          ? 'Setup incomplete'
+                          : 'Not configured'}
+                  </strong>
+                </span>
+                {security.factorState !== 'Enabled' &&
+                  security.factorState !== 'Verification required' && (
+                    <button
+                      type="button"
+                      className="ops-primary"
+                      disabled={securityBusy}
+                      onClick={() => void startAuthenticatorSetup()}
+                    >
+                      {security.factorState === 'Setup incomplete'
+                        ? 'Restart Setup'
+                        : 'Enable Authenticator App'}
+                    </button>
+                  )}
               </div>
-              {security.factorMethod === 'Authenticator App' &&
-                security.factorState === 'Verification required' && (
-                  <div className="product-callout">
-                    <h3>Authenticator App setup</h3>
-                    <p>
-                      Scan this QR code with Google Authenticator, Microsoft
-                      Authenticator, 1Password, Bitwarden, or another TOTP app.
-                      Then enter the current six-digit code.
-                    </p>
-                    {totpQr && (
-                      <img
-                        className="totp-qr"
-                        src={totpQr}
-                        alt="Authenticator setup QR code"
-                      />
-                    )}
-                    <label>
-                      6-digit code
-                      <input
-                        inputMode="numeric"
-                        maxLength={6}
-                        value={security.factorCode}
-                        onChange={(event) =>
-                          setSecurity({
-                            ...security,
-                            factorCode: event.target.value.replace(/\D/g, ''),
-                          })
-                        }
-                      />
-                    </label>
+              {security.factorState === 'Enabled' && (
+                <div className="product-callout">
+                  <h3>Authenticator App</h3>
+                  {!disableTotpRequested ? (
+                    <>
+                      <p>
+                        Sign-in now requires a valid authenticator code before
+                        an application session is created.
+                      </p>
+                      <button
+                        type="button"
+                        className="ops-danger"
+                        disabled={securityBusy}
+                        onClick={() => {
+                          setDisableTotpRequested(true);
+                          setDisableTotpCode('');
+                        }}
+                      >
+                        Disable Authenticator App
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <h3>Disable Authenticator App</h3>
+                      <p>
+                        Enter the current six-digit code from your authenticator
+                        app to confirm.
+                      </p>
+                      <label>
+                        Current code
+                        <input
+                          inputMode="numeric"
+                          maxLength={6}
+                          value={disableTotpCode}
+                          onChange={(event) =>
+                            setDisableTotpCode(
+                              event.target.value.replace(/\D/g, ''),
+                            )
+                          }
+                        />
+                      </label>
+                      <div className="ops-actions">
+                        <button
+                          type="button"
+                          disabled={securityBusy}
+                          onClick={() => {
+                            setDisableTotpRequested(false);
+                            setDisableTotpCode('');
+                          }}
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          className="ops-danger"
+                          disabled={securityBusy}
+                          onClick={() => void disableAuthenticatorApp()}
+                        >
+                          Verify and Disable
+                        </button>
+                      </div>
+                    </>
+                  )}
+                </div>
+              )}
+              {security.factorState === 'Setup incomplete' && (
+                <div className="product-callout">
+                  <h3>Authenticator App Setup Incomplete</h3>
+                  <p>
+                    Setup was started earlier, but the QR code is no longer
+                    available in this browser session. Restart setup to generate
+                    a new QR code.
+                  </p>
+                  <button
+                    type="button"
+                    className="ops-primary"
+                    disabled={securityBusy}
+                    onClick={() => void startAuthenticatorSetup()}
+                  >
+                    Restart Setup
+                  </button>
+                </div>
+              )}
+              {security.factorState === 'Verification required' && totpQr && (
+                <div className="product-callout">
+                  <h3>Authenticator App Setup</h3>
+                  <p>
+                    Scan this QR code with your authenticator app, then enter
+                    the current six-digit code. TOTP becomes enabled only after
+                    backend verification succeeds.
+                  </p>
+                  {totpQr && (
+                    <img
+                      className="totp-qr"
+                      src={totpQr}
+                      alt="Authenticator setup QR code"
+                    />
+                  )}
+                  <label>
+                    6-digit code
+                    <input
+                      inputMode="numeric"
+                      maxLength={6}
+                      value={security.factorCode}
+                      onChange={(event) =>
+                        setSecurity({
+                          ...security,
+                          factorCode: event.target.value.replace(/\D/g, ''),
+                        })
+                      }
+                    />
+                  </label>
+                  <div className="ops-actions">
+                    <button
+                      type="button"
+                      disabled={securityBusy}
+                      onClick={() => void cancelAuthenticatorSetup()}
+                    >
+                      Cancel Setup
+                    </button>
                     <button
                       type="button"
                       className="ops-primary"
@@ -678,64 +655,6 @@ export default function Settings({
                       Verify and Enable
                     </button>
                   </div>
-                )}
-              {security.factorMethod === 'Email OTP' &&
-                security.factorState === 'Verification required' && (
-                  <div className="product-callout">
-                    <h3>Email OTP verification</h3>
-                    <p>
-                      Enter the six-digit code sent to{' '}
-                      <strong>
-                        {emailOtp.destination ?? 'your official email'}
-                      </strong>
-                      . The code is generated by the backend, expires shortly,
-                      and is stored only as a digest.
-                    </p>
-                    <label>
-                      6-digit code
-                      <input
-                        inputMode="numeric"
-                        maxLength={6}
-                        value={emailOtp.code}
-                        onChange={(event) =>
-                          setEmailOtp({
-                            ...emailOtp,
-                            code: event.target.value.replace(/\D/g, ''),
-                          })
-                        }
-                      />
-                    </label>
-                    <div className="ops-actions">
-                      <button
-                        type="button"
-                        className="ops-primary"
-                        disabled={securityBusy}
-                        onClick={() => void verifyEmailOtpSetup()}
-                      >
-                        Verify and Enable
-                      </button>
-                      <button
-                        type="button"
-                        disabled={securityBusy || emailOtp.cooldownSeconds > 0}
-                        onClick={() => void resendEmailOtpSetup()}
-                      >
-                        {emailOtp.cooldownSeconds > 0
-                          ? `Resend in ${emailOtp.cooldownSeconds}s`
-                          : 'Resend Code'}
-                      </button>
-                    </div>
-                  </div>
-                )}
-              {security.factorState === 'Enabled' && (
-                <div className="product-callout">
-                  <h3>
-                    {security.factorMethod || 'Two-factor authentication'}{' '}
-                    enabled
-                  </h3>
-                  <p>
-                    Sign-in now requires the selected server-verified second
-                    factor before an application session is created.
-                  </p>
                 </div>
               )}
               {recoveryCodes.length > 0 && (
@@ -752,78 +671,8 @@ export default function Settings({
                   </div>
                 </div>
               )}
-              <p>
-                Enrollment states: Not configured → Verification required →
-                Enabled after backend verification.
-              </p>
               {can('security_settings:view') && (
                 <>
-                  <h2>Mail Service</h2>
-                  {can('notification_settings:view') ? (
-                    <>
-                      <div className="ops-facts">
-                        {[
-                          [
-                            'Status',
-                            email.enabled ? 'Configured' : 'Unavailable',
-                          ],
-                          [
-                            'Configuration',
-                            email.source === 'server'
-                              ? 'Server managed'
-                              : 'Database fallback',
-                          ],
-                          ['Security', email.mode],
-                          [
-                            'Authentication',
-                            email.authenticationConfigured
-                              ? 'Configured'
-                              : 'Not configured',
-                          ],
-                          [
-                            'Password',
-                            email.passwordConfigured
-                              ? 'Stored outside this UI'
-                              : 'Not configured',
-                          ],
-                          ['Test status', email.testStatus.replace('_', ' ')],
-                        ].map(([label, value]) => (
-                          <div key={label}>
-                            <span>{label}</span>
-                            <strong>{value}</strong>
-                          </div>
-                        ))}
-                      </div>
-                      <label>
-                        Test recipient
-                        <input
-                          type="email"
-                          value={email.to}
-                          onChange={(event) =>
-                            setEmail({ ...email, to: event.target.value })
-                          }
-                          placeholder="administrator@example.com"
-                        />
-                      </label>
-                      <button
-                        type="button"
-                        disabled={!can('notification_settings:configure')}
-                        onClick={() => void testEmail()}
-                      >
-                        Send Test Email
-                      </button>
-                      <p className="ops-hint">
-                        SMTP infrastructure settings are managed by the backend
-                        environment. Secrets are never returned to this console.
-                      </p>
-                    </>
-                  ) : (
-                    <p className="ops-hint">
-                      Mail-service status is restricted to authorized
-                      administrators.
-                    </p>
-                  )}
-
                   <h2>Session Timeout</h2>
                   <label>
                     Inactivity timeout
@@ -836,8 +685,8 @@ export default function Settings({
                         })
                       }
                     >
-                      <option value="15">15 minutes</option>
-                      <option value="30">30 minutes (default)</option>
+                      <option value="15">15 minutes (default)</option>
+                      <option value="30">30 minutes</option>
                       <option value="60">60 minutes</option>
                       <option value="custom">Custom</option>
                     </select>
@@ -877,20 +726,6 @@ export default function Settings({
                       <option value="365">365 days</option>
                     </select>
                   </label>
-                  <label className="ops-check">
-                    <input
-                      type="checkbox"
-                      checked={security.allowEmailOtp}
-                      onChange={(event) =>
-                        setSecurity({
-                          ...security,
-                          allowEmailOtp: event.target.checked,
-                        })
-                      }
-                    />
-                    Allow Email OTP enrollment when the mail service is
-                    available
-                  </label>
                   <button
                     type="button"
                     className="ops-primary"
@@ -909,7 +744,6 @@ export default function Settings({
                           .saveSecuritySettings(
                             Number(timeout),
                             Number(security.passwordExpiry),
-                            security.allowEmailOtp,
                           )
                           .then(() =>
                             notify(
@@ -1008,6 +842,162 @@ export default function Settings({
                 backend. No hidden monitoring controls are provided.
               </p>
               <a href="#/audit-logs">Open Audit Logs →</a>
+            </div>
+          )}
+          {section === 'agent' && canSee('agent') && (
+            <div className="product-form settings-capability">
+              <div className="settings-section-head">
+                <div>
+                  <p className="ops-kicker">AVAILABLE NOW</p>
+                  <h2>Agent Configuration</h2>
+                </div>
+                <a
+                  className="ops-primary auth-link-button"
+                  href="#/agent-management"
+                >
+                  Open Agent Management
+                </a>
+              </div>
+              <p>
+                Enrollment tokens, published installers, and endpoint status are
+                managed from Agent Management. Settings keeps this relationship
+                visible without duplicating those controls.
+              </p>
+              <div className="settings-capability-grid">
+                <article className="settings-capability-card">
+                  <span className="ops-status">Managed surface</span>
+                  <h3>Enrollment & Distribution</h3>
+                  <p>
+                    Use Agent Management to create enrollment tokens and review
+                    published Windows artifacts.
+                  </p>
+                </article>
+                <article className="settings-capability-card">
+                  <span className="ops-status">
+                    Available when agents connect
+                  </span>
+                  <h3>Endpoint Health</h3>
+                  <p>
+                    Connected device and agent status appears in Devices,
+                    Dashboard, and Agent Management.
+                  </p>
+                </article>
+                <article className="settings-capability-card settings-capability-card--muted">
+                  <span className="ops-status">Not yet available</span>
+                  <h3>Runtime Monitoring Policies</h3>
+                  <p>
+                    Collection controls will appear only after the authorized
+                    agent collection model is implemented and tested.
+                  </p>
+                </article>
+              </div>
+            </div>
+          )}
+          {section === 'notifications' && canSee('notifications') && (
+            <div className="product-form settings-capability">
+              <div className="settings-section-head">
+                <div>
+                  <p className="ops-kicker">SERVER MANAGED</p>
+                  <h2>Notifications</h2>
+                </div>
+                <a
+                  className="ops-primary auth-link-button"
+                  href="#/settings?section=security"
+                >
+                  Review Security Settings
+                </a>
+              </div>
+              <p>
+                Email delivery is controlled by the backend configuration. This
+                page shows safe capability status only and never renders SMTP
+                credentials or secret values.
+              </p>
+              <div className="settings-capability-grid">
+                <article className="settings-capability-card">
+                  <span className="ops-status">
+                    {emailConfig?.source === 'server'
+                      ? 'Server managed'
+                      : 'Database managed'}
+                  </span>
+                  <h3>Email Notifications</h3>
+                  <p>
+                    {emailConfig?.configured
+                      ? 'An email transport is configured for backend delivery.'
+                      : 'No active email transport is available yet.'}
+                  </p>
+                </article>
+                <article className="settings-capability-card">
+                  <span className="ops-status">
+                    {emailConfig?.is_enabled ? 'Enabled' : 'Unavailable'}
+                  </span>
+                  <h3>Authentication Email</h3>
+                  <p>
+                    {emailConfig?.is_enabled
+                      ? 'Email OTP can use the configured backend mail service when a verified official email is available.'
+                      : 'Email OTP is unavailable until mail delivery is configured, tested, and enabled.'}
+                  </p>
+                </article>
+                <article className="settings-capability-card">
+                  <span className="ops-status">
+                    {emailConfig?.test_status
+                      ? emailConfig.test_status.replace('_', ' ')
+                      : 'Not loaded'}
+                  </span>
+                  <h3>Delivery Test</h3>
+                  <p>
+                    {emailConfig?.last_tested_at
+                      ? `Last tested ${new Date(emailConfig.last_tested_at).toLocaleString()}.`
+                      : 'A successful backend delivery test is required before enabling mail-dependent sign-in flows.'}
+                  </p>
+                </article>
+              </div>
+            </div>
+          )}
+          {section === 'retention' && canSee('retention') && (
+            <div className="product-form settings-capability">
+              <div className="settings-section-head">
+                <div>
+                  <p className="ops-kicker">AVAILABLE NOW</p>
+                  <h2>Data & Retention</h2>
+                </div>
+                <a
+                  className="ops-primary auth-link-button"
+                  href="#/settings?section=privacy"
+                >
+                  Open Monitoring & Privacy
+                </a>
+              </div>
+              <p>
+                Current retention support is part of Monitoring & Privacy. This
+                summary avoids duplicating the same editable setting in two
+                places.
+              </p>
+              <div className="settings-capability-grid">
+                <article className="settings-capability-card">
+                  <span className="ops-status">Available now</span>
+                  <h3>Monitoring Retention</h3>
+                  <p>
+                    Configured in Monitoring & Privacy as the current retention
+                    period for supported monitoring records.
+                  </p>
+                </article>
+                <article className="settings-capability-card settings-capability-card--muted">
+                  <span className="ops-status">Not yet available</span>
+                  <h3>Legal Holds</h3>
+                  <p>
+                    Legal hold and lifecycle automation are intentionally not
+                    simulated in this portal.
+                  </p>
+                </article>
+                <article className="settings-capability-card settings-capability-card--muted">
+                  <span className="ops-status">Not yet available</span>
+                  <h3>Export Lifecycle</h3>
+                  <p>
+                    Report export retention and scheduled deletion controls
+                    require future backend support.
+                  </p>
+                </article>
+              </div>
             </div>
           )}
         </section>

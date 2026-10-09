@@ -31,6 +31,35 @@ class EnrollmentConsumeRead(BaseModel):
     warning: str = "Shown once. This credential belongs only to this device."
 
 
+class AgentHeartbeatIn(BaseModel):
+    device_uid: str = Field(min_length=3, max_length=120)
+    hostname: str = Field(min_length=1, max_length=255)
+    operating_system: str | None = Field(default=None, max_length=160)
+    os_version: str | None = Field(default=None, max_length=120)
+    architecture: str | None = Field(default=None, max_length=80)
+    agent_version: str = Field(min_length=1, max_length=80)
+
+    @field_validator("device_uid", "hostname", "agent_version")
+    @classmethod
+    def strip_agent_required(cls, value: str) -> str:
+        return value.strip()
+
+    @field_validator("operating_system", "os_version", "architecture")
+    @classmethod
+    def strip_agent_optional(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        value = value.strip()
+        return value or None
+
+
+class AgentHeartbeatRead(BaseModel):
+    device_id: uuid.UUID
+    connection_status: str = "online"
+    last_seen_at: datetime
+    next_heartbeat_seconds: int
+
+
 class AssignmentCreate(BaseModel):
     employee_code: str = Field(min_length=1, max_length=80)
     display_name: str = Field(min_length=2, max_length=160)

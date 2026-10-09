@@ -352,11 +352,9 @@ export default function AuthPreview({
                   : 'Verify it’s you'}
               </h1>
               <p>
-                {pending.method === 'email'
-                  ? 'Enter the one-time code sent to your registered email address.'
-                  : pending.state === 'two_factor_enrollment_required'
-                    ? 'Scan the QR code with an authenticator app, then enter its current code.'
-                    : 'Enter the current code from your authenticator app.'}
+                {pending.state === 'two_factor_enrollment_required'
+                  ? 'Scan the QR code with an authenticator app, then enter its current code.'
+                  : 'Enter the current code from your authenticator app.'}
               </p>
               {totpQr && (
                 <img
@@ -393,25 +391,6 @@ export default function AuthPreview({
                 >
                   {busy ? 'Verifying…' : 'Verify and continue'}
                 </button>
-                {pending.method === 'email' && (
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() => {
-                      setBusy(true);
-                      setError('');
-                      api
-                        .resendChallenge()
-                        .then(() => setNotice('A new code was sent.'))
-                        .catch((requestError) =>
-                          setError(apiErrorMessage(requestError)),
-                        )
-                        .finally(() => setBusy(false));
-                    }}
-                  >
-                    Send a new code
-                  </button>
-                )}
               </form>
               {notice && (
                 <p role="status" className="auth-success">

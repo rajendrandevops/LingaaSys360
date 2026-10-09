@@ -60,5 +60,24 @@ def require_permissions(*required: str) -> Callable:
     return dependency
 
 
+def require_super_admin(user: User = Depends(get_current_user)) -> User:
+    """Root-account guard for sensitive security surfaces.
+
+    Catalog permissions such as ``usb_events:view`` are intentionally *not*
+    sufficient for these surfaces: ordinary role membership must never grant
+    them. Any future USB Events endpoint must depend on this guard so that the
+    server, not the browser, makes the decision.
+    """
+    if not user.is_super_admin:
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            {
+                "code": "super_admin_required",
+                "message": "Only the root Super Admin account may access this security surface.",
+            },
+        )
+    return user
+
+
 def request_ip(request: Request) -> str | None:
     return request.client.host if request.client else None

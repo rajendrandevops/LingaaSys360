@@ -454,9 +454,10 @@ def get_security_settings(
     _: User = Depends(require_permissions("security_settings:view")),
 ):
     setting = db.scalar(select(SystemSetting).where(SystemSetting.key == "security"))
+    saved = dict(setting.value_json if setting else {})
+    saved.pop("allow_email_otp", None)
     return {
-        "data": {"session_timeout_minutes": 30, "password_expiry_days": 90, "allow_email_otp": True}
-        | (setting.value_json if setting else {})
+        "data": {"session_timeout_minutes": 15, "password_expiry_days": 90} | saved
     }
 
 
@@ -471,17 +472,6 @@ def save_security_settings(
     if not setting:
         setting = SystemSetting(key="security")
         db.add(setting)
-    if not payload.allow_email_otp and db.scalar(
-        select(User.id)
-        .where(
-            User.is_active.is_(True), User.deleted_at.is_(None), User.two_factor_method == "email"
-        )
-        .limit(1)
-    ):
-        raise HTTPException(
-            status.HTTP_409_CONFLICT,
-            "Move active Email OTP users to authenticator apps before disabling Email OTP",
-        )
     setting.value_json = payload.model_dump()
     for account in db.scalars(select(User).where(User.password_never_expires.is_(False))).all():
         account.password_expires_at = account.password_changed_at + timedelta(
@@ -497,7 +487,6 @@ def save_security_settings(
         metadata={
             "session_timeout_minutes": payload.session_timeout_minutes,
             "password_expiry_days": payload.password_expiry_days,
-            "allow_email_otp": payload.allow_email_otp,
         },
     )
     db.commit()

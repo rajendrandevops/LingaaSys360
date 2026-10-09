@@ -46,7 +46,7 @@ def search(
             "kind": "employee",
             "title": item.display_name,
             "subtitle": item.employee_code,
-            "href": f"/employees?employee={item.employee_code}",
+            "href": f"/employees/{item.id}",
         }
         for item in employees
     ]

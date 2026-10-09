@@ -1,0 +1,21 @@
+[build-system]
+requires = ["hatchling>=1.26"]
+build-backend = "hatchling.build"
+
+[project]
+name = "lingaasys360-agent"
+version = "0.1.0"
+description = "LingaaSys360 endpoint agent console prototype"
+requires-python = ">=3.12"
+dependencies = []
+
+[project.optional-dependencies]
+windows = ["pywin32>=306"]
+build = ["pyinstaller>=6.10,<7"]
+dev = ["pytest>=8.3,<9"]
+
+[project.scripts]
+lingaasys360-agent = "lingaasys_agent.__main__:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/lingaasys_agent"]

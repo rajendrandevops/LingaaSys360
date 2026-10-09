@@ -2,6 +2,8 @@ import smtplib
 import ssl
 from dataclasses import dataclass
 from email.message import EmailMessage as MimeEmailMessage
+from hashlib import sha256
+from hmac import compare_digest
 from typing import Literal, Protocol
 
 from pydantic import EmailStr, TypeAdapter, ValidationError
@@ -32,6 +34,9 @@ class EffectiveSmtpConfiguration:
     auth_username: str | None
     password: str | None
     timeout_seconds: int
+    tls_mode: str = "system"
+    ca_file: str | None = None
+    cert_sha256: str | None = None
     test_recipient: str | None = None
     test_status: str = "not_tested"
     is_enabled: bool = False
@@ -56,6 +61,11 @@ class DisabledEmailProvider:
 
 _email_adapter = TypeAdapter(EmailStr)
 SUPPORTED_SMTP_SECURITY_MODES = {"starttls", "tls", "none"}
+SUPPORTED_SMTP_TLS_MODES = {"system", "custom_ca", "pinned"}
+
+
+class SmtpTlsPinningError(RuntimeError):
+    """Raised when explicit SMTP certificate pinning fails closed."""
 
 
 def _clean(value: str | None) -> str:
@@ -69,14 +79,32 @@ def _valid_email(value: str) -> str | None:
         return None
 
 
+def normalize_certificate_fingerprint(value: str | None) -> str | None:
+    normalized = _clean(value).replace(":", "").replace(" ", "").lower()
+    if len(normalized) != 64:
+        return None
+    if any(character not in "0123456789abcdef" for character in normalized):
+        return None
+    return normalized
+
+
 def server_smtp_configuration() -> EffectiveSmtpConfiguration | None:
     settings = get_settings()
     host = _clean(settings.smtp_host)
     sender_address = _valid_email(_clean(settings.smtp_from_email))
     security_mode = _clean(settings.smtp_security_mode).lower()
+    tls_mode = (_clean(settings.smtp_tls_mode) or "system").lower()
+    ca_file = _clean(settings.smtp_ca_file) or None
+    cert_sha256 = normalize_certificate_fingerprint(settings.smtp_cert_sha256)
     username = _clean(settings.smtp_username) or None
     password = settings.smtp_password or None
     if not host or not sender_address or security_mode not in SUPPORTED_SMTP_SECURITY_MODES:
+        return None
+    if tls_mode not in SUPPORTED_SMTP_TLS_MODES:
+        return None
+    if tls_mode == "custom_ca" and not ca_file:
+        return None
+    if tls_mode == "pinned" and (security_mode == "none" or not cert_sha256):
         return None
     if bool(username) != bool(password):
         return None
@@ -92,6 +120,9 @@ def server_smtp_configuration() -> EffectiveSmtpConfiguration | None:
         auth_username=username,
         password=password,
         timeout_seconds=settings.smtp_timeout_seconds,
+        tls_mode=tls_mode,
+        ca_file=ca_file,
+        cert_sha256=cert_sha256,
         is_enabled=True,
     )
 
@@ -138,6 +169,43 @@ def get_effective_smtp_configuration(
     return database_smtp_configuration(db, require_ready=require_ready)
 
 
+def smtp_ssl_context(configuration: EffectiveSmtpConfiguration) -> ssl.SSLContext:
+    if configuration.tls_mode == "pinned":
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.check_hostname = False
+        context.verify_mode = ssl.CERT_NONE
+        return context
+    context = ssl.create_default_context()
+    if configuration.tls_mode == "custom_ca":
+        if not configuration.ca_file:
+            raise RuntimeError("SMTP custom CA file is not configured")
+        context.load_verify_locations(cafile=configuration.ca_file)
+    return context
+
+
+def verify_pinned_peer_certificate(
+    client: smtplib.SMTP, configuration: EffectiveSmtpConfiguration
+) -> None:
+    if configuration.tls_mode != "pinned":
+        return
+    expected = normalize_certificate_fingerprint(configuration.cert_sha256)
+    if not expected:
+        raise SmtpTlsPinningError("SMTP pinned certificate fingerprint is not configured")
+    socket = getattr(client, "sock", None)
+    certificate = socket.getpeercert(binary_form=True) if socket else None
+    if not certificate:
+        close = getattr(client, "close", None)
+        if close:
+            close()
+        raise SmtpTlsPinningError("SMTP peer certificate is unavailable")
+    actual = sha256(certificate).hexdigest()
+    if not compare_digest(actual, expected):
+        close = getattr(client, "close", None)
+        if close:
+            close()
+        raise SmtpTlsPinningError("SMTP peer certificate fingerprint mismatch")
+
+
 def send_smtp_message(
     configuration: EffectiveSmtpConfiguration,
     *,
@@ -149,6 +217,8 @@ def send_smtp_message(
         raise RuntimeError("SMTP is not configured")
     if configuration.security_mode == "none" and configuration.auth_username:
         raise RuntimeError("SMTP authentication requires TLS or STARTTLS")
+    if configuration.security_mode == "none" and configuration.tls_mode == "pinned":
+        raise RuntimeError("SMTP certificate pinning requires TLS or STARTTLS")
     message = MimeEmailMessage()
     message["Subject"] = subject
     message["From"] = (
@@ -158,7 +228,7 @@ def send_smtp_message(
     )
     message["To"] = recipient
     message.set_content(body)
-    context = ssl.create_default_context()
+    context = smtp_ssl_context(configuration)
     if configuration.security_mode == "tls":
         client_context = smtplib.SMTP_SSL(
             configuration.host,
@@ -173,8 +243,11 @@ def send_smtp_message(
             timeout=configuration.timeout_seconds,
         )
     with client_context as client:
+        if configuration.security_mode == "tls":
+            verify_pinned_peer_certificate(client, configuration)
         if configuration.security_mode == "starttls":
             client.starttls(context=context)
+            verify_pinned_peer_certificate(client, configuration)
         if configuration.auth_username:
             if not configuration.password:
                 raise RuntimeError("SMTP password is not configured")

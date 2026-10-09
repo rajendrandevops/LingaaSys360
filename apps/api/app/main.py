@@ -4,6 +4,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.core.config import get_settings
 from app.core.errors import install_error_handlers
 from app.domains.admin.router import router as admin_router
+from app.domains.agent_artifacts.router import router as agent_artifacts_router
 from app.domains.auth.router import router as auth_router
 from app.domains.departments.router import router as departments_router
 from app.domains.devices.router import router as devices_router
@@ -40,6 +41,7 @@ def create_app() -> FastAPI:
     application.include_router(admin_router, prefix=prefix)
     application.include_router(departments_router, prefix=prefix)
     application.include_router(devices_router, prefix=prefix)
+    application.include_router(agent_artifacts_router, prefix=prefix)
     application.include_router(productivity_router, prefix=prefix)
     application.include_router(policies_router, prefix=prefix)
     application.include_router(monitoring_router, prefix=prefix)

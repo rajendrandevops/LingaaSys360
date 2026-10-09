@@ -138,7 +138,7 @@ export const pages: Record<PageId, PageDefinition> = {
     description: 'Organization, security, notifications, and privacy settings.',
   },
   'audit-logs': {
-    label: 'Audit Logs',
+    label: 'Audit Log',
     group: 'Administration',
     icon: 'reports',
     description: 'Administrative and monitoring access history.',
@@ -170,6 +170,7 @@ export const navigation: { label: string; items: PageId[] }[] = [
     items: [
       'user-management',
       'roles-permissions',
+      'audit-logs',
       'agent-management',
       'settings',
     ],

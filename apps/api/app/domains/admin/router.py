@@ -10,6 +10,7 @@ from app.core.database import get_db
 from app.core.security import hash_password, password_policy_errors
 from app.domains.admin.schemas import PasswordReset, RoleWrite, UserCreate, UserUpdate
 from app.domains.auth.dependencies import request_ip, require_permissions
+from app.domains.auth.recovery import reset_user_two_factor
 from app.domains.auth.service import (
     BASE_PERMISSIONS,
     password_expiry_for,
@@ -449,31 +450,12 @@ def reset_two_factor(
     actor: User = Depends(require_permissions("users:administer")),
 ):
     target = require_managed_user(db, user_id)
-    enrollment = db.scalar(select(TotpEnrollment).where(TotpEnrollment.user_id == target.id))
-    if enrollment:
-        enrollment.disabled_at = datetime.now(UTC)
-    db.query(RecoveryCode).filter(RecoveryCode.user_id == target.id).delete()
-    target.two_factor_method = None
-    target.two_factor_required = True
-    db.execute(
-        update(PendingAuthentication)
-        .where(
-            PendingAuthentication.user_id == target.id, PendingAuthentication.consumed_at.is_(None)
-        )
-        .values(consumed_at=datetime.now(UTC))
-    )
-    db.execute(
-        update(AuthSession)
-        .where(AuthSession.user_id == target.id, AuthSession.revoked_at.is_(None))
-        .values(revoked_at=datetime.now(UTC))
-    )
-    record_audit(
+    reset_user_two_factor(
         db,
-        action="user.two_factor_reset",
+        target,
         actor=actor,
-        target_type="user",
-        target_id=str(target.id),
         source_ip=request_ip(request),
+        audit_action="user.two_factor_reset",
     )
     db.commit()
 

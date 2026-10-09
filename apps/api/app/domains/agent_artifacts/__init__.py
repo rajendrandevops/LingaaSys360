@@ -1,0 +1,1 @@
+"""Agent distribution artifact domain."""

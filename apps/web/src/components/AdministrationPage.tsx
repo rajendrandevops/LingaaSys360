@@ -10,7 +10,10 @@ import {
 import {
   api,
   apiErrorMessage,
+  type AgentArtifact,
+  type AgentEnrollmentToken,
   type AdminRole,
+  type AuditRecord,
   type AdminUser,
   type UserActivity,
 } from '../lib/api/client';
@@ -41,11 +44,19 @@ export default function AdministrationPage({
 }) {
   const [users, setUsers] = useState<AdminUser[]>([]);
   const [roles, setRoles] = useState<AdminRole[]>([]);
-  const [audit, setAudit] = useState<Array<Record<string, unknown>>>([]);
+  const [audit, setAudit] = useState<AuditRecord[]>([]);
   const [activity, setActivity] = useState<UserActivity | null>(null);
+  const [artifacts, setArtifacts] = useState<AgentArtifact[]>([]);
+  const [enrollment, setEnrollment] = useState<AgentEnrollmentToken | null>(
+    null,
+  );
+  const [enrollmentBusy, setEnrollmentBusy] = useState(false);
   const [dialog, setDialog] = useState<DialogState>(null);
   const [loading, setLoading] = useState(true);
   const [query, setQuery] = useState('');
+  const [auditAction, setAuditAction] = useState('all');
+  const [auditUser, setAuditUser] = useState('all');
+  const [auditResult, setAuditResult] = useState('all');
   const [error, setError] = useState('');
   const [draft, setDraft] = useState({
     username: '',
@@ -74,18 +85,22 @@ export default function AdministrationPage({
     let current = true;
     setLoading(true);
     const loader =
-      page === 'user-management' || page === 'roles-permissions'
+      page === 'user-management' ||
+      page === 'roles-permissions' ||
+      page === 'audit-logs'
         ? Promise.all([
             can('users:view') ? api.adminUsers() : Promise.resolve([]),
             can('roles:view') ? api.adminRoles() : Promise.resolve([]),
-          ]).then(([userItems, roleItems]) => {
+            page === 'audit-logs' ? api.auditLogs() : Promise.resolve([]),
+          ]).then(([userItems, roleItems, auditItems]) => {
             if (current) {
               setUsers(userItems);
               setRoles(roleItems);
+              if (page === 'audit-logs') setAudit(auditItems);
             }
           })
-        : page === 'audit-logs'
-          ? api.auditLogs().then((items) => current && setAudit(items))
+        : page === 'agent-management'
+          ? api.agentArtifacts().then((items) => current && setArtifacts(items))
           : Promise.resolve();
     loader
       .catch(
@@ -115,6 +130,42 @@ export default function AdministrationPage({
     [query, users],
   );
 
+  const auditActions = useMemo(
+    () => [
+      'all',
+      ...Array.from(new Set(audit.map((item) => item.action))).sort(),
+    ],
+    [audit],
+  );
+  const auditUsers = useMemo(
+    () =>
+      new Map(
+        users.map((user) => [
+          user.id,
+          `${user.display_name} (${user.username})`,
+        ]),
+      ),
+    [users],
+  );
+  const auditOutcome = (action: string) =>
+    /failed|invalid|rejected|denied/i.test(action)
+      ? 'failure'
+      : /timeout|logout|revoked/i.test(action)
+        ? 'ended'
+        : 'success';
+  const filteredAudit = useMemo(
+    () =>
+      audit.filter((event) => {
+        const actor = event.actor_user_id ?? 'system';
+        return (
+          (auditAction === 'all' || event.action === auditAction) &&
+          (auditUser === 'all' || actor === auditUser) &&
+          (auditResult === 'all' || auditOutcome(event.action) === auditResult)
+        );
+      }),
+    [audit, auditAction, auditResult, auditUser],
+  );
+
   function openCreate() {
     setDraft({
       username: '',
@@ -127,6 +178,47 @@ export default function AdministrationPage({
     });
     setError('');
     setDialog({ kind: 'create' });
+  }
+
+  async function createEnrollmentToken() {
+    setEnrollmentBusy(true);
+    setError('');
+    try {
+      const token = await api.createAgentEnrollment();
+      setEnrollment(token);
+      notify('Enrollment token generated. Copy it now; it is shown once.');
+    } catch (requestError) {
+      setError(apiErrorMessage(requestError));
+    } finally {
+      setEnrollmentBusy(false);
+    }
+  }
+
+  async function copyEnrollmentToken() {
+    if (!enrollment?.enrollment_token) return;
+    try {
+      await navigator.clipboard.writeText(enrollment.enrollment_token);
+      notify('Enrollment token copied.');
+    } catch {
+      notify('Copy failed. Select and copy the token manually.', 'error');
+    }
+  }
+
+  async function downloadArtifact(artifact: AgentArtifact) {
+    try {
+      const downloaded = await api.downloadAgentArtifact(artifact.id);
+      const url = URL.createObjectURL(downloaded.blob);
+      const anchor = document.createElement('a');
+      anchor.href = url;
+      anchor.download = downloaded.filename;
+      document.body.append(anchor);
+      anchor.click();
+      anchor.remove();
+      URL.revokeObjectURL(url);
+      notify('Windows Agent download started.');
+    } catch (requestError) {
+      notify(apiErrorMessage(requestError), 'error');
+    }
   }
 
   function openEdit(user: AdminUser) {
@@ -539,30 +631,82 @@ export default function AdministrationPage({
         </section>
       ) : page === 'audit-logs' ? (
         <section className="ops-panel">
-          <h2>Administrative Audit Events</h2>
-          {audit.length ? (
+          <h2>Administrative Audit Trail</h2>
+          <p>
+            Backend-authored security and administration events. Secrets, OTPs,
+            passwords, SMTP credentials, and session tokens are never shown.
+          </p>
+          <div className="ops-filters">
+            <label>
+              Event
+              <select
+                value={auditAction}
+                onChange={(event) => setAuditAction(event.target.value)}
+              >
+                {auditActions.map((action) => (
+                  <option key={action} value={action}>
+                    {action === 'all' ? 'All events' : action}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label>
+              User
+              <select
+                value={auditUser}
+                onChange={(event) => setAuditUser(event.target.value)}
+              >
+                <option value="all">All users and system events</option>
+                <option value="system">System / unauthenticated</option>
+                {users.map((user) => (
+                  <option key={user.id} value={user.id}>
+                    {user.display_name} ({user.username})
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label>
+              Result
+              <select
+                value={auditResult}
+                onChange={(event) => setAuditResult(event.target.value)}
+              >
+                <option value="all">All results</option>
+                <option value="success">Success / change</option>
+                <option value="failure">Failure / denied</option>
+                <option value="ended">Session ended</option>
+              </select>
+            </label>
+          </div>
+          {filteredAudit.length ? (
             <div className="ops-table">
               <table>
                 <thead>
                   <tr>
                     <th>Time</th>
-                    <th>Action</th>
+                    <th>User</th>
+                    <th>Event</th>
+                    <th>Result</th>
                     <th>Target</th>
                     <th>Source IP</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {audit.map((event) => (
-                    <tr key={String(event.id)}>
+                  {filteredAudit.map((event) => (
+                    <tr key={event.id}>
+                      <td>{new Date(event.occurred_at).toLocaleString()}</td>
                       <td>
-                        {new Date(String(event.occurred_at)).toLocaleString()}
+                        {event.actor_user_id
+                          ? (auditUsers.get(event.actor_user_id) ??
+                            event.actor_user_id)
+                          : 'System / unauthenticated'}
                       </td>
-                      <th>{String(event.action)}</th>
+                      <th>{event.action}</th>
+                      <td>{auditOutcome(event.action)}</td>
                       <td>
-                        {String(event.target_type ?? '—')} ·{' '}
-                        {String(event.target_id ?? '—')}
+                        {event.target_type ?? '—'} · {event.target_id ?? '—'}
                       </td>
-                      <td>{String(event.source_ip ?? '—')}</td>
+                      <td>{event.source_ip ?? '—'}</td>
                     </tr>
                   ))}
                 </tbody>
@@ -570,21 +714,121 @@ export default function AdministrationPage({
             </div>
           ) : (
             <div className="ops-empty ops-empty--flat">
-              <h2>No audit events available.</h2>
+              <h2>No audit events match the selected filters.</h2>
+              <p>Try clearing the event, user, or result filter.</p>
             </div>
           )}
         </section>
       ) : page === 'agent-management' ? (
-        <section className="ops-empty">
-          <h2>No agents enrolled.</h2>
+        <section className="ops-panel product-form">
+          <h2>Windows Agent</h2>
           <p>
-            Endpoint agent development and telemetry remain explicitly deferred.
-            Enrollment-token generation becomes available only when the approved
-            agent deployment phase is enabled.
+            Download the self-contained Windows Agent installer after a release
+            artifact has been built and published by an authorized release
+            process. Python, VS Code, Git, and the source repository are not
+            required on employee endpoints.
           </p>
-          <button className="ops-primary" disabled>
-            Generate Enrollment Token
+          {artifacts.find(
+            (artifact) =>
+              artifact.platform === 'windows' &&
+              artifact.architecture === 'x64',
+          ) ? (
+            artifacts
+              .filter(
+                (artifact) =>
+                  artifact.platform === 'windows' &&
+                  artifact.architecture === 'x64',
+              )
+              .slice(0, 1)
+              .map((artifact) => (
+                <div className="ops-artifact" key={artifact.id}>
+                  <div>
+                    <span>Version</span>
+                    <strong>{artifact.version}</strong>
+                  </div>
+                  <div>
+                    <span>Architecture</span>
+                    <strong>{artifact.architecture}</strong>
+                  </div>
+                  <div>
+                    <span>Status</span>
+                    <strong>Available</strong>
+                  </div>
+                  <div>
+                    <span>SHA-256</span>
+                    <code>{artifact.sha256}</code>
+                  </div>
+                  <button
+                    className="ops-primary"
+                    type="button"
+                    onClick={() => downloadArtifact(artifact)}
+                  >
+                    Download Windows Agent
+                  </button>
+                </div>
+              ))
+          ) : (
+            <div className="ops-empty ops-empty--flat">
+              <h2>Windows build not published yet.</h2>
+              <p>
+                No verified Windows installer artifact is available from the
+                server manifest. This page enables downloads only after a real
+                release artifact is published.
+              </p>
+              <button className="ops-primary" type="button" disabled>
+                Download Windows Agent
+              </button>
+            </div>
+          )}
+          <hr />
+          <h2>Agent enrollment</h2>
+          <p>
+            Generate a short-lived one-time token for an endpoint agent. The raw
+            token is shown once and is not stored by the browser.
+          </p>
+          <ol className="ops-list">
+            <li>Download and install the Windows Agent.</li>
+            <li>Generate a one-time enrollment token.</li>
+            <li>Enroll the Windows endpoint.</li>
+            <li>Start the LingaaSys360 Agent service.</li>
+            <li>The device appears as Unassigned.</li>
+            <li>Assign it to an employee from Devices.</li>
+          </ol>
+          <button
+            className="ops-primary"
+            type="button"
+            onClick={createEnrollmentToken}
+            disabled={enrollmentBusy}
+          >
+            {enrollmentBusy ? 'Generating…' : 'Generate Enrollment Token'}
           </button>
+          {enrollment ? (
+            <div className="ops-token" role="status">
+              <h3>Copy this token now</h3>
+              <p>
+                {enrollment.warning} It expires at{' '}
+                {new Date(enrollment.expires_at).toLocaleString()}.
+              </p>
+              <textarea
+                readOnly
+                value={enrollment.enrollment_token}
+                rows={4}
+                aria-label="One-time enrollment token"
+              />
+              <div className="ops-actions">
+                <button
+                  className="ops-primary"
+                  type="button"
+                  onClick={copyEnrollmentToken}
+                >
+                  Copy Token
+                </button>
+                <button type="button" onClick={() => setEnrollment(null)}>
+                  Dismiss Token
+                </button>
+              </div>
+            </div>
+          ) : null}
         </section>
       ) : page === 'account' ? (
         <section className="ops-panel product-form">

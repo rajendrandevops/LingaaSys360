@@ -11,18 +11,35 @@ import { api, apiErrorMessage } from '../lib/api/client';
 import { useToast } from './Toast';
 import './operations.css';
 type View =
-  'All Devices' | 'Unassigned' | 'Online' | 'Offline' | 'Needs Attention';
+  | 'All Devices'
+  | 'Unassigned'
+  | 'Online'
+  | 'Offline'
+  | 'Idle'
+  | 'Needs Attention';
 const views: View[] = [
   'All Devices',
   'Unassigned',
   'Online',
   'Offline',
+  'Idle',
   'Needs Attention',
 ];
+function hashParams() {
+  return new URLSearchParams(window.location.hash.split('?')[1] ?? '');
+}
 function requestedDevice() {
-  return new URLSearchParams(window.location.hash.split('?')[1] ?? '').get(
-    'device',
-  );
+  return hashParams().get('device');
+}
+function requestedView(): View {
+  const params = hashParams();
+  const status = params.get('status')?.toLowerCase();
+  if (status === 'online') return 'Online';
+  if (status === 'offline') return 'Offline';
+  if (status === 'idle') return 'Idle';
+  if (status === 'unassigned' || params.get('assignment') === 'unassigned')
+    return 'Unassigned';
+  return 'All Devices';
 }
 export default function Devices({
   headingRef,
@@ -30,12 +47,12 @@ export default function Devices({
   headingRef: Ref<HTMLHeadingElement>;
 }) {
   const [devices, setDevices] = useState(getManagedDevices);
-  const [view, setView] = useState<View>('All Devices');
+  const [view, setView] = useState<View>(requestedView);
   const [selectedId, setSelectedId] = useState(requestedDevice);
   const [assignOpen, setAssignOpen] = useState(false);
   const [removeOpen, setRemoveOpen] = useState(false);
   const [draft, setDraft] = useState({
-    employeeId: '',
+    employeeCode: '',
     displayName: '',
     departmentId: '',
   });
@@ -58,14 +75,17 @@ export default function Devices({
         device.hostname,
         device.ipAddress,
         device.os,
-        device.assignment?.employeeId ?? '',
+        device.assignment?.employeeCode ?? '',
       ]
         .join(' ')
         .toLowerCase()
         .includes(search.toLowerCase()),
   );
   useEffect(() => {
-    const onHash = () => setSelectedId(requestedDevice());
+    const onHash = () => {
+      setSelectedId(requestedDevice());
+      setView(requestedView());
+    };
     window.addEventListener('hashchange', onHash);
     return () => window.removeEventListener('hashchange', onHash);
   }, []);
@@ -80,7 +100,7 @@ export default function Devices({
   function openAssign(device?: ManagedDevice) {
     setSelectedId(device?.id ?? null);
     setDraft({
-      employeeId: device?.assignment?.employeeId ?? '',
+      employeeCode: device?.assignment?.employeeCode ?? '',
       displayName: device?.assignment?.displayName ?? '',
       departmentId: device?.assignment?.departmentId ?? '',
     });
@@ -94,7 +114,7 @@ export default function Devices({
       return;
     }
     if (
-      !/^[A-Za-z0-9._-]{2,40}$/.test(draft.employeeId.trim()) ||
+      !/^[A-Za-z0-9._-]{2,40}$/.test(draft.employeeCode.trim()) ||
       draft.displayName.trim().length < 2 ||
       !departments.some(
         (item) => item.id === draft.departmentId && item.status === 'Active',
@@ -107,7 +127,7 @@ export default function Devices({
       const saved = await api.assignDevice(
         selected.id,
         {
-          employee_code: draft.employeeId.trim(),
+          employee_code: draft.employeeCode.trim(),
           display_name: draft.displayName.trim(),
           department_id: draft.departmentId,
         },
@@ -218,10 +238,10 @@ export default function Devices({
             {selected.assignment ? (
               <p>
                 <a
-                  href={`#/employees?employee=${encodeURIComponent(selected.assignment.employeeId)}`}
+                  href={`#/employees/${encodeURIComponent(selected.assignment.employeeId)}`}
                 >
                   {selected.assignment.displayName} ·{' '}
-                  {selected.assignment.employeeId}
+                  {selected.assignment.employeeCode}
                 </a>
               </p>
             ) : (
@@ -433,9 +453,9 @@ export default function Devices({
             <label>
               Employee ID
               <input
-                value={draft.employeeId}
+                value={draft.employeeCode}
                 onChange={(event) =>
-                  setDraft({ ...draft, employeeId: event.target.value })
+                  setDraft({ ...draft, employeeCode: event.target.value })
                 }
               />
             </label>

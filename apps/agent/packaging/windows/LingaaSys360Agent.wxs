@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="LingaaSys360 Agent" Manufacturer="LingaaSys360" Version="!(bind.Property.ProductVersion)" UpgradeCode="11111111-2222-4333-8444-555555555555" Scope="perMachine">
+    <MajorUpgrade DowngradeErrorMessage="A newer LingaaSys360 Agent is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <StandardDirectory Id="ProgramFilesFolder">
+      <Directory Id="INSTALLFOLDER" Name="LingaaSys360">
+        <Directory Id="AGENTINSTALLFOLDER" Name="Agent">
+          <Component Id="AgentExecutable" Guid="*">
+            <File Id="LingaaSys360AgentExe" Source="$(var.AgentExePath)" KeyPath="yes" />
+            <ServiceInstall
+              Id="LingaaSys360AgentServiceInstall"
+              Type="ownProcess"
+              Name="LingaaSys360Agent"
+              DisplayName="LingaaSys360 Agent"
+              Description="LingaaSys360 endpoint management agent."
+              Start="auto"
+              Account="NT AUTHORITY\LocalService"
+              ErrorControl="normal" />
+            <ServiceControl
+              Id="LingaaSys360AgentServiceControl"
+              Name="LingaaSys360Agent"
+              Start="install"
+              Stop="both"
+              Remove="uninstall"
+              Wait="yes" />
+          </Component>
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="CommonAppDataFolder">
+      <Directory Id="PROGRAMDATA_VENDOR" Name="LingaaSys360">
+        <Directory Id="PROGRAMDATA_AGENT" Name="Agent">
+          <Directory Id="PROGRAMDATA_AGENT_STATE" Name="state" />
+          <Directory Id="PROGRAMDATA_AGENT_LOGS" Name="logs" />
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+
+    <Feature Id="Main" Title="LingaaSys360 Agent" Level="1">
+      <ComponentRef Id="AgentExecutable" />
+    </Feature>
+  </Package>
+</Wix>

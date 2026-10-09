@@ -49,6 +49,7 @@ export default function Employees({
   const [confirmUnassign, setConfirmUnassign] = useState(false);
   const [assignment, setAssignment] = useState<DeviceAssignment>({
     employeeId: '',
+    employeeCode: '',
     displayName: '',
     departmentId: '',
   });
@@ -66,6 +67,7 @@ export default function Employees({
         const haystack = [
           employee.name,
           employee.id,
+          employee.employeeCode,
           ...employee.devices.flatMap((device) => [
             device.id,
             device.hostname,
@@ -111,7 +113,7 @@ export default function Employees({
     event.preventDefault();
     if (!primary) return;
     if (
-      !/^[A-Za-z0-9._-]{2,40}$/.test(assignment.employeeId.trim()) ||
+      !/^[A-Za-z0-9._-]{2,40}$/.test(assignment.employeeCode.trim()) ||
       assignment.displayName.trim().length < 2 ||
       !departments.some(
         (item) =>
@@ -127,7 +129,7 @@ export default function Employees({
       const saved = await api.assignDevice(
         primary.id,
         {
-          employee_code: assignment.employeeId.trim(),
+          employee_code: assignment.employeeCode.trim(),
           display_name: assignment.displayName.trim(),
           department_id: assignment.departmentId,
         },
@@ -141,7 +143,9 @@ export default function Employees({
       setManagedDevices(next);
       setManage(false);
       notify('Assignment updated');
-      window.location.hash = `#/employees?employee=${encodeURIComponent(assignment.employeeId.trim())}`;
+      window.location.hash = mapped.assignment
+        ? `#/employees/${encodeURIComponent(mapped.assignment.employeeId)}`
+        : '#/employees';
     } catch (requestError) {
       setError(apiErrorMessage(requestError));
     }
@@ -356,6 +360,7 @@ export default function Employees({
                       <th>Department</th>
                       <th>Devices</th>
                       <th>Status</th>
+                      <th>Actions</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -363,12 +368,12 @@ export default function Employees({
                       <tr key={employee.id}>
                         <th>
                           <a
-                            href={`#/employees?employee=${encodeURIComponent(employee.id)}`}
+                            href={`#/employees/${encodeURIComponent(employee.id)}`}
                           >
                             {employee.name}
                           </a>
                         </th>
-                        <td>{employee.id}</td>
+                        <td>{employee.employeeCode}</td>
                         <td>
                           {departments.find(
                             (item) => item.id === employee.departmentId,
@@ -377,6 +382,14 @@ export default function Employees({
                         <td>{employee.devices.length}</td>
                         <td>
                           {employee.devices[0]?.connectionStatus ?? 'Offline'}
+                        </td>
+                        <td>
+                          <a
+                            className="emp-list__details"
+                            href={`#/employees/${encodeURIComponent(employee.id)}`}
+                          >
+                            View Details
+                          </a>
                         </td>
                       </tr>
                     ))}
@@ -419,11 +432,11 @@ export default function Employees({
             <label>
               Employee ID
               <input
-                value={assignment.employeeId}
+                value={assignment.employeeCode}
                 onChange={(event) =>
                   setAssignment({
                     ...assignment,
-                    employeeId: event.target.value,
+                    employeeCode: event.target.value,
                   })
                 }
               />

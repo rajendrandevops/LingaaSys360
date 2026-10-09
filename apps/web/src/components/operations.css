@@ -293,6 +293,40 @@
   color: #b32328;
   font-weight: 700;
 }
+.ops-list {
+  margin: 0;
+  padding-left: 1.25rem;
+  color: var(--muted);
+}
+.ops-list li + li {
+  margin-top: 0.35rem;
+}
+.ops-token {
+  display: grid;
+  gap: 0.75rem;
+  margin-top: 1rem;
+  padding: 1rem;
+  border: 1px solid var(--line);
+  border-radius: 1rem;
+  background: color-mix(in srgb, var(--surface), var(--teal) 5%);
+}
+.ops-token h3,
+.ops-token p {
+  margin: 0;
+}
+.ops-token textarea {
+  width: 100%;
+  resize: vertical;
+  font:
+    0.9rem/1.45 ui-monospace,
+    SFMono-Regular,
+    Menlo,
+    Monaco,
+    Consolas,
+    'Liberation Mono',
+    'Courier New',
+    monospace;
+}
 @media (max-width: 700px) {
   .ops__heading,
   .ops-hero {
@@ -325,4 +359,43 @@
   font: inherit;
   font-weight: 750;
   cursor: pointer;
+}
+.emp-list__details {
+  display: inline-block;
+  padding: 0.4rem 0.7rem;
+  border: 1px solid var(--line);
+  border-radius: 0.55rem;
+  color: var(--teal);
+  font-size: 0.8rem;
+  font-weight: 800;
+  text-decoration: none;
+  white-space: nowrap;
+}
+.emp-list__details:hover {
+  border-color: var(--teal);
+  background: #e4f6ef;
+}
+:root[data-theme='dark'] .emp-list__details:hover {
+  background: #1d4540;
+}
+.ops-artifact {
+  display: grid;
+  gap: 0.85rem;
+  margin: 1rem 0;
+  padding: 1rem;
+  border: 1px solid var(--line);
+  border-radius: 1rem;
+  background: color-mix(in srgb, var(--surface), var(--teal) 4%);
+}
+.ops-artifact > div {
+  display: grid;
+  gap: 0.2rem;
+}
+.ops-artifact span {
+  color: var(--muted);
+  font-size: 0.82rem;
+  font-weight: 750;
+}
+.ops-artifact code {
+  overflow-wrap: anywhere;
 }

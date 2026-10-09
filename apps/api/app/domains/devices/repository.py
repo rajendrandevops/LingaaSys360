@@ -63,3 +63,28 @@ def get_assigned_employee(db: Session, employee_code: str) -> Employee | None:
         )
     )
     return db.scalar(statement)
+
+
+def get_employee_by_id(db: Session, employee_id: uuid.UUID) -> Employee | None:
+    """Resolve a single employee by database primary key.
+
+    Unlike `get_assigned_employee`, this is keyed by the stable internal
+    identity rather than a mutable code, and it returns the employee record
+    even when no device is currently assigned.
+    """
+    return db.scalar(
+        select(Employee)
+        .where(Employee.id == employee_id)
+        .options(
+            joinedload(Employee.department),
+            joinedload(Employee.assignments).joinedload(DeviceAssignment.device),
+        )
+        .execution_options(populate_existing=True)
+    )
+
+
+def active_assignments(employee: Employee) -> list[DeviceAssignment]:
+    return sorted(
+        (item for item in employee.assignments if item.unassigned_at is None),
+        key=lambda item: item.assigned_at,
+    )

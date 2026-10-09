@@ -2,7 +2,7 @@ from sqlalchemy import select
 
 from app.core.security import reveal_secret, verify_password
 from app.domains.auth.service import _totp_code
-from app.models.entities import AuditLog, TotpEnrollment, User
+from app.models.entities import AuditLog, Department, Employee, TotpEnrollment, User
 
 
 def test_health_is_public_and_explicit(api):
@@ -138,3 +138,40 @@ def test_totp_enrollment_generates_uri_and_recovery_codes(authenticated):
 
     enabled = client.get("/api/v1/auth/totp/status", headers=headers)
     assert enabled.json()["data"]["status"] == "enabled"
+
+
+def test_session_timeout_endpoint_revokes_session_and_audits(authenticated):
+    client, session_factory, headers = authenticated
+    current = client.get("/api/v1/auth/me", headers=headers)
+    assert current.status_code == 200
+
+    timed_out = client.post("/api/v1/auth/session-timeout", headers=headers)
+    assert timed_out.status_code == 204
+    assert client.get("/api/v1/auth/me", headers=headers).status_code == 401
+
+    with session_factory() as db:
+        audit = db.scalar(select(AuditLog).where(AuditLog.action == "auth.session_timeout"))
+        assert audit is not None
+        assert audit.metadata_json == {"reason": "inactivity"}
+
+
+def test_employee_search_uses_stable_employee_detail_route(authenticated):
+    client, session_factory, headers = authenticated
+    with session_factory() as db:
+        department = Department(name="Search Department", code="SRCH")
+        db.add(department)
+        db.commit()
+        employee = Employee(
+            employee_code="EMP-SEARCH-1",
+            display_name="Searchable Employee",
+            department_id=department.id,
+            status="active",
+        )
+        db.add(employee)
+        db.commit()
+        employee_id = str(employee.id)
+
+    response = client.get("/api/v1/search?q=Searchable", headers=headers)
+    assert response.status_code == 200
+    employee_result = next(item for item in response.json()["data"] if item["kind"] == "employee")
+    assert employee_result["href"] == f"/employees/{employee_id}"

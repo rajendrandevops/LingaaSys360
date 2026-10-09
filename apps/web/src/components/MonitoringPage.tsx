@@ -1,4 +1,4 @@
-import { useState, type Ref } from 'react';
+import { useEffect, useState, type Ref } from 'react';
 import {
   getManagedDevices,
   getOperationalDepartments,
@@ -19,6 +19,17 @@ const emptyMessages: Partial<Record<PageId, string>> = {
   alerts: 'No alerts.',
   reports: 'No report data available.',
 };
+function queryValue(name: string, fallback = 'all') {
+  return (
+    new URLSearchParams(window.location.hash.split('?')[1] ?? '').get(name) ??
+    fallback
+  );
+}
+
+function requestedStatus() {
+  return queryValue('status', queryValue('state', 'all')).toLowerCase();
+}
+
 const columns: Partial<Record<PageId, string[]>> = {
   activity: ['Time', 'Employee', 'Device', 'Session', 'State', 'Duration'],
   screenshots: [
@@ -86,12 +97,22 @@ export default function MonitoringPage({
   const [domain, setDomain] = useState('');
   const [category, setCategory] = useState('all');
   const [date, setDate] = useState('');
-  const [status, setStatus] = useState('all');
-  const [severity, setSeverity] = useState('all');
+  const [status, setStatus] = useState(requestedStatus);
+  const [severity, setSeverity] = useState(() =>
+    queryValue('severity', 'all').toLowerCase(),
+  );
   const departments = getOperationalDepartments();
   const employees = getOperationalEmployees();
   const devices = getManagedDevices();
   const detail = pages[page];
+  useEffect(() => {
+    const onHash = () => {
+      setStatus(requestedStatus());
+      setSeverity(queryValue('severity', 'all').toLowerCase());
+    };
+    window.addEventListener('hashchange', onHash);
+    return () => window.removeEventListener('hashchange', onHash);
+  }, []);
   return (
     <div className="ops">
       <div className="ops__heading">
@@ -213,6 +234,20 @@ export default function MonitoringPage({
                   </label>
                 </>
               )}
+              {page === 'activity' && (
+                <label>
+                  State
+                  <select
+                    value={status}
+                    onChange={(event) => setStatus(event.target.value)}
+                  >
+                    <option value="all">All states</option>
+                    <option value="active">Active</option>
+                    <option value="idle">Idle</option>
+                    <option value="offline">Offline</option>
+                  </select>
+                </label>
+              )}
               {page === 'alerts' && (
                 <>
                   <label>
@@ -222,10 +257,10 @@ export default function MonitoringPage({
                       onChange={(event) => setSeverity(event.target.value)}
                     >
                       <option value="all">All severities</option>
-                      <option>Low</option>
-                      <option>Medium</option>
-                      <option>High</option>
-                      <option>Critical</option>
+                      <option value="low">Low</option>
+                      <option value="medium">Medium</option>
+                      <option value="high">High</option>
+                      <option value="critical">Critical</option>
                     </select>
                   </label>
                   <label>
@@ -235,9 +270,9 @@ export default function MonitoringPage({
                       onChange={(event) => setStatus(event.target.value)}
                     >
                       <option value="all">All statuses</option>
-                      <option>Open</option>
-                      <option>Acknowledged</option>
-                      <option>Resolved</option>
+                      <option value="open">Open</option>
+                      <option value="acknowledged">Acknowledged</option>
+                      <option value="resolved">Resolved</option>
                     </select>
                   </label>
                 </>

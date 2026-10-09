@@ -14,6 +14,7 @@ const Settings = lazy(() => import('./components/Settings'));
 const AdministrationPage = lazy(
   () => import('./components/AdministrationPage'),
 );
+const EmployeeDetail = lazy(() => import('./components/EmployeeDetail'));
 import { BrandMark, Icon } from './components/ui';
 import {
   clearOperationalData,
@@ -21,8 +22,10 @@ import {
 } from './data/operational';
 import {
   api,
+  addAuthExpiredListener,
   apiErrorMessage,
   assetUrl,
+  getSessionTimeoutMs,
   hasAccessToken,
   type AdminUser,
 } from './lib/api/client';
@@ -46,10 +49,17 @@ const pagePermissions: Partial<Record<PageId, string>> = {
   'agent-management': 'agents:view',
   'audit-logs': 'audit_logs:view',
 };
+/* Pages that must never fall back to an ordinary role permission. Each entry
+ * is granted only to the root Super Admin account, independent of the
+ * `usb_events:*` catalog keys, which are retained for future policy work. */
+const superAdminOnlyPages: ReadonlySet<PageId> = new Set<PageId>([
+  'usb-events',
+]);
 function canViewPage(page: PageId, user: AdminUser | null) {
   if (!user) return false;
   if (page === 'settings') return true;
   if (page === 'account') return true;
+  if (superAdminOnlyPages.has(page)) return user.is_super_admin === true;
   if (page === 'live-view')
     return user.is_super_admin || user.permissions.includes('devices:view');
   const permission = pagePermissions[page];
@@ -59,7 +69,22 @@ function canViewPage(page: PageId, user: AdminUser | null) {
 }
 function routeFromHash(): PageId {
   const requested = window.location.hash.replace(/^#\/?/, '').split('?')[0];
+  if (requested.split('/')[0] === 'employees') return 'employees';
   return Object.hasOwn(pages, requested) ? (requested as PageId) : 'dashboard';
+}
+function employeeIdFromHash(): string | null {
+  const route = window.location.hash.replace(/^#\/?/, '').split('?')[0];
+  const segments = route.split('/');
+  if (segments[0] !== 'employees' || segments.length < 2) return null;
+  const candidate = segments[1];
+  return candidate ? decodeURIComponent(candidate) : null;
+}
+function employeeTabFromHash(): string | undefined {
+  const route = window.location.hash.replace(/^#\/?/, '').split('?')[0];
+  const segments = route.split('/');
+  return segments[0] === 'employees' && segments.length > 2
+    ? decodeURIComponent(segments[2])
+    : undefined;
 }
 function authFromHash(): 'login' | 'verify' | null {
   const route = window.location.hash.replace(/^#\/?/, '').split('?')[0];
@@ -69,6 +94,9 @@ export default function App() {
   const [page, setPage] = useState(routeFromHash);
   const [auth, setAuth] = useState(authFromHash);
   const [routeKey, setRouteKey] = useState(window.location.hash);
+  const [activeEmployeeId, setActiveEmployeeId] = useState(employeeIdFromHash);
+  const [activeEmployeeTab, setActiveEmployeeTab] =
+    useState(employeeTabFromHash);
   const [mobileOpen, setMobileOpen] = useState(false);
   const [pinned, setPinned] = useState(
     () => window.localStorage.getItem('lingaasys-sidebar-pinned') === 'true',
@@ -127,6 +155,8 @@ export default function App() {
       setPage(routeFromHash());
       setAuth(authFromHash());
       setRouteKey(window.location.hash);
+      setActiveEmployeeId(employeeIdFromHash());
+      setActiveEmployeeTab(employeeTabFromHash());
       setMobileOpen(false);
     };
     window.addEventListener('hashchange', onHash);
@@ -134,15 +164,11 @@ export default function App() {
   }, []);
   useEffect(() => {
     if (hasNavigated.current && !auth) headingRef.current?.focus();
-  }, [page, routeKey, auth]);
+  }, [page, activeEmployeeId, auth]);
   useEffect(() => {
     if (auth) return;
     if (!hasAccessToken()) {
-      clearOperationalData();
-      setCurrentUser(null);
-      setServiceState('auth');
-      setServiceMessage('Sign in required');
-      if (window.location.hash !== '#/login') window.location.hash = '#/login';
+      redirectToLogin('Sign in required');
       return;
     }
     let current = true;
@@ -166,6 +192,15 @@ export default function App() {
       })
       .catch((requestError) => {
         if (!current) return;
+        if (
+          requestError &&
+          typeof requestError === 'object' &&
+          'status' in requestError &&
+          (requestError as { status?: number }).status === 401
+        ) {
+          redirectToLogin('Session expired. Sign in again.');
+          return;
+        }
         clearOperationalData();
         setServiceState('error');
         setServiceMessage(apiErrorMessage(requestError));
@@ -182,6 +217,46 @@ export default function App() {
       sidebarRef.current?.querySelector<HTMLAnchorElement>('.nav-link');
     firstLink?.focus();
   }, [mobileOpen]);
+  useEffect(() => {
+    const unsubscribe = addAuthExpiredListener((event) => {
+      redirectToLogin(
+        event.reason === 'inactivity'
+          ? 'Session expired after inactivity. Sign in again.'
+          : event.message || 'Session expired. Sign in again.',
+      );
+    });
+    return () => {
+      unsubscribe();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!currentUser || !hasAccessToken() || auth) return;
+    let timeoutHandle = 0;
+    const resetTimer = () => {
+      window.clearTimeout(timeoutHandle);
+      timeoutHandle = window.setTimeout(() => {
+        void api.recordSessionTimeout();
+      }, getSessionTimeoutMs());
+    };
+    const activityEvents = [
+      'pointerdown',
+      'keydown',
+      'touchstart',
+      'focus',
+    ] as const;
+    for (const eventName of activityEvents) {
+      window.addEventListener(eventName, resetTimer, { passive: true });
+    }
+    resetTimer();
+    return () => {
+      window.clearTimeout(timeoutHandle);
+      for (const eventName of activityEvents) {
+        window.removeEventListener(eventName, resetTimer);
+      }
+    };
+  }, [auth, currentUser]);
+
   useEffect(() => {
     const onEscape = (event: KeyboardEvent) => {
       if (event.key === 'Escape' && mobileOpen) {
@@ -201,14 +276,20 @@ export default function App() {
     if (!pinned)
       collapseTimer.current = window.setTimeout(() => setExpanded(false), 300);
   }
+  function redirectToLogin(message = 'Sign in required') {
+    clearOperationalData();
+    setCurrentUser(null);
+    setServiceState('auth');
+    setServiceMessage(message);
+    setIntegrationRevision((value) => value + 1);
+    if (window.location.hash !== '#/login') window.location.hash = '#/login';
+  }
+
   async function signOut() {
     try {
       await api.logout();
     } finally {
-      setCurrentUser(null);
-      clearOperationalData();
-      setIntegrationRevision((value) => value + 1);
-      window.location.hash = '#/login';
+      redirectToLogin('Signed out');
     }
   }
   if (auth)
@@ -220,6 +301,16 @@ export default function App() {
       />
     );
   const detail = pages[page];
+  const breadcrumbGroup =
+    page === 'employees' && activeEmployeeId
+      ? 'Organization / Employees'
+      : detail.group;
+  const breadcrumbLabel =
+    page === 'employees' && activeEmployeeId
+      ? 'Employee 360'
+      : page === 'departments' && window.location.hash.includes('department=')
+        ? 'Department Workspace'
+        : detail.label;
   const shellClass = `app-shell product-shell${pinned ? ' product-shell--pinned' : ''}${expanded || pinned ? ' product-shell--expanded' : ''}`;
   return (
     <div className={shellClass}>
@@ -401,9 +492,9 @@ export default function App() {
               <Icon name="menu" size={21} />
             </button>
             <div className="breadcrumb" aria-label="Current page">
-              <span>{detail.group}</span>
+              <span>{breadcrumbGroup}</span>
               <Icon name="chevron" size={14} />
-              <strong>{detail.label}</strong>
+              <strong>{breadcrumbLabel}</strong>
             </div>
           </div>
           <div className="topbar__trailing">
@@ -472,6 +563,14 @@ export default function App() {
                 <Departments
                   key={integrationRevision}
                   headingRef={headingRef}
+                />
+              ) : page === 'employees' && activeEmployeeId ? (
+                <EmployeeDetail
+                  key={`employee-${activeEmployeeId}`}
+                  employeeId={activeEmployeeId}
+                  currentUser={currentUser}
+                  headingRef={headingRef}
+                  initialTab={activeEmployeeTab}
                 />
               ) : page === 'employees' ? (
                 <Employees key={integrationRevision} headingRef={headingRef} />

@@ -17,7 +17,10 @@ export type ObservedUserSession = {
   status: 'Active' | 'Idle' | 'Ended';
 };
 export type DeviceAssignment = {
+  /** Stable database primary key used for Employee 360 routes. */
   employeeId: string;
+  /** Human/admin-facing employee code used when assigning devices. */
+  employeeCode: string;
   displayName: string;
   departmentId: string;
 };
@@ -36,6 +39,7 @@ export type ManagedDevice = {
 };
 export type OperationalEmployee = {
   id: string;
+  employeeCode: string;
   name: string;
   departmentId: string;
   devices: ManagedDevice[];
@@ -83,6 +87,7 @@ export function getOperationalEmployees(): OperationalEmployee[] {
     else
       byId.set(assigned.employeeId, {
         id: assigned.employeeId,
+        employeeCode: assigned.employeeCode,
         name: assigned.displayName,
         departmentId: assigned.departmentId,
         devices: [device],
@@ -133,9 +138,13 @@ export function mapApiDevice(item: ApiDevice): ManagedDevice {
           ? 'Idle'
           : 'Offline',
     assignment:
-      item.employee_code && item.employee_name && item.department_id
+      item.employee_id &&
+      item.employee_code &&
+      item.employee_name &&
+      item.department_id
         ? {
-            employeeId: item.employee_code,
+            employeeId: item.employee_id,
+            employeeCode: item.employee_code,
             displayName: item.employee_name,
             departmentId: item.department_id,
           }

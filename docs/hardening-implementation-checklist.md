@@ -42,3 +42,14 @@ work.
 - USB/application/domain collection
 - Policy enforcement on endpoints
 - Production/LAN deployment
+
+## Root-account-only surfaces
+
+- [x] USB Events is reachable only by the root Super Admin account. The
+      `usb_events:*` catalog keys remain in the permission catalog for future
+      policy evolution and are intentionally insufficient on their own.
+      Frontend gating is `canViewPage()` in `apps/web/src/App.tsx`
+      (sidebar and the page-level Access Restricted guard); the server-side
+      contract for any future USB endpoint is `require_super_admin` in
+      `apps/api/app/domains/auth/dependencies.py`, covered by
+      `apps/api/tests/test_super_admin_only_surfaces.py`.

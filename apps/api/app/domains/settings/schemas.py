@@ -33,6 +33,5 @@ class PrivacyUpdate(BaseModel):
 
 
 class SecuritySettingsUpdate(BaseModel):
-    allow_email_otp: bool = True
-    session_timeout_minutes: int = Field(default=30, ge=5, le=1440)
+    session_timeout_minutes: int = Field(default=15, ge=5, le=1440)
     password_expiry_days: int = Field(default=90, ge=30, le=365)

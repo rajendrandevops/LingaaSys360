@@ -340,6 +340,30 @@ def start_totp_enrollment(db: Session, user: User, source_ip: str | None) -> dic
     }
 
 
+
+def cancel_totp_enrollment(db: Session, user: User, source_ip: str | None) -> dict:
+    enrollment = db.scalar(select(TotpEnrollment).where(TotpEnrollment.user_id == user.id))
+    if not enrollment or enrollment.disabled_at:
+        return {"status": "not_configured"}
+    if enrollment.verified_at:
+        enrollment.pending_secret_ciphertext = None
+    else:
+        enrollment.pending_secret_ciphertext = None
+        enrollment.verified_at = None
+        enrollment.disabled_at = datetime.now(UTC)
+        user.two_factor_method = None
+        user.two_factor_required = False
+    record_audit(
+        db,
+        action="auth.totp_enrollment_cancelled",
+        actor=user,
+        target_type="user",
+        target_id=str(user.id),
+        source_ip=source_ip,
+    )
+    db.commit()
+    return {"status": "not_configured" if not enrollment.verified_at else "enabled"}
+
 def verify_totp_enrollment(db: Session, user: User, code: str, source_ip: str | None) -> dict:
     enrollment = db.scalar(select(TotpEnrollment).where(TotpEnrollment.user_id == user.id))
     if not enrollment or enrollment.disabled_at:
@@ -372,6 +396,11 @@ def verify_totp_enrollment(db: Session, user: User, code: str, source_ip: str | 
     enrollment.disabled_at = None
     user.two_factor_required = True
     user.two_factor_method = "totp"
+    db.query(PendingAuthentication).filter(
+        PendingAuthentication.user_id == user.id,
+        PendingAuthentication.required_action == "email_otp_enrollment",
+        PendingAuthentication.consumed_at.is_(None),
+    ).update({"consumed_at": datetime.now(UTC)})
     record_audit(
         db,
         action="auth.totp_enrollment_verified",
@@ -382,6 +411,52 @@ def verify_totp_enrollment(db: Session, user: User, code: str, source_ip: str | 
     )
     db.commit()
     return {"status": "enabled", "recovery_codes": recovery_codes}
+
+
+def disable_totp_enrollment(db: Session, user: User, code: str, source_ip: str | None) -> dict:
+    if user.two_factor_method != "totp":
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            {"code": "totp_not_active", "message": "Authenticator App is not the active method."},
+        )
+    enrollment = db.scalar(
+        select(TotpEnrollment).where(
+            TotpEnrollment.user_id == user.id,
+            TotpEnrollment.verified_at.is_not(None),
+            TotpEnrollment.disabled_at.is_(None),
+        )
+    )
+    if not enrollment:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            {"code": "totp_not_active", "message": "Authenticator App is not active."},
+        )
+    if not _verify_totp(stored_totp_secret(enrollment), code):
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST,
+            {"code": "totp_invalid", "message": "The authenticator code is incorrect."},
+        )
+    now = datetime.now(UTC)
+    enrollment.disabled_at = now
+    enrollment.pending_secret_ciphertext = None
+    db.query(RecoveryCode).filter(RecoveryCode.user_id == user.id).delete()
+    db.query(PendingAuthentication).filter(
+        PendingAuthentication.user_id == user.id,
+        PendingAuthentication.method == "totp",
+        PendingAuthentication.consumed_at.is_(None),
+    ).update({"consumed_at": now})
+    user.two_factor_method = None
+    user.two_factor_required = False
+    record_audit(
+        db,
+        action="auth.totp_disabled",
+        actor=user,
+        target_type="user",
+        target_id=str(user.id),
+        source_ip=source_ip,
+    )
+    db.commit()
+    return {"status": "disabled", "method": None, "two_factor_required": False}
 
 
 def stored_totp_secret(enrollment: TotpEnrollment) -> str:

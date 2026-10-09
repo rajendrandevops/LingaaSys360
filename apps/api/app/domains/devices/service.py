@@ -6,17 +6,21 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.core.config import get_settings
 from app.core.security import hash_token
 from app.domains.auth.service import utc_aware
-from app.domains.devices.schemas import AssignmentCreate, EnrollmentConsume
+from app.domains.devices.schemas import AgentHeartbeatIn, AssignmentCreate, EnrollmentConsume
 from app.models.entities import (
     AgentEnrollment,
+    AgentHeartbeat,
     Department,
     Device,
     DeviceAssignment,
     Employee,
     User,
 )
+
+AGENT_AUTH_SCHEME = "lingaasys360-agent"
 
 
 def create_enrollment(db: Session, user: User) -> tuple[AgentEnrollment, str]:
@@ -78,6 +82,82 @@ def consume_enrollment(
     enrollment.device_id = device.id
     enrollment.consumed_at = now
     return device, raw_credential
+
+
+def authenticate_agent_credential(db: Session, credential: str | None) -> Device:
+    if not credential:
+        raise HTTPException(
+            status.HTTP_401_UNAUTHORIZED,
+            {"code": "agent_not_authenticated", "message": "Agent authentication required"},
+        )
+    device = db.scalar(
+        select(Device).where(Device.agent_credential_hash == hash_token(credential))
+    )
+    if not device:
+        raise HTTPException(
+            status.HTTP_401_UNAUTHORIZED,
+            {"code": "agent_not_authenticated", "message": "Agent authentication required"},
+        )
+    return device
+
+
+def record_heartbeat(
+    db: Session,
+    *,
+    device: Device,
+    payload: AgentHeartbeatIn,
+    source_ip: str | None,
+) -> AgentHeartbeat:
+    if payload.device_uid != device.device_uid:
+        raise HTTPException(
+            status.HTTP_401_UNAUTHORIZED,
+            {"code": "agent_not_authenticated", "message": "Agent authentication required"},
+        )
+    now = datetime.now(UTC)
+    device.hostname = payload.hostname
+    device.operating_system = payload.operating_system
+    device.agent_version = payload.agent_version
+    if source_ip:
+        device.ip_address = source_ip
+    device.last_seen_at = now
+    device.connection_status = "online"
+    heartbeat = AgentHeartbeat(
+        device_id=device.id,
+        agent_version=payload.agent_version,
+        health_status="healthy",
+        safe_metadata={
+            "device_uid": payload.device_uid,
+            "hostname": payload.hostname,
+            "operating_system": payload.operating_system,
+            "os_version": payload.os_version,
+            "architecture": payload.architecture,
+            "source_ip": source_ip,
+        },
+    )
+    db.add(heartbeat)
+    db.flush()
+    return heartbeat
+
+
+def refresh_offline_devices(db: Session) -> int:
+    settings = get_settings()
+    cutoff = datetime.now(UTC) - timedelta(seconds=settings.agent_offline_threshold_seconds)
+    records = list(
+        db.scalars(
+            select(Device).where(
+                Device.last_seen_at.is_not(None),
+                Device.connection_status != "offline",
+            )
+        ).all()
+    )
+    changed = 0
+    for device in records:
+        if utc_aware(device.last_seen_at) <= cutoff:
+            device.connection_status = "offline"
+            changed += 1
+    if changed:
+        db.flush()
+    return changed
 
 
 def validate_department_for_assignment(

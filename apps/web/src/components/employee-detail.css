@@ -1,0 +1,349 @@
+/* Employee 360 workspace. Original LingaaSys360 layout: identity rail on the
+ * left, section content on the right. Reuses existing theme tokens. */
+.emp360 {
+  display: grid;
+  grid-template-columns: minmax(270px, 320px) minmax(0, 1fr);
+  gap: 1.4rem;
+  align-items: start;
+  color: var(--ink);
+}
+.emp360__top {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 1rem;
+  grid-column: 1 / -1;
+  flex-wrap: wrap;
+}
+.emp360__top h1 {
+  margin: 0.3rem 0 0;
+  font-size: clamp(1.7rem, 2.6vw, 2.3rem);
+  letter-spacing: -0.04em;
+}
+.emp360__back {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.6rem 0.9rem;
+  border: 1px solid var(--line);
+  border-radius: 0.65rem;
+  background: var(--surface);
+  color: var(--ink);
+  font-weight: 750;
+  text-decoration: none;
+  white-space: nowrap;
+}
+.emp360__back:hover {
+  border-color: var(--teal);
+  color: var(--teal);
+}
+.emp360__state {
+  grid-column: 1 / -1;
+}
+.emp360__rail,
+.emp360__main {
+  min-width: 0;
+  padding: 1.35rem;
+  border: 1px solid var(--line);
+  border-radius: 1rem;
+  background: var(--surface);
+  box-shadow: 0 14px 34px #102e3510;
+}
+.emp360__identity {
+  display: grid;
+  gap: 0.9rem;
+}
+.emp360__avatar {
+  display: grid;
+  place-items: center;
+  width: 64px;
+  height: 64px;
+  border-radius: 1.1rem;
+  background: linear-gradient(140deg, #168b77, #0f5c52);
+  color: #fff;
+  font-size: 1.45rem;
+  font-weight: 800;
+  letter-spacing: 0.02em;
+  box-shadow: 0 10px 22px #13725f30;
+}
+.emp360__name {
+  margin: 0;
+  font-size: 1.28rem;
+  letter-spacing: -0.02em;
+}
+.emp360__code {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.85rem;
+  font-weight: 700;
+}
+.emp360__facts {
+  display: grid;
+  gap: 0.55rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.emp360__facts li {
+  display: grid;
+  gap: 0.15rem;
+  padding: 0.55rem 0.7rem;
+  border: 1px solid var(--line);
+  border-radius: 0.6rem;
+  background: var(--surface-soft, #edf5f2);
+}
+.emp360__facts span {
+  color: var(--muted);
+  font-size: 0.74rem;
+  font-weight: 750;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+.emp360__facts strong {
+  font-size: 0.9rem;
+  word-break: break-word;
+}
+.emp360__badge {
+  display: inline-flex;
+  align-items: center;
+  justify-self: start;
+  gap: 0.4rem;
+  padding: 0.3rem 0.65rem;
+  border-radius: 999px;
+  background: #ddf3e7;
+  color: #166e54;
+  font-size: 0.76rem;
+  font-weight: 800;
+}
+.emp360__badge--inactive {
+  background: #f1e6df;
+  color: #8a4a32;
+}
+.emp360__device-chip {
+  display: grid;
+  gap: 0.3rem;
+  padding: 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: 0.75rem;
+  background: var(--surface-soft, #edf5f2);
+}
+.emp360__device-chip strong {
+  font-size: 0.92rem;
+}
+.emp360__device-chip span {
+  color: var(--muted);
+  font-size: 0.79rem;
+}
+.emp360__nav-label {
+  margin: 1.4rem 0 0.55rem;
+  color: var(--muted);
+  font-size: 0.72rem;
+  font-weight: 800;
+  letter-spacing: 0.11em;
+  text-transform: uppercase;
+}
+.emp360__nav {
+  display: grid;
+  gap: 0.18rem;
+  padding: 0;
+  margin: 0;
+  list-style: none;
+}
+.emp360__nav button {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  width: 100%;
+  padding: 0.6rem 0.7rem;
+  border: 1px solid transparent;
+  border-radius: 0.6rem;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  font-weight: 700;
+  text-align: left;
+  cursor: pointer;
+}
+.emp360__nav button:hover {
+  background: var(--surface-soft, #edf5f2);
+}
+.emp360__nav button[aria-selected='true'] {
+  border-color: #0f7a68;
+  background: #e4f6ef;
+  color: #0c5f52;
+}
+.emp360__nav svg {
+  flex: 0 0 auto;
+  color: var(--teal);
+}
+.emp360__select-label {
+  display: none;
+  margin: 1.4rem 0 0.55rem;
+  color: var(--muted);
+  font-size: 0.72rem;
+  font-weight: 800;
+  letter-spacing: 0.11em;
+  text-transform: uppercase;
+}
+.emp360__select {
+  display: none;
+  width: 100%;
+  min-height: 42px;
+  margin-bottom: 0.9rem;
+  padding: 0.55rem 0.7rem;
+  border: 1px solid var(--line);
+  border-radius: 0.6rem;
+  background: var(--surface);
+  color: var(--ink);
+  font: inherit;
+  font-weight: 700;
+}
+.emp360__main {
+  min-height: 340px;
+}
+.emp360__panel-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 1rem;
+  flex-wrap: wrap;
+  margin-bottom: 0.9rem;
+}
+.emp360__main h2 {
+  margin: 0;
+  font-size: 1.12rem;
+}
+.emp360__main > p,
+.emp360__hint {
+  color: var(--muted);
+  line-height: 1.55;
+}
+.emp360__cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 0.85rem;
+}
+.emp360__cards > div {
+  display: grid;
+  gap: 0.3rem;
+  padding: 0.95rem;
+  border: 1px solid var(--line);
+  border-radius: 0.8rem;
+  background: var(--surface-soft, #edf5f2);
+}
+.emp360__cards span {
+  color: var(--muted);
+  font-size: 0.75rem;
+  font-weight: 750;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+}
+.emp360__cards strong {
+  font-size: 0.95rem;
+}
+.emp360__table {
+  overflow-x: auto;
+  margin-top: 0.6rem;
+  border-top: 1px solid var(--line);
+}
+.emp360__table table {
+  width: 100%;
+  min-width: 640px;
+  border-collapse: collapse;
+  text-align: left;
+}
+.emp360__table th,
+.emp360__table td {
+  padding: 0.7rem 0.6rem;
+  border-bottom: 1px solid var(--line);
+  font-size: 0.82rem;
+}
+.emp360__table thead th {
+  color: var(--muted);
+  font-weight: 800;
+}
+.emp360__empty {
+  display: grid;
+  justify-items: center;
+  gap: 0.5rem;
+  margin-top: 0.4rem;
+  padding: clamp(1.8rem, 5vw, 3rem) 1.2rem;
+  border: 1px dashed var(--line);
+  border-radius: 1rem;
+  background: var(--surface-soft, #edf5f2);
+  text-align: center;
+}
+.emp360__empty-icon {
+  display: grid;
+  place-items: center;
+  width: 54px;
+  height: 54px;
+  border-radius: 1rem;
+  background: #dcf4e8;
+  color: #166e5c;
+}
+.emp360__empty h3 {
+  margin: 0.2rem 0 0;
+  font-size: 1.05rem;
+}
+.emp360__empty p {
+  max-width: 420px;
+  margin: 0;
+  color: var(--muted);
+  line-height: 1.55;
+}
+.emp360__error {
+  padding: 0.85rem 1rem;
+  border: 1px solid #d58b82;
+  border-radius: 0.7rem;
+  background: #fff3f1;
+  color: #a03a31;
+  font-weight: 700;
+}
+@media (max-width: 960px) {
+  .emp360 {
+    grid-template-columns: 1fr;
+  }
+  .emp360__rail {
+    padding: 1.1rem;
+  }
+  .emp360__identity {
+    grid-template-columns: auto minmax(0, 1fr);
+    align-items: center;
+  }
+  .emp360__facts {
+    grid-column: 1 / -1;
+    grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  }
+  .emp360__select-label,
+  .emp360__select {
+    display: block;
+  }
+  .emp360__nav {
+    display: none;
+  }
+}
+:root[data-theme='dark'] .emp360__nav button[aria-selected='true'] {
+  background: #1d4540;
+  border-color: #2f7d6c;
+  color: #bdf3dd;
+}
+:root[data-theme='dark'] .emp360__empty-icon,
+:root[data-theme='dark'] .emp360__badge {
+  background: #20483e;
+  color: #abf6d6;
+}
+:root[data-theme='dark'] .emp360__badge--inactive {
+  background: #43302a;
+  color: #f0c9b8;
+}
+:root[data-theme='dark'] .emp360__error {
+  background: #452b2c;
+  border-color: #7c4338;
+  color: #ffd5cf;
+}
+@media (prefers-reduced-motion: reduce) {
+  .emp360 * {
+    transition: none;
+  }
+}
