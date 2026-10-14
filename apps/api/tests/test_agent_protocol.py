@@ -166,6 +166,69 @@ def test_enrollment_token_consumed_once_and_returns_credential_once(authenticate
     assert consumed["agent_credential"] not in str(listed)
 
 
+def test_replacement_uses_same_device_and_revokes_previous_credential(authenticated):
+    client, session_factory, headers = authenticated
+    original = consume_enrollment(client, create_enrollment_token(client, headers))
+    unauthorized_reenrollment = client.post(
+        "/api/v1/agent-enrollments/consume",
+        json={
+            "enrollment_token": create_enrollment_token(client, headers),
+            "device_uid": "agent-device-001",
+            "hostname": "same-host",
+        },
+    )
+    assert unauthorized_reenrollment.status_code == 409
+    created = client.post(
+        "/api/v1/agent-enrollments",
+        headers=headers,
+        json={"replacement_device_id": original["device_id"]},
+    )
+    assert created.status_code == 201
+    replacement = consume_enrollment(
+        client, created.json()["data"]["enrollment_token"], hostname="renamed-host"
+    )
+    assert replacement["device_id"] == original["device_id"]
+    assert replacement["agent_credential"] != original["agent_credential"]
+    assert (
+        client.post(
+            "/api/v1/agent/heartbeat",
+            headers=agent_headers(original["agent_credential"]),
+            json=heartbeat_payload(),
+        ).status_code
+        == 401
+    )
+    assert (
+        client.post(
+            "/api/v1/agent/heartbeat",
+            headers=agent_headers(replacement["agent_credential"]),
+            json=heartbeat_payload(),
+        ).status_code
+        == 200
+    )
+    with session_factory() as db:
+        assert db.scalar(select(Device).where(Device.device_uid == "agent-device-001")).id == UUID(
+            original["device_id"]
+        )
+        assert len(db.scalars(select(Device)).all()) == 1
+
+    assert (
+        client.post(
+            f"/api/v1/devices/{original['device_id']}/agent-credential/revoke", headers=headers
+        ).status_code
+        == 204
+    )
+    assert (
+        client.post(
+            "/api/v1/agent/heartbeat",
+            headers=agent_headers(replacement["agent_credential"]),
+            json=heartbeat_payload(),
+        ).status_code
+        == 401
+    )
+    detail = client.get(f"/api/v1/devices/{original['device_id']}", headers=headers).json()["data"]
+    assert detail["enrollment_status"] == "needs_attention"
+
+
 def test_heartbeat_requires_agent_credential(authenticated):
     client, _, headers = authenticated
     token = create_enrollment_token(client, headers)
@@ -219,12 +282,84 @@ def test_valid_heartbeat_updates_server_authoritative_device_state(authenticated
         assert heartbeat is not None
         assert heartbeat.safe_metadata["os_version"] == "23H2"
         assert heartbeat.safe_metadata["architecture"] == "x86_64"
+        assert heartbeat.health_status == "unknown"
 
-    device_api = client.get(
-        f"/api/v1/devices/{consumed['device_id']}", headers=headers
-    ).json()["data"]
+    device_api = client.get(f"/api/v1/devices/{consumed['device_id']}", headers=headers).json()[
+        "data"
+    ]
     assert device_api["employee_id"] is None
     assert device_api["department_id"] is None
+
+
+def test_heartbeat_health_requires_explicit_diagnostics_and_inventory_is_distinct(authenticated):
+    client, session_factory, headers = authenticated
+    consumed = consume_enrollment(client, create_enrollment_token(client, headers))
+    agent = agent_headers(consumed["agent_credential"])
+    payload = heartbeat_payload(
+        local_ip_addresses=["10.20.30.40", "fd00::1"],
+        inventory_status="current",
+        service_status="running",
+        policy_sync_status="not_supported",
+        queue_depth=0,
+    )
+    assert client.post("/api/v1/agent/heartbeat", headers=agent, json=payload).status_code == 200
+    detail = client.get(f"/api/v1/devices/{consumed['device_id']}", headers=headers).json()["data"]
+    assert detail["agent_health"] == "healthy"
+    assert detail["local_ip_addresses"] == ["10.20.30.40", "fd00::1"]
+    assert detail["inventory_updated_at"] is not None
+    assert detail["observed_source_ip"] not in detail["local_ip_addresses"]
+    assert detail["connection_status"] == "online"
+    with session_factory() as db:
+        heartbeat = db.scalar(select(AgentHeartbeat).order_by(AgentHeartbeat.received_at.desc()))
+        assert heartbeat.health_status == "healthy"
+
+    payload["queue_depth"] = 12
+    payload["diagnostic_codes"] = ["queue_backlog"]
+    assert client.post("/api/v1/agent/heartbeat", headers=agent, json=payload).status_code == 200
+    detail = client.get(f"/api/v1/devices/{consumed['device_id']}", headers=headers).json()["data"]
+    assert detail["agent_health"] == "degraded"
+    assert detail["queue_depth"] == 12
+
+    payload["inventory_status"] = "error"
+    payload["diagnostic_codes"] = ["inventory_unavailable"]
+    assert client.post("/api/v1/agent/heartbeat", headers=agent, json=payload).status_code == 200
+    detail = client.get(f"/api/v1/devices/{consumed['device_id']}", headers=headers).json()["data"]
+    assert detail["agent_health"] == "error"
+
+
+def test_legacy_heartbeat_without_diagnostics_is_not_reported_healthy(authenticated):
+    client, session_factory, headers = authenticated
+    consumed = consume_enrollment(client, create_enrollment_token(client, headers))
+    with session_factory() as db:
+        db.add(
+            AgentHeartbeat(
+                device_id=UUID(consumed["device_id"]),
+                agent_version="legacy",
+                health_status="healthy",
+                safe_metadata={"hostname": "legacy-host"},
+            )
+        )
+        db.commit()
+    detail = client.get(f"/api/v1/devices/{consumed['device_id']}", headers=headers).json()["data"]
+    assert detail["agent_health"] == "unknown"
+    assert detail["inventory_status"] == "unknown"
+
+
+def test_heartbeat_rejects_unbounded_or_invalid_inventory(authenticated):
+    client, _, headers = authenticated
+    consumed = consume_enrollment(client, create_enrollment_token(client, headers))
+    agent = agent_headers(consumed["agent_credential"])
+    for invalid in (
+        {"local_ip_addresses": ["not-an-ip"]},
+        {"local_ip_addresses": ["10.0.0.1"] * 33},
+        {"diagnostic_codes": ["private-secret-value"]},
+        {"queue_depth": -1},
+    ):
+        response = client.post(
+            "/api/v1/agent/heartbeat", headers=agent, json=heartbeat_payload(**invalid)
+        )
+        assert response.status_code == 422
+        assert "private-secret-value" not in response.text
 
 
 def test_device_credential_cannot_act_as_another_device(authenticated):
@@ -275,6 +410,31 @@ def test_online_offline_status_uses_server_last_seen(authenticated):
     assert refreshed.json()["data"]["connection_status"] == "online"
 
 
+def test_device_reads_do_not_write_status_and_distinguish_missing_heartbeat(authenticated):
+    client, session_factory, headers = authenticated
+    consumed = consume_enrollment(client, create_enrollment_token(client, headers))
+    device_id = UUID(consumed["device_id"])
+
+    first = client.get(f"/api/v1/devices/{device_id}", headers=headers)
+    assert first.status_code == 200
+    assert first.json()["data"]["connection_status"] == "never_connected"
+    summary = client.get("/api/v1/monitoring/summary", headers=headers)
+    assert summary.status_code == 200
+    assert summary.json()["data"]["never_connected_devices"] == 1
+    assert summary.json()["data"]["offline_devices"] == 0
+
+    with session_factory() as db:
+        device = db.get(Device, device_id)
+        device.last_seen_at = datetime.now(UTC) - timedelta(minutes=7)
+        device.connection_status = "online"
+        db.commit()
+
+    stale = client.get(f"/api/v1/devices/{device_id}", headers=headers)
+    assert stale.json()["data"]["connection_status"] == "stale"
+    with session_factory() as db:
+        assert db.get(Device, device_id).connection_status == "online"
+
+
 def test_platform_metadata_supports_windows_without_blocking_future_platforms(authenticated):
     client, session_factory, headers = authenticated
     windows = consume_enrollment(
@@ -303,3 +463,84 @@ def test_platform_metadata_supports_windows_without_blocking_future_platforms(au
     with session_factory() as db:
         systems = {item.operating_system for item in db.scalars(select(Device)).all()}
     assert {"Windows 11", "macOS 15", "Ubuntu 24.04"}.issubset(systems)
+
+
+def test_heartbeat_rate_limiting_per_device(authenticated):
+    """Per-device heartbeat rate limiting allows burst but enforces limit."""
+    client, _, headers = authenticated
+    token = create_enrollment_token(client, headers)
+    consumed = consume_enrollment(client, token)
+    device_uid = consumed["device_uid"]
+    agent_cred = consumed["agent_credential"]
+    agent_h = agent_headers(agent_cred)
+
+    # Normal heartbeat should succeed
+    for i in range(3):
+        resp = client.post(
+            "/api/v1/agent/heartbeat",
+            headers=agent_h,
+            json=heartbeat_payload(device_uid=device_uid),
+        )
+        assert resp.status_code == 200, f"Heartbeat {i} failed: {resp.text}"
+
+    # Exceed rate limit (HEARTBEAT_RATE_LIMIT_MAX = 5 per 30s window)
+    # We've done 3, need 2 more to hit limit (5 total)
+    for i in range(2):
+        resp = client.post(
+            "/api/v1/agent/heartbeat",
+            headers=agent_h,
+            json=heartbeat_payload(device_uid=device_uid),
+        )
+        assert resp.status_code == 200, f"Heartbeat burst {i} failed: {resp.text}"
+
+    # Next should be rate limited
+    resp = client.post(
+        "/api/v1/agent/heartbeat", headers=agent_h, json=heartbeat_payload(device_uid=device_uid)
+    )
+    assert resp.status_code == 429
+    assert resp.json()["error"]["code"] == "heartbeat_rate_limited"
+    assert "Retry-After" in resp.headers
+
+
+def test_heartbeat_rate_limit_is_per_device_not_global(authenticated):
+    """Rate limit is per-device, not global across all devices."""
+    client, _, headers = authenticated
+
+    # Create two devices
+    token1 = create_enrollment_token(client, headers)
+    dev1 = consume_enrollment(client, token1, uid="device-rate-1", hostname="host-1")
+    token2 = create_enrollment_token(client, headers)
+    dev2 = consume_enrollment(client, token2, uid="device-rate-2", hostname="host-2")
+
+    agent_h1 = agent_headers(dev1["agent_credential"])
+    agent_h2 = agent_headers(dev2["agent_credential"])
+
+    # Exhaust device 1's quota
+    for _ in range(5):
+        assert (
+            client.post(
+                "/api/v1/agent/heartbeat",
+                headers=agent_h1,
+                json=heartbeat_payload(device_uid=dev1["device_uid"]),
+            ).status_code
+            == 200
+        )
+    assert (
+        client.post(
+            "/api/v1/agent/heartbeat",
+            headers=agent_h1,
+            json=heartbeat_payload(device_uid=dev1["device_uid"]),
+        ).status_code
+        == 429
+    )
+
+    # Device 2 should still work
+    for _ in range(5):
+        assert (
+            client.post(
+                "/api/v1/agent/heartbeat",
+                headers=agent_h2,
+                json=heartbeat_payload(device_uid=dev2["device_uid"]),
+            ).status_code
+            == 200
+        )

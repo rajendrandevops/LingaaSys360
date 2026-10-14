@@ -1,8 +1,12 @@
 # Authentication architecture
 
 LingaaSys360 uses Argon2id password hashes, opaque random bearer tokens, and
-server-side session records. Browser tokens remain in module memory and are
-never written to localStorage. The first-account bootstrap closes permanently
+server-side session records. Completed browser authentication uses an HttpOnly,
+SameSite=Strict cookie (Secure outside development/test), allowing valid sessions
+to survive refresh. Pending MFA tokens remain in module memory. Authentication
+material is never written to localStorage or sessionStorage. See
+[session stabilization](session-settings-stabilization.md) for idle deadlines,
+CSRF protection and deployment requirements. The first-account bootstrap closes permanently
 after one Super Admin exists; there are no default credentials.
 
 ## Enforced sign-in state machine
@@ -11,7 +15,7 @@ after one Super Admin exists; there are no default credentials.
 username/email + password
   -> password change required? -> pending password-change token
   -> 2FA enrollment required? -> pending enrollment token
-  -> verified 2FA required? -> pending TOTP or Email OTP token
+  -> verified 2FA required? -> pending TOTP/recovery-code token
   -> successful challenge -> authenticated server session
 ```
 
@@ -27,16 +31,25 @@ six-digit code must verify before activation. Re-enrollment is staged so an
 existing verified factor remains valid until the replacement is verified.
 Recovery codes are shown once and only SHA-256 digests are stored.
 
-Email OTP uses the tested and enabled server-side SMTP configuration. Codes are
-generated with the operating-system CSPRNG, stored only as SHA-256 digests,
-expire after five minutes, are single-use, have a resend cooldown, and stop
-after five failed attempts. SMTP passwords are encrypted, masked from API
-responses, and excluded from audit data and logs. Real Zimbra host, account,
-sender, and secret values remain a human-owned local configuration boundary.
+Email OTP is unavailable in this release. Legacy email MFA fails closed and
+requires authorized administrator recovery; it never becomes password-only login.
 
 Administrative user actions are permission checked in FastAPI. The server
 protects the final active Super Admin, revokes sessions on disable/reset, and
 supports required password change, required 2FA, role assignment, 2FA reset,
-and account deletion. The password policy accepts long passphrases, requires at
-least 14 characters, rejects a small common-password set, and rejects the
-username/email name inside the password.
+and account deletion. Newly set passwords require at least 14 Unicode code
+points, an uppercase ASCII letter (A–Z), a lowercase ASCII letter (a–z), an
+ASCII digit (0–9), and printable ASCII punctuation. The punctuation rule is
+U+0021–002F, U+003A–0040, U+005B–0060, or U+007B–007E; spaces, emoji,
+and non-ASCII symbols do not meet it. Common passwords and passwords containing
+the username, email name, display name, or organization name are rejected.
+Comparison ignores case and separators; the password itself is never changed.
+There is no application-defined maximum password length. Passwords are never
+trimmed, normalized, or truncated.
+Existing hashes remain valid for login; this policy applies when setting a new
+password through bootstrap, account creation, change or administrator reset.
+No automatic reset is required. Infrastructure request-size limits are separate
+from this policy.
+
+Security generations, verified session strength, replay protection, additive schema
+requirements and approval gates are documented in [Mandatory MFA rollout](mandatory-mfa-rollout.md).

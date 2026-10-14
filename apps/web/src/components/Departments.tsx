@@ -17,12 +17,17 @@ import {
   setOperationalDepartments,
   type OperationalDepartment,
 } from '../data/operational';
+import {
+  employeePage,
+  filterDepartmentEmployees,
+  type DeviceFilter,
+} from './department-employee-directory';
 import { Icon } from './ui';
 import './departments.css';
 
 type Department = OperationalDepartment;
 type Draft = Omit<Department, 'id'> & { id?: string };
-type DetailTab = 'overview' | 'employees' | 'devices' | 'settings';
+type DetailTab = 'overview' | 'employees' | 'devices';
 const emptyDraft: Draft = {
   name: '',
   code: '',
@@ -38,17 +43,24 @@ function requestedDepartment() {
 }
 function requestedTab(): DetailTab {
   const section = hashParams().get('section');
-  return section === 'employees' ||
-    section === 'devices' ||
-    section === 'settings'
+  return section === 'employees' || section === 'devices'
     ? section
     : 'overview';
 }
-
+function employeeInitials(name: string) {
+  return name
+    .trim()
+    .split(/\s+/)
+    .slice(0, 2)
+    .map((part) => part.charAt(0).toUpperCase())
+    .join('');
+}
 export default function Departments({
   headingRef,
+  can,
 }: {
   headingRef: Ref<HTMLHeadingElement>;
+  can: (permission: string) => boolean;
 }) {
   const notify = useToast();
   const [records, setRecords] = useState<Department[]>(
@@ -56,6 +68,10 @@ export default function Departments({
   );
   const [selectedId, setSelectedId] = useState(requestedDepartment);
   const [query, setQuery] = useState('');
+  const [employeeQuery, setEmployeeQuery] = useState('');
+  const [employeeCategory, setEmployeeCategory] = useState('all');
+  const [deviceFilter, setDeviceFilter] = useState<DeviceFilter>('all');
+  const [employeePageNumber, setEmployeePageNumber] = useState(1);
   const [draft, setDraft] = useState<Draft | null>(null);
   const [errors, setErrors] = useState<{ name?: string; code?: string }>({});
   const [deleteTarget, setDeleteTarget] = useState<Department | null>(null);
@@ -67,12 +83,20 @@ export default function Departments({
   }, [records]);
   useEffect(() => {
     const onHash = () => {
-      setSelectedId(requestedDepartment());
+      const requested = requestedDepartment();
+      if (requested !== selectedId) {
+        setEmployeeQuery('');
+        setEmployeeCategory('all');
+        setDeviceFilter('all');
+        setEmployeePageNumber(1);
+      }
+      setSelectedId(requested);
       setTab(requestedTab());
     };
+    onHash();
     window.addEventListener('hashchange', onHash);
     return () => window.removeEventListener('hashchange', onHash);
-  }, []);
+  }, [selectedId]);
   useEffect(() => {
     const dialog = formRef.current;
     if (draft && !dialog?.open) dialog?.showModal();
@@ -84,7 +108,21 @@ export default function Departments({
     if (!deleteTarget && dialog?.open) dialog.close();
   }, [deleteTarget]);
   const selected = records.find((record) => record.id === selectedId);
+  const canViewDevices = can('devices:view');
   const employees = getOperationalEmployees();
+  const departmentEmployees = selected
+    ? employees.filter((employee) => employee.departmentId === selected.id)
+    : [];
+  const employeeCategories = [
+    ...new Set(departmentEmployees.map((item) => item.category)),
+  ].sort();
+  const matchingEmployees = filterDepartmentEmployees(
+    departmentEmployees,
+    employeeQuery,
+    employeeCategory,
+    deviceFilter,
+  );
+  const employeeListing = employeePage(matchingEmployees, employeePageNumber);
   const devices = getManagedDevices();
   const matching = useMemo(
     () =>
@@ -96,12 +134,14 @@ export default function Departments({
     [records, query],
   );
   function openForm(record?: Department) {
+    if (!can(record ? 'departments:edit' : 'departments:create')) return;
     setErrors({});
     setDraft(record ? { ...record } : { ...emptyDraft });
   }
   async function save(event: FormEvent) {
     event.preventDefault();
-    if (!draft) return;
+    if (!draft || !can(draft.id ? 'departments:edit' : 'departments:create'))
+      return;
     const name = draft.name.trim(),
       code = draft.code.trim().toUpperCase();
     const nextErrors = {
@@ -158,6 +198,7 @@ export default function Departments({
     }
   }
   async function toggleStatus(record: Department) {
+    if (!can('departments:edit')) return;
     try {
       const updated = await api.updateDepartment(record.id, {
         status: record.status === 'Active' ? 'inactive' : 'active',
@@ -177,7 +218,7 @@ export default function Departments({
     }
   }
   async function remove() {
-    if (!deleteTarget) return;
+    if (!deleteTarget || !can('departments:delete')) return;
     const id = deleteTarget.id;
     if (
       getManagedDevices().some(
@@ -215,13 +256,16 @@ export default function Departments({
               : 'Create the departments that reflect your organization.'}
           </p>
         </div>
-        <button
-          type="button"
-          className="org-dept__primary"
-          onClick={() => openForm()}
-        >
-          <span aria-hidden="true">＋</span> Add Department
-        </button>
+        {!selected && (
+          <button
+            type="button"
+            className="org-dept__primary"
+            disabled={!can('departments:create')}
+            onClick={() => openForm()}
+          >
+            <span aria-hidden="true">＋</span> Add Department
+          </button>
+        )}
       </div>
       {selected ? (
         <>
@@ -238,15 +282,24 @@ export default function Departments({
               <p>{selected.description || 'No description added.'}</p>
             </div>
             <div className="org-dept__hero-actions">
-              <button type="button" onClick={() => openForm(selected)}>
+              <button
+                type="button"
+                disabled={!can('departments:edit')}
+                onClick={() => openForm(selected)}
+              >
                 Edit
               </button>
-              <button type="button" onClick={() => toggleStatus(selected)}>
+              <button
+                type="button"
+                disabled={!can('departments:edit')}
+                onClick={() => toggleStatus(selected)}
+              >
                 {selected.status === 'Active' ? 'Disable' : 'Enable'}
               </button>
               <button
                 type="button"
                 className="org-dept__danger"
+                disabled={!can('departments:delete')}
                 onClick={() => setDeleteTarget(selected)}
               >
                 Delete
@@ -258,22 +311,22 @@ export default function Departments({
               <Icon name="people" />
               <span>Employees</span>
               <strong>
-                {
+                {selected.employeeCount ??
                   employees.filter(
                     (employee) => employee.departmentId === selected.id,
-                  ).length
-                }
+                  ).length}
               </strong>
             </div>
             <div>
               <Icon name="devices" />
               <span>Assigned devices</span>
               <strong>
-                {
-                  devices.filter(
-                    (device) => device.assignment?.departmentId === selected.id,
-                  ).length
-                }
+                {canViewDevices
+                  ? devices.filter(
+                      (device) =>
+                        device.assignment?.departmentId === selected.id,
+                    ).length
+                  : 'Restricted'}
               </strong>
             </div>
             <div>
@@ -287,114 +340,199 @@ export default function Departments({
             role="tablist"
             aria-label="Department details"
           >
-            {(['overview', 'employees', 'devices', 'settings'] as const).map(
-              (item) => (
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={tab === item}
-                  key={item}
-                  onClick={() => {
-                    setTab(item);
-                    window.location.hash = `#/departments?department=${encodeURIComponent(
-                      selected.id,
-                    )}&section=${item}`;
-                  }}
-                >
-                  {item[0].toUpperCase() + item.slice(1)}
-                </button>
-              ),
-            )}
+            {(['overview', 'employees', 'devices'] as const).map((item) => (
+              <button
+                type="button"
+                role="tab"
+                aria-selected={tab === item}
+                key={item}
+                onClick={() => {
+                  setTab(item);
+                  window.location.hash = `#/departments?department=${encodeURIComponent(
+                    selected.id,
+                  )}&section=${item}`;
+                }}
+              >
+                {item[0].toUpperCase() + item.slice(1)}
+              </button>
+            ))}
           </div>
           <section className="org-dept__detail" role="tabpanel">
             {tab === 'overview' ? (
               <>
                 <h2>Overview</h2>
                 <p>
-                  Department identity, staffing, and device assignment summary.
+                  Department identity and status appear above. Use Employees and
+                  Devices to review the records assigned to this department.
                 </p>
-                <div className="ops-facts">
-                  {[
-                    ['Department code', selected.code || 'Not set'],
-                    ['Manager', selected.manager || 'Manager not assigned'],
-                    [
-                      'Employees',
-                      String(
-                        employees.filter(
-                          (employee) => employee.departmentId === selected.id,
-                        ).length,
-                      ),
-                    ],
-                    [
-                      'Assigned devices',
-                      String(
-                        devices.filter(
-                          (device) =>
-                            device.assignment?.departmentId === selected.id,
-                        ).length,
-                      ),
-                    ],
-                    ['Status', selected.status],
-                  ].map(([label, value]) => (
-                    <div key={label}>
-                      <span>{label}</span>
-                      <strong>{value}</strong>
-                    </div>
-                  ))}
-                </div>
               </>
             ) : tab === 'employees' ? (
               <>
-                <h2>Employees</h2>
-                {employees.filter(
-                  (employee) => employee.departmentId === selected.id,
-                ).length ? (
-                  <div className="org-dept__employee-grid">
-                    {employees
-                      .filter(
-                        (employee) => employee.departmentId === selected.id,
-                      )
-                      .map((employee) => (
-                        <a
-                          className="org-dept__employee-card"
-                          href={`#/employees/${encodeURIComponent(
-                            employee.id,
-                          )}?department=${encodeURIComponent(selected.id)}`}
-                          key={employee.id}
-                        >
-                          <strong>{employee.name}</strong>
-                          <span>
-                            {employee.employeeCode} ·{' '}
-                            {employee.devices[0]?.observedSessions[0]
-                              ?.username || 'No session observed'}
-                          </span>
-                          <span>
-                            Hostname: {employee.devices[0]?.hostname || '—'} ·
-                            IP: {employee.devices[0]?.ipAddress || '—'}
-                          </span>
-                          <span>
-                            {employee.devices[0]?.connectionStatus || 'Offline'}{' '}
-                            · Agent:{' '}
-                            {employee.devices[0]?.agentVersion
-                              ? 'Connected'
-                              : 'Not enrolled'}
-                          </span>
-                        </a>
-                      ))}
+                <div className="org-dept__employee-heading">
+                  <div>
+                    <p className="org-dept__eyebrow">DEPARTMENT DIRECTORY</p>
+                    <h2>Employees</h2>
+                    <p>People assigned to {selected.name}.</p>
                   </div>
-                ) : (
+                  <span className="org-dept__count">
+                    {departmentEmployees.length} employee
+                    {departmentEmployees.length === 1 ? '' : 's'}
+                  </span>
+                </div>
+                {departmentEmployees.length ? (
                   <>
+                    <div className="org-dept__employee-filters">
+                      <SearchInput
+                        label="Search department employees"
+                        value={employeeQuery}
+                        onChange={(event) => {
+                          setEmployeeQuery(event.target.value);
+                          setEmployeePageNumber(1);
+                        }}
+                        placeholder="Name, Employee ID, category"
+                      />
+                      <label>
+                        Category
+                        <select
+                          value={employeeCategory}
+                          onChange={(event) => {
+                            setEmployeeCategory(event.target.value);
+                            setEmployeePageNumber(1);
+                          }}
+                        >
+                          <option value="all">All categories</option>
+                          {employeeCategories.map((category) => (
+                            <option key={category} value={category}>
+                              {category}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                      {canViewDevices && (
+                        <label>
+                          Device assignment
+                          <select
+                            value={deviceFilter}
+                            onChange={(event) => {
+                              setDeviceFilter(
+                                event.target.value as DeviceFilter,
+                              );
+                              setEmployeePageNumber(1);
+                            }}
+                          >
+                            <option value="all">All employees</option>
+                            <option value="assigned">With a device</option>
+                            <option value="unassigned">Without a device</option>
+                          </select>
+                        </label>
+                      )}
+                    </div>
+                    <p className="org-dept__results" role="status">
+                      {matchingEmployees.length
+                        ? `Showing ${employeeListing.first + 1}–${employeeListing.first + employeeListing.items.length} of ${matchingEmployees.length} employees`
+                        : 'No employees match these filters'}
+                    </p>
+                    {matchingEmployees.length ? (
+                      <>
+                        <div
+                          className="org-dept__employee-grid"
+                          aria-label="Department employees"
+                        >
+                          {employeeListing.items.map((employee) => (
+                            <a
+                              className="org-dept__employee-card"
+                              href={`#/employees/${encodeURIComponent(employee.id)}?department=${encodeURIComponent(selected.id)}`}
+                              key={employee.id}
+                            >
+                              <span className="org-dept__employee-identity">
+                                <span
+                                  className="org-dept__employee-avatar"
+                                  aria-hidden="true"
+                                >
+                                  {employeeInitials(employee.name)}
+                                </span>
+                                <span className="org-dept__employee-name">
+                                  <strong>{employee.name}</strong>
+                                  <small>{employee.employeeCode}</small>
+                                </span>
+                                <Icon name="chevron" size={16} />
+                              </span>
+                              <span className="org-dept__employee-meta">
+                                <span>{employee.category}</span>
+                              </span>
+                              <span className="org-dept__employee-device">
+                                <span>
+                                  {!canViewDevices
+                                    ? 'Device details restricted'
+                                    : employee.devices.length
+                                      ? `${employee.devices.length} assigned device${employee.devices.length === 1 ? '' : 's'} · ${employee.devices[0].hostname || employee.devices[0].id}`
+                                      : 'No device assigned'}
+                                </span>
+                                {canViewDevices &&
+                                  employee.devices.length > 0 && (
+                                    <strong>
+                                      {employee.devices[0].connectionStatus}
+                                    </strong>
+                                  )}
+                              </span>
+                            </a>
+                          ))}
+                        </div>
+                        {employeeListing.pageCount > 1 && (
+                          <nav
+                            className="org-dept__pagination"
+                            aria-label="Employee directory pages"
+                          >
+                            <button
+                              type="button"
+                              disabled={employeeListing.page === 1}
+                              onClick={() =>
+                                setEmployeePageNumber(employeeListing.page - 1)
+                              }
+                            >
+                              Previous
+                            </button>
+                            <span>
+                              Page {employeeListing.page} of{' '}
+                              {employeeListing.pageCount}
+                            </span>
+                            <button
+                              type="button"
+                              disabled={
+                                employeeListing.page ===
+                                employeeListing.pageCount
+                              }
+                              onClick={() =>
+                                setEmployeePageNumber(employeeListing.page + 1)
+                              }
+                            >
+                              Next
+                            </button>
+                          </nav>
+                        )}
+                      </>
+                    ) : (
+                      <p className="org-dept__filter-empty">
+                        No employees match these filters. Try a different
+                        search, category, or device assignment.
+                      </p>
+                    )}
+                  </>
+                ) : (
+                  <div className="org-dept__filter-empty">
                     <p>No employees are assigned to this department.</p>
                     <a href="#/devices">Review unassigned devices →</a>
-                  </>
+                  </div>
                 )}
               </>
             ) : tab === 'devices' ? (
               <>
                 <h2>Devices</h2>
-                {devices.some(
-                  (device) => device.assignment?.departmentId === selected.id,
-                ) ? (
+                {!canViewDevices ? (
+                  <p>Device details are not available for your role.</p>
+                ) : devices.some(
+                    (device) => device.assignment?.departmentId === selected.id,
+                  ) ? (
                   <div className="org-dept__employee-grid">
                     {devices
                       .filter(
@@ -422,16 +560,7 @@ export default function Departments({
                   <p>No devices are assigned to this department.</p>
                 )}
               </>
-            ) : (
-              <>
-                <h2>Department settings</h2>
-                <p>Status: {selected.status}</p>
-                <p>Code: {selected.code || 'Not set'}</p>
-                <button type="button" onClick={() => openForm(selected)}>
-                  Edit department details
-                </button>
-              </>
-            )}
+            ) : null}
           </section>
         </>
       ) : (
@@ -468,13 +597,6 @@ export default function Departments({
               <p>
                 Add a department to organize future managed-device assignments.
               </p>
-              <button
-                type="button"
-                className="org-dept__primary"
-                onClick={() => openForm()}
-              >
-                ＋ Add Department
-              </button>
             </div>
           ) : (
             <section className="org-dept__directory">
@@ -513,11 +635,10 @@ export default function Departments({
                         <td>{record.code || '—'}</td>
                         <td>{record.manager || 'Unassigned'}</td>
                         <td>
-                          {
+                          {record.employeeCount ??
                             employees.filter(
                               (employee) => employee.departmentId === record.id,
-                            ).length
-                          }
+                            ).length}
                         </td>
                         <td>
                           {
@@ -531,18 +652,21 @@ export default function Departments({
                         <td>
                           <button
                             type="button"
+                            disabled={!can('departments:edit')}
                             onClick={() => openForm(record)}
                           >
                             Edit
                           </button>{' '}
                           <button
                             type="button"
+                            disabled={!can('departments:edit')}
                             onClick={() => toggleStatus(record)}
                           >
                             {record.status === 'Active' ? 'Disable' : 'Enable'}
                           </button>{' '}
                           <button
                             type="button"
+                            disabled={!can('departments:delete')}
                             onClick={() => setDeleteTarget(record)}
                           >
                             Delete
@@ -645,7 +769,13 @@ export default function Departments({
               >
                 Cancel
               </button>
-              <button type="submit" className="org-dept__primary">
+              <button
+                type="submit"
+                className="org-dept__primary"
+                disabled={
+                  !can(draft.id ? 'departments:edit' : 'departments:create')
+                }
+              >
                 {draft.id ? 'Save Changes' : 'Add Department'}
               </button>
             </div>
@@ -681,6 +811,7 @@ export default function Departments({
               <button
                 type="button"
                 className="org-dept__danger"
+                disabled={!can('departments:delete')}
                 onClick={remove}
               >
                 Delete Department

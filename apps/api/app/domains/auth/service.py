@@ -8,7 +8,7 @@ from hashlib import sha1
 from urllib.parse import quote, urlencode
 
 from fastapi import HTTPException, status
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.orm import Session
 
 from app.core.audit import record_audit
@@ -22,6 +22,7 @@ from app.core.security import (
     reveal_secret,
     verify_password,
 )
+from app.domains.auth.state import invalidate_security, lock_user
 from app.models.entities import (
     AuthSession,
     PendingAuthentication,
@@ -90,7 +91,9 @@ def bootstrap_admin(
             status.HTTP_409_CONFLICT,
             {"code": "bootstrap_closed", "message": "Initial administrator already exists"},
         )
-    policy_errors = password_policy_errors(password, username=username, email=email or "")
+    policy_errors = password_policy_errors(
+        password, username=username, email=email or "", display_name=display_name
+    )
     if policy_errors:
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -136,6 +139,9 @@ def authenticate(db: Session, username: str, password: str) -> User | None:
     )
     if not user or not user.is_active or not verify_password(password, user.password_hash):
         return None
+    user = lock_user(db, user.id)
+    if not user.is_active or user.deleted_at or not verify_password(password, user.password_hash):
+        return None
     if user.locked_until and utc_aware(user.locked_until) > datetime.now(UTC):
         return None
     if (
@@ -144,7 +150,7 @@ def authenticate(db: Session, username: str, password: str) -> User | None:
         and utc_aware(user.password_expires_at) <= datetime.now(UTC)
     ):
         user.password_change_required = True
-        db.commit()
+        db.flush()
     return user
 
 
@@ -158,21 +164,39 @@ def password_expiry_for(db: Session, user: User) -> datetime | None:
     return datetime.now(UTC) + timedelta(days=max(30, min(days, 365)))
 
 
-def session_expiry_for(db: Session) -> datetime:
+def session_timeout_minutes(db: Session) -> int:
     setting = db.scalar(select(SystemSetting).where(SystemSetting.key == "security"))
     timeout = get_settings().session_ttl_minutes
     if setting:
         timeout = int(setting.value_json.get("session_timeout_minutes", timeout))
-    return datetime.now(UTC) + timedelta(minutes=max(5, min(timeout, 1440)))
+    return max(5, min(timeout, 1440))
+
+
+def session_expiry_for(db: Session) -> datetime:
+    return datetime.now(UTC) + timedelta(minutes=session_timeout_minutes(db))
 
 
 def create_session(
-    db: Session, user: User, source_ip: str | None, user_agent: str | None
+    db: Session,
+    user: User,
+    source_ip: str | None,
+    user_agent: str | None,
+    *,
+    strength: str = "password",
 ) -> tuple[str, AuthSession]:
+    db.flush()
+    user = lock_user(db, user.id)
+    action = authentication_action(db, user)
+    if action not in {"password", "second_factor"} or (
+        action == "second_factor" and strength != "mfa"
+    ):
+        raise recovery_error()
     token, token_hash = new_session_token()
     session = AuthSession(
         user_id=user.id,
         token_hash=token_hash,
+        security_generation=user.security_generation,
+        authentication_strength=strength,
         expires_at=session_expiry_for(db),
         source_ip=source_ip,
         user_agent=(user_agent or "")[:500] or None,
@@ -309,20 +333,131 @@ def totp_status(db: Session, user: User) -> dict:
     return {"status": _enrollment_status(enrollment), "verified_at": verified_at}
 
 
-def start_totp_enrollment(db: Session, user: User, source_ip: str | None) -> dict:
-    secret = _new_totp_secret()
+def recovery_error() -> HTTPException:
+    return HTTPException(
+        status.HTTP_409_CONFLICT,
+        {
+            "code": "mfa_recovery_required",
+            "message": "Account security configuration requires administrator recovery. Contact your administrator; root administrators must use the documented local recovery procedure.",
+        },
+    )
+
+
+def authentication_action(db: Session, user: User) -> str:
+    if (
+        not user
+        or not user.is_active
+        or user.deleted_at
+        or (user.locked_until and utc_aware(user.locked_until) > datetime.now(UTC))
+    ):
+        raise recovery_error()
+    if user.password_change_required or (
+        user.password_expires_at
+        and not user.password_never_expires
+        and utc_aware(user.password_expires_at) <= datetime.now(UTC)
+    ):
+        return "password_change"
     enrollment = db.scalar(select(TotpEnrollment).where(TotpEnrollment.user_id == user.id))
-    if enrollment and enrollment.verified_at and not enrollment.disabled_at:
-        enrollment.pending_secret_ciphertext = protect_secret(secret)
-    elif enrollment:
-        enrollment.secret_ciphertext = protect_secret(secret)
-        enrollment.pending_secret_ciphertext = None
-        enrollment.verified_at = None
-        enrollment.disabled_at = None
-    else:
+    active = bool(enrollment and enrollment.verified_at and not enrollment.disabled_at)
+    if user.two_factor_method not in {None, "totp"}:
+        raise recovery_error()
+    if active:
+        if user.two_factor_method != "totp":
+            raise recovery_error()
+        try:
+            _decode_totp_secret(stored_totp_secret(enrollment))
+        except (RuntimeError, ValueError, UnicodeError):
+            raise recovery_error() from None
+        return "second_factor"
+    if user.two_factor_method is not None:
+        raise recovery_error()
+    return "two_factor_enrollment" if user.two_factor_required else "password"
+
+
+def session_satisfies_policy(db: Session, user: User, session: AuthSession) -> bool:
+    if session.security_generation != user.security_generation:
+        return False
+    try:
+        action = authentication_action(db, user)
+    except HTTPException:
+        return False
+    return (action == "password" and session.authentication_strength in {"password", "mfa"}) or (
+        action == "second_factor" and session.authentication_strength == "mfa"
+    )
+
+
+def _clear_setup(enrollment: TotpEnrollment) -> None:
+    enrollment.pending_secret_ciphertext = None
+    enrollment.pending_authentication_id = None
+    enrollment.pending_session_id = None
+    enrollment.pending_expires_at = None
+    enrollment.pending_attempt_count = 0
+
+
+def start_totp_enrollment(
+    db: Session,
+    user: User,
+    source_ip: str | None,
+    *,
+    pending: PendingAuthentication | None = None,
+    session: AuthSession | None = None,
+    restart: bool = False,
+) -> dict:
+    if not pending and not session:
+        raise recovery_error()
+    if session and session.verification_attempt_count >= 5:
+        raise HTTPException(
+            429,
+            {
+                "code": "challenge_locked",
+                "message": "Too many verification attempts. Sign in again.",
+            },
+        )
+    enrollment = db.scalar(
+        select(TotpEnrollment).where(TotpEnrollment.user_id == user.id).with_for_update()
+    )
+    # Retries and React StrictMode must not replace a QR code still being displayed.
+    if (
+        pending
+        and not restart
+        and enrollment
+        and enrollment.pending_secret_ciphertext
+        and enrollment.pending_authentication_id == pending.id
+        and enrollment.pending_expires_at
+        and utc_aware(enrollment.pending_expires_at) > datetime.now(UTC)
+    ):
+        try:
+            secret = reveal_secret(enrollment.pending_secret_ciphertext)
+        except (RuntimeError, ValueError, UnicodeError):
+            raise recovery_error() from None
+        db.commit()
+        return {
+            "status": "verification_required",
+            "issuer": TOTP_ISSUER,
+            "account_name": user.email or user.username,
+            "otpauth_uri": _totp_uri(user, secret),
+        }
+    secret = _new_totp_secret()
+    if not enrollment:
         enrollment = TotpEnrollment(user_id=user.id, secret_ciphertext=protect_secret(secret))
         db.add(enrollment)
-    db.flush()
+    elif not enrollment.verified_at or enrollment.disabled_at:
+        enrollment.secret_ciphertext = protect_secret(secret)
+        enrollment.verified_at = None
+        enrollment.disabled_at = None
+    enrollment.pending_secret_ciphertext = protect_secret(secret)
+    enrollment.pending_authentication_id = pending.id if pending else None
+    enrollment.pending_session_id = session.id if session else None
+    now = datetime.now(UTC)
+    enrollment.pending_expires_at = (
+        min(
+            utc_aware(pending.expires_at),
+            now + timedelta(minutes=get_settings().pending_auth_ttl_minutes),
+        )
+        if pending
+        else now + timedelta(minutes=get_settings().pending_auth_ttl_minutes)
+    )
+    enrollment.pending_attempt_count = 0
     record_audit(
         db,
         action="auth.totp_enrollment_started",
@@ -340,19 +475,34 @@ def start_totp_enrollment(db: Session, user: User, source_ip: str | None) -> dic
     }
 
 
-
-def cancel_totp_enrollment(db: Session, user: User, source_ip: str | None) -> dict:
-    enrollment = db.scalar(select(TotpEnrollment).where(TotpEnrollment.user_id == user.id))
-    if not enrollment or enrollment.disabled_at:
-        return {"status": "not_configured"}
-    if enrollment.verified_at:
-        enrollment.pending_secret_ciphertext = None
-    else:
-        enrollment.pending_secret_ciphertext = None
-        enrollment.verified_at = None
-        enrollment.disabled_at = datetime.now(UTC)
-        user.two_factor_method = None
-        user.two_factor_required = False
+def cancel_totp_enrollment(
+    db: Session,
+    user: User,
+    source_ip: str | None,
+    *,
+    pending: PendingAuthentication | None = None,
+    session: AuthSession | None = None,
+) -> dict:
+    enrollment = db.scalar(
+        select(TotpEnrollment).where(TotpEnrollment.user_id == user.id).with_for_update()
+    )
+    if enrollment:
+        if (pending and enrollment.pending_authentication_id != pending.id) or (
+            session and enrollment.pending_session_id != session.id
+        ):
+            raise HTTPException(
+                409,
+                {
+                    "code": "totp_setup_stale",
+                    "message": "Restart authenticator setup from this sign-in or session.",
+                },
+            )
+        _clear_setup(enrollment)
+        if not enrollment.verified_at:
+            enrollment.disabled_at = datetime.now(UTC)
+            user.two_factor_method = None
+    if pending:
+        pending.consumed_at = datetime.now(UTC)
     record_audit(
         db,
         action="auth.totp_enrollment_cancelled",
@@ -362,45 +512,119 @@ def cancel_totp_enrollment(db: Session, user: User, source_ip: str | None) -> di
         source_ip=source_ip,
     )
     db.commit()
-    return {"status": "not_configured" if not enrollment.verified_at else "enabled"}
+    return {
+        "status": "enabled"
+        if enrollment and enrollment.verified_at and not enrollment.disabled_at
+        else "not_configured"
+    }
 
-def verify_totp_enrollment(db: Session, user: User, code: str, source_ip: str | None) -> dict:
-    enrollment = db.scalar(select(TotpEnrollment).where(TotpEnrollment.user_id == user.id))
-    if not enrollment or enrollment.disabled_at:
-        raise HTTPException(
-            status.HTTP_409_CONFLICT,
-            {"code": "totp_not_started", "message": "Start authenticator setup first."},
+
+def _accepted_step(secret: str, code: str) -> int | None:
+    if not code.isascii() or not code.isdigit() or len(code) != TOTP_DIGITS:
+        return None
+    counter = int(time.time() // TOTP_PERIOD_SECONDS)
+    for step in range(counter - 1, counter + 2):
+        if hmac.compare_digest(_totp_code(secret, step), code):
+            return step
+    return None
+
+
+def _consume_totp(db: Session, enrollment: TotpEnrollment, code: str) -> bool:
+    try:
+        step = _accepted_step(stored_totp_secret(enrollment), code)
+    except (RuntimeError, ValueError, UnicodeError):
+        raise recovery_error() from None
+    if step is None:
+        return False
+    changed = db.execute(
+        update(TotpEnrollment)
+        .where(
+            TotpEnrollment.id == enrollment.id,
+            or_(
+                TotpEnrollment.last_accepted_step.is_(None),
+                TotpEnrollment.last_accepted_step < step,
+            ),
         )
-    secret = (
-        reveal_secret(enrollment.pending_secret_ciphertext)
-        if enrollment.pending_secret_ciphertext
-        else stored_totp_secret(enrollment)
+        .values(last_accepted_step=step)
     )
-    if not _verify_totp(secret, code):
+    return changed.rowcount == 1
+
+
+def verify_totp_enrollment(
+    db: Session,
+    user: User,
+    code: str,
+    source_ip: str | None,
+    *,
+    pending: PendingAuthentication | None = None,
+    session: AuthSession | None = None,
+) -> dict:
+    enrollment = db.scalar(
+        select(TotpEnrollment).where(TotpEnrollment.user_id == user.id).with_for_update()
+    )
+    if not enrollment or not enrollment.pending_secret_ciphertext:
         raise HTTPException(
-            status.HTTP_400_BAD_REQUEST,
-            {"code": "totp_invalid", "message": "The authenticator code is incorrect."},
+            409, {"code": "totp_not_started", "message": "Start authenticator setup first."}
+        )
+    if (
+        (not pending and not session)
+        or (pending and enrollment.pending_authentication_id != pending.id)
+        or (session and enrollment.pending_session_id != session.id)
+    ):
+        raise HTTPException(
+            409,
+            {
+                "code": "totp_setup_stale",
+                "message": "Restart authenticator setup from this sign-in or session.",
+            },
+        )
+    if not enrollment.pending_expires_at or utc_aware(
+        enrollment.pending_expires_at
+    ) <= datetime.now(UTC):
+        raise HTTPException(
+            401,
+            {
+                "code": "totp_setup_expired",
+                "message": "Authenticator setup expired. Restart setup.",
+            },
+        )
+    if enrollment.pending_attempt_count >= 5:
+        raise HTTPException(
+            429,
+            {
+                "code": "challenge_locked",
+                "message": "Too many verification attempts. Restart setup.",
+            },
+        )
+    try:
+        step = _accepted_step(reveal_secret(enrollment.pending_secret_ciphertext), code)
+    except (RuntimeError, ValueError, UnicodeError):
+        raise recovery_error() from None
+    if step is None:
+        enrollment.pending_attempt_count += 1
+        if pending:
+            pending.attempt_count += 1
+        if session:
+            session.verification_attempt_count += 1
+        db.commit()
+        raise HTTPException(
+            400, {"code": "totp_invalid", "message": "The authenticator code is incorrect."}
         )
     recovery_codes = [
         f"{secrets.token_hex(4).upper()}-{secrets.token_hex(4).upper()}" for _ in range(10)
     ]
     db.query(RecoveryCode).filter(RecoveryCode.user_id == user.id).delete()
-    db.add_all(
-        RecoveryCode(user_id=user.id, code_hash=hash_token(recovery_code))
-        for recovery_code in recovery_codes
-    )
-    if enrollment.pending_secret_ciphertext:
-        enrollment.secret_ciphertext = enrollment.pending_secret_ciphertext
-        enrollment.pending_secret_ciphertext = None
+    db.add_all(RecoveryCode(user_id=user.id, code_hash=hash_token(code)) for code in recovery_codes)
+    enrollment.secret_ciphertext = enrollment.pending_secret_ciphertext
     enrollment.verified_at = datetime.now(UTC)
     enrollment.disabled_at = None
-    user.two_factor_required = True
+    enrollment.last_accepted_step = step
+    _clear_setup(enrollment)
     user.two_factor_method = "totp"
-    db.query(PendingAuthentication).filter(
-        PendingAuthentication.user_id == user.id,
-        PendingAuthentication.required_action == "email_otp_enrollment",
-        PendingAuthentication.consumed_at.is_(None),
-    ).update({"consumed_at": datetime.now(UTC)})
+    # The administrator's requirement is independent of voluntary enrollment.
+    invalidate_security(db, user, preserve_session=session, strength="mfa")
+    if pending:
+        pending.consumed_at = datetime.now(UTC)
     record_audit(
         db,
         action="auth.totp_enrollment_verified",
@@ -409,44 +633,49 @@ def verify_totp_enrollment(db: Session, user: User, code: str, source_ip: str | 
         target_id=str(user.id),
         source_ip=source_ip,
     )
-    db.commit()
+    if not pending:
+        db.commit()
     return {"status": "enabled", "recovery_codes": recovery_codes}
 
 
-def disable_totp_enrollment(db: Session, user: User, code: str, source_ip: str | None) -> dict:
-    if user.two_factor_method != "totp":
+def disable_totp_enrollment(
+    db: Session, user: User, code: str, source_ip: str | None, *, session: AuthSession
+) -> dict:
+    if user.two_factor_required:
         raise HTTPException(
-            status.HTTP_409_CONFLICT,
-            {"code": "totp_not_active", "message": "Authenticator App is not the active method."},
+            409,
+            {
+                "code": "mfa_required",
+                "message": "Your administrator requires MFA. Contact your administrator for factor recovery.",
+            },
         )
     enrollment = db.scalar(
-        select(TotpEnrollment).where(
-            TotpEnrollment.user_id == user.id,
-            TotpEnrollment.verified_at.is_not(None),
-            TotpEnrollment.disabled_at.is_(None),
-        )
+        select(TotpEnrollment).where(TotpEnrollment.user_id == user.id).with_for_update()
     )
-    if not enrollment:
+    if (
+        user.two_factor_method != "totp"
+        or not enrollment
+        or not enrollment.verified_at
+        or enrollment.disabled_at
+    ):
         raise HTTPException(
-            status.HTTP_409_CONFLICT,
-            {"code": "totp_not_active", "message": "Authenticator App is not active."},
+            409, {"code": "totp_not_active", "message": "Authenticator App is not active."}
         )
-    if not _verify_totp(stored_totp_secret(enrollment), code):
+    if not _consume_totp(db, enrollment, code):
+        session.verification_attempt_count += 1
+        db.commit()
         raise HTTPException(
-            status.HTTP_400_BAD_REQUEST,
-            {"code": "totp_invalid", "message": "The authenticator code is incorrect."},
+            400,
+            {
+                "code": "totp_invalid",
+                "message": "The authenticator code is incorrect or already used.",
+            },
         )
-    now = datetime.now(UTC)
-    enrollment.disabled_at = now
-    enrollment.pending_secret_ciphertext = None
+    enrollment.disabled_at = datetime.now(UTC)
+    _clear_setup(enrollment)
     db.query(RecoveryCode).filter(RecoveryCode.user_id == user.id).delete()
-    db.query(PendingAuthentication).filter(
-        PendingAuthentication.user_id == user.id,
-        PendingAuthentication.method == "totp",
-        PendingAuthentication.consumed_at.is_(None),
-    ).update({"consumed_at": now})
     user.two_factor_method = None
-    user.two_factor_required = False
+    invalidate_security(db, user, preserve_session=session, strength="password")
     record_audit(
         db,
         action="auth.totp_disabled",
@@ -486,6 +715,7 @@ def create_pending_authentication(
     pending = PendingAuthentication(
         user_id=user.id,
         token_hash=token_hash,
+        security_generation=user.security_generation,
         required_action=required_action,
         method=method,
         otp_hash=hash_token(otp) if otp else None,
@@ -530,11 +760,33 @@ def require_pending_authentication(
             status.HTTP_401_UNAUTHORIZED,
             {"code": "challenge_invalid", "message": "Verification expired. Sign in again."},
         )
-    account = db.get(User, pending.user_id)
-    if not account or not account.is_active or account.deleted_at:
+    account = lock_user(db, pending.user_id)
+    pending = db.scalar(
+        select(PendingAuthentication)
+        .where(PendingAuthentication.id == pending.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    now = datetime.now(UTC)
+    if pending.consumed_at or utc_aware(pending.expires_at) <= now:
+        raise HTTPException(
+            401, {"code": "challenge_invalid", "message": "Verification expired. Sign in again."}
+        )
+    if (
+        not account
+        or not account.is_active
+        or account.deleted_at
+        or pending.security_generation != account.security_generation
+        or (account.locked_until and utc_aware(account.locked_until) > now)
+    ):
         raise HTTPException(
             status.HTTP_401_UNAUTHORIZED,
             {"code": "challenge_invalid", "message": "Verification expired. Sign in again."},
+        )
+    if authentication_action(db, account) != pending.required_action:
+        raise HTTPException(
+            401,
+            {"code": "challenge_invalid", "message": "Account security changed. Sign in again."},
         )
     if pending.attempt_count >= 5:
         raise HTTPException(
@@ -556,7 +808,7 @@ def verify_login_totp(db: Session, pending: PendingAuthentication, code: str) ->
             TotpEnrollment.disabled_at.is_(None),
         )
     )
-    valid = bool(enrollment and _verify_totp(stored_totp_secret(enrollment), code))
+    valid = bool(enrollment and _consume_totp(db, enrollment, code))
     if not valid:
         recovery = db.scalar(
             select(RecoveryCode).where(
@@ -566,8 +818,12 @@ def verify_login_totp(db: Session, pending: PendingAuthentication, code: str) ->
             )
         )
         if recovery:
-            recovery.used_at = datetime.now(UTC)
-            valid = True
+            result = db.execute(
+                update(RecoveryCode)
+                .where(RecoveryCode.id == recovery.id, RecoveryCode.used_at.is_(None))
+                .values(used_at=datetime.now(UTC))
+            )
+            valid = result.rowcount == 1
     if not valid or not user:
         pending.attempt_count += 1
         record_audit(

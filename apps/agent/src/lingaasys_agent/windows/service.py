@@ -25,23 +25,33 @@ def require_windows() -> None:
 
 def service_config() -> AgentConfig:
     layout = ensure_windows_state_layout()
-    return AgentConfig(state_dir=layout.state_dir)
+    state = StateStore(layout.state_dir).load()
+    return AgentConfig(
+        server_url=state.server_url or AgentConfig().server_url,
+        state_dir=layout.state_dir,
+        allow_loopback_http=state.allow_loopback_http,
+    )
 
 
 def run_service_runtime(stop_event: threading.Event | None = None) -> None:
     layout = ensure_windows_state_layout()
     config = service_config()
-    state = StateStore(config.state_dir).load()
+    state_store = StateStore(config.state_dir)
+    state = state_store.load()
     credential_store = default_credential_store(config.state_dir)
-    logger = configure_service_logger(layout.log_dir, agent_version=config.agent_version)
+    logger = configure_service_logger(
+        layout.log_dir, agent_version=config.agent_version
+    )
     runtime = AgentServiceRuntime(
         config=config,
         state=state,
+        state_store=state_store,
         credential_store=credential_store,
         transport_factory=lambda: UrlLibTransport(
-            base_url=state.server_url or config.normalized_server_url(),
+            base_url=state_store.load().server_url or config.normalized_server_url(),
             agent_version=config.agent_version,
             timeout_seconds=config.request_timeout_seconds,
+            allow_loopback_http=state_store.load().allow_loopback_http,
         ),
         logger=logger.info,
         stop_event=stop_event,
@@ -55,7 +65,9 @@ def install_service() -> int:
         import win32service  # type: ignore[import-not-found]
         import win32serviceutil  # type: ignore[import-not-found]
     except ImportError as exc:
-        raise RuntimeError("pywin32 is required to install the Windows service.") from exc
+        raise RuntimeError(
+            "pywin32 is required to install the Windows service."
+        ) from exc
     ensure_windows_state_layout()
     win32serviceutil.InstallService(
         pythonClassString="lingaasys_agent.windows.win32_service.LingaaSys360AgentService",
@@ -63,6 +75,7 @@ def install_service() -> int:
         displayName=SERVICE_DISPLAY_NAME,
         description=SERVICE_DESCRIPTION,
         startType=win32service.SERVICE_AUTO_START,
+        userName=r"NT AUTHORITY\LocalService",
     )
     return 0
 
@@ -72,7 +85,9 @@ def remove_service() -> int:
     try:
         import win32serviceutil  # type: ignore[import-not-found]
     except ImportError as exc:
-        raise RuntimeError("pywin32 is required to remove the Windows service.") from exc
+        raise RuntimeError(
+            "pywin32 is required to remove the Windows service."
+        ) from exc
     win32serviceutil.RemoveService(SERVICE_NAME)
     return 0
 

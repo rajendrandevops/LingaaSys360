@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 
 from app.core.audit import record_audit
 from app.core.database import get_db
+from app.domains.auth.department_scope import require_department_scope
 from app.domains.auth.dependencies import request_ip, require_permissions
 from app.domains.productivity import service
 from app.domains.productivity.schemas import RuleUpsert
@@ -57,13 +58,14 @@ def categories(
 def rules(
     department_id: uuid.UUID | None = None,
     db: Session = Depends(get_db),
-    _: User = Depends(require_permissions("productivity:view")),
+    user: User = Depends(require_permissions("productivity:view")),
 ):
     service.ensure_categories(db)
     statement = select(ProductivityRule).order_by(ProductivityRule.created_at)
     if department_id is None:
         statement = statement.where(ProductivityRule.department_id.is_(None))
     else:
+        require_department_scope(db, user, department_id)
         service.validate_department(db, department_id)
         statement = statement.where(ProductivityRule.department_id == department_id)
     return {"data": [serialize_rule(db, item) for item in db.scalars(statement).all()]}
@@ -77,6 +79,11 @@ def upsert(
     db: Session = Depends(get_db),
     user: User = Depends(require_permissions("productivity:configure")),
 ):
+    if payload.department_id is None:
+        if not user.is_super_admin:
+            raise HTTPException(status.HTTP_403_FORBIDDEN, "Organization rules require Super Admin")
+    else:
+        require_department_scope(db, user, payload.department_id)
     service.ensure_categories(db)
     rule = service.upsert_rule(
         db,
@@ -111,6 +118,11 @@ def remove(
     db: Session = Depends(get_db),
     user: User = Depends(require_permissions("productivity:configure")),
 ):
+    if department_id is None:
+        if not user.is_super_admin:
+            raise HTTPException(status.HTTP_403_FORBIDDEN, "Organization rules require Super Admin")
+    else:
+        require_department_scope(db, user, department_id)
     rule = service.find_rule(db, category_id, department_id)
     if not rule:
         raise HTTPException(
@@ -134,8 +146,10 @@ def resolve(
     category_id: uuid.UUID,
     department_id: uuid.UUID | None = None,
     db: Session = Depends(get_db),
-    _: User = Depends(require_permissions("productivity:view")),
+    user: User = Depends(require_permissions("productivity:view")),
 ):
+    if department_id is not None:
+        require_department_scope(db, user, department_id)
     service.ensure_categories(db)
     classification, source, rule = service.resolve_rule(
         db,

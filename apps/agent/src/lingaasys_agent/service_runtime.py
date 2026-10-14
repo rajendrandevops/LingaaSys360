@@ -1,14 +1,16 @@
 from __future__ import annotations
 
+import hashlib
+import random
 import threading
-import time
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from .backoff import retry_delay
 from .config import AgentConfig
 from .credentials import CredentialStore
-from .heartbeat import send_heartbeat
-from .state import AgentState
+from .heartbeat import AgentNotEnrolled, send_heartbeat
+from .state import AgentState, StateStore
 from .transport import AgentTransport, AuthenticationRejected, TransportError
 
 
@@ -27,20 +29,25 @@ class AgentServiceRuntime:
         *,
         config: AgentConfig,
         state: AgentState,
+        state_store: StateStore | None = None,
         credential_store: CredentialStore,
         transport_factory: Callable[[], AgentTransport],
         logger: Callable[[str], None],
         stop_event: threading.Event | None = None,
-        sleeper: Callable[[float], None] = time.sleep,
+        sleeper: Callable[[float], None] | None = None,
+        jitter: Callable[[], float] = random.random,
     ):
         self.config = config
         self.state = state
+        self.state_store = state_store
         self.credential_store = credential_store
         self.transport_factory = transport_factory
         self.logger = logger
         self.stop_event = stop_event or threading.Event()
         self.sleeper = sleeper
+        self.jitter = jitter
         self.backoff = 1.0
+        self.rejected_credential_digest: bytes | None = None
 
     def stop(self) -> None:
         self.stop_event.set()
@@ -48,31 +55,58 @@ class AgentServiceRuntime:
     def wait_or_stop(self, seconds: float) -> bool:
         if self.stop_event.wait(0):
             return True
+        if self.sleeper is None:
+            return self.stop_event.wait(seconds)
         self.sleeper(seconds)
         return self.stop_event.is_set()
 
     def run_once(self) -> bool:
+        if self.state_store is not None:
+            self.state = self.state_store.load()
         if not self.state.enrolled:
-            self.logger("Agent service is not enrolled; waiting for administrator enrollment")
+            self.logger(
+                "Agent service is not enrolled; waiting for administrator enrollment"
+            )
             self.wait_or_stop(self.config.max_backoff_seconds)
             return False
+        credential = self.credential_store.load_device_credential()
+        if not credential:
+            self.logger(
+                "Agent credential unavailable; administrator attention required"
+            )
+            self.wait_or_stop(self.config.max_backoff_seconds)
+            return False
+        digest = hashlib.sha256(credential.encode()).digest()
+        if digest == self.rejected_credential_digest:
+            self.wait_or_stop(self.config.max_backoff_seconds)
+            return False
+        self.rejected_credential_digest = None
         try:
             send_heartbeat(
                 config=self.config,
                 state=self.state,
                 credential_store=self.credential_store,
                 transport=self.transport_factory(),
+                service_status="running",
             )
             self.backoff = 1.0
             return True
         except AuthenticationRejected:
             self.logger("Agent credential rejected; administrator attention required")
-            self.wait_or_stop(min(self.config.max_backoff_seconds, self.backoff))
-            self.backoff = min(self.config.max_backoff_seconds, self.backoff * 2)
+            self.rejected_credential_digest = digest
+            self.wait_or_stop(self.config.max_backoff_seconds)
+            return False
+        except AgentNotEnrolled:
+            self.logger(
+                "Agent credential unavailable; administrator attention required"
+            )
+            self.wait_or_stop(self.config.max_backoff_seconds)
             return False
         except TransportError as exc:
             self.logger(str(exc))
-            self.wait_or_stop(min(self.config.max_backoff_seconds, self.backoff))
+            self.wait_or_stop(
+                retry_delay(self.backoff, self.config.max_backoff_seconds, self.jitter)
+            )
             if exc.retryable:
                 self.backoff = min(self.config.max_backoff_seconds, self.backoff * 2)
             return False

@@ -6,13 +6,17 @@ from sqlalchemy.orm import Session
 from app.models.entities import Department, Employee
 
 
-def list_departments(db: Session) -> list[tuple[Department, int]]:
+def list_departments(
+    db: Session, allowed_ids: set[uuid.UUID] | None = None
+) -> list[tuple[Department, int]]:
     statement = (
         select(Department, func.count(Employee.id))
         .outerjoin(Employee)
         .group_by(Department.id)
         .order_by(Department.name)
     )
+    if allowed_ids is not None:
+        statement = statement.where(Department.id.in_(allowed_ids))
     return list(db.execute(statement).all())
 
 

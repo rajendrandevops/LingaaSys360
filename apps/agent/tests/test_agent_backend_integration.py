@@ -117,6 +117,7 @@ def test_agent_local_backend_enrollment_and_heartbeat(tmp_path):
 
     config = AgentConfig(
         server_url="http://127.0.0.1:8000/api/v1",
+        allow_loopback_http=True,
         state_dir=tmp_path,
         heartbeat_interval_seconds=5,
     )

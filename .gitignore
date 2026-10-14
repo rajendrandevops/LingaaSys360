@@ -1,7 +1,10 @@
 node_modules/
 dist/
 coverage/
-.venv/
+.venv
+.agent-build-venv/
+apps/api/.venv-test/
+.local-backups/
 __pycache__/
 .pytest_cache/
 .ruff_cache/

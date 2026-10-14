@@ -10,7 +10,7 @@ requires-python = ">=3.12"
 dependencies = []
 
 [project.optional-dependencies]
-windows = ["pywin32>=306"]
+windows = ["pywin32>=306", "psutil>=6,<8"]
 build = ["pyinstaller>=6.10,<7"]
 dev = ["pytest>=8.3,<9"]
 

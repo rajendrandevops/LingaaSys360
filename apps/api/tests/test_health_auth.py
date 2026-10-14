@@ -60,8 +60,8 @@ def test_wrong_password_is_rejected_and_audited(api):
         json={
             "username": "admin",
             "display_name": "Admin",
-            "password": "CorrectHorse!23",
-            "confirm_password": "CorrectHorse!23",
+            "password": "CorrectHorse!2345",
+            "confirm_password": "CorrectHorse!2345",
         },
     )
     response = client.post(

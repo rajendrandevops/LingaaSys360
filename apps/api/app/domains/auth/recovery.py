@@ -5,6 +5,7 @@ from sqlalchemy import update
 from sqlalchemy.orm import Session
 
 from app.core.audit import record_audit
+from app.domains.auth.state import invalidate_security, lock_user
 from app.models.entities import (
     AuthSession,
     PendingAuthentication,
@@ -28,14 +29,19 @@ def reset_user_two_factor(
     This does not commit. Callers keep transactional control for API and CLI use.
     It intentionally does not modify password, official email, roles, or SMTP settings.
     """
+    user = lock_user(db, user.id)
     now = datetime.now(UTC)
     enrollment = db.query(TotpEnrollment).filter(TotpEnrollment.user_id == user.id).one_or_none()
     if enrollment:
         enrollment.disabled_at = now
         enrollment.pending_secret_ciphertext = None
+        enrollment.pending_authentication_id = None
+        enrollment.pending_session_id = None
+        enrollment.pending_expires_at = None
+        enrollment.pending_attempt_count = 0
     db.query(RecoveryCode).filter(RecoveryCode.user_id == user.id).delete()
     user.two_factor_method = None
-    user.two_factor_required = True
+    invalidate_security(db, user)
     db.execute(
         update(PendingAuthentication)
         .where(

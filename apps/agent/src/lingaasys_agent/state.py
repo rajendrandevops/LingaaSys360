@@ -15,6 +15,7 @@ class AgentState:
     device_id: str | None = None
     server_url: str | None = None
     agent_version: str | None = None
+    allow_loopback_http: bool = False
 
     @property
     def enrolled(self) -> bool:
@@ -36,12 +37,15 @@ class StateStore:
             device_id=data.get("device_id"),
             server_url=data.get("server_url"),
             agent_version=data.get("agent_version"),
+            allow_loopback_http=data.get("allow_loopback_http") is True,
         )
 
     def save(self, state: AgentState) -> None:
         self.state_dir.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(asdict(state), indent=2, sort_keys=True), encoding="utf-8")
+        tmp.write_text(
+            json.dumps(asdict(state), indent=2, sort_keys=True), encoding="utf-8"
+        )
         try:
             os.chmod(tmp, 0o600)
         except OSError:

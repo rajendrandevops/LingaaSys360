@@ -1,0 +1,11 @@
+# Employee identification schema rollout
+
+This sprint adds `employees.ec_number` (nullable, unique), `employees.category` (non-null, default `Employee`) and permits `employees.display_name` to be null. The existing employee UUID and device UUID remain the internal identifiers. Existing names and employee codes are retained; no real records are changed by this source update.
+
+The migration `e53a7f4b2c19_employee_identification.py` follows `c82b4e916fa0` and has **not been applied to the primary database**. Deploying this application code against the old schema will fail on employee queries. Before local or production rollout, review a backup and maintenance window, verify the source revision, test the migration on a disposable restored copy, and obtain separate approval to apply it. Roll out the schema before this API/web version.
+
+Employee categories start as Employee, L1, L2, L3, Manager and HR. Super Admin can change the list through `PUT /api/v1/employee-categories`; the API prevents removal of a category currently assigned to an employee. Categories are organizational labels and grant no application permissions. The current API validates category membership when creating an employee. EC numbers accept ASCII letters, digits, dots, underscores and hyphens and must be unique when present. Names are optional; an empty name is stored as null, not a fabricated value. Device assignments continue to submit only an existing employee UUID and remain Super Admin-only.
+
+Downgrade is blocked while any employee has a null name, non-null EC number, or a category other than Employee, because the previous schema cannot represent that data. A rollback should normally restore the matching database backup and application version after an approved maintenance procedure. Do not clear employee identification data merely to force a downgrade.
+
+The local browser harness is `scripts/verify_ui_browser.py`. It uses the installed Firefox and geckodriver with an in-memory authenticated API fixture, serves only on `127.0.0.1`, and never connects to PostgreSQL. Run the frontend build first, then run the harness; screenshots are saved under ignored `apps/web/dist/ui-qa`. No browser package was installed for this sprint. The fixture checks presentation and navigation only; it does not prove behavior against real accounts or live monitoring data.

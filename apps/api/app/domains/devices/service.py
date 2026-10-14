@@ -13,7 +13,6 @@ from app.domains.devices.schemas import AgentHeartbeatIn, AssignmentCreate, Enro
 from app.models.entities import (
     AgentEnrollment,
     AgentHeartbeat,
-    Department,
     Device,
     DeviceAssignment,
     Employee,
@@ -23,11 +22,14 @@ from app.models.entities import (
 AGENT_AUTH_SCHEME = "lingaasys360-agent"
 
 
-def create_enrollment(db: Session, user: User) -> tuple[AgentEnrollment, str]:
+def create_enrollment(
+    db: Session, user: User, *, replacement_device_id=None
+) -> tuple[AgentEnrollment, str]:
     raw_token = secrets.token_urlsafe(48)
     enrollment = AgentEnrollment(
         token_hash=hash_token(raw_token),
         created_by_user_id=user.id,
+        device_id=replacement_device_id,
         expires_at=datetime.now(UTC) + timedelta(minutes=20),
     )
     db.add(enrollment)
@@ -40,9 +42,9 @@ def consume_enrollment(
     payload: EnrollmentConsume,
 ) -> tuple[Device, str]:
     enrollment = db.scalar(
-        select(AgentEnrollment).where(
-            AgentEnrollment.token_hash == hash_token(payload.enrollment_token)
-        )
+        select(AgentEnrollment)
+        .where(AgentEnrollment.token_hash == hash_token(payload.enrollment_token))
+        .with_for_update()
     )
     now = datetime.now(UTC)
     if (
@@ -58,7 +60,16 @@ def consume_enrollment(
                 "message": "Enrollment authorization is invalid or expired",
             },
         )
-    if db.scalar(select(Device.id).where(Device.device_uid == payload.device_uid)):
+    existing = db.scalar(
+        select(Device).where(Device.device_uid == payload.device_uid).with_for_update()
+    )
+    if enrollment.device_id:
+        if not existing or existing.id != enrollment.device_id:
+            raise HTTPException(
+                status.HTTP_400_BAD_REQUEST,
+                {"code": "enrollment_invalid", "message": "Enrollment authorization is invalid"},
+            )
+    elif existing:
         raise HTTPException(
             status.HTTP_409_CONFLICT,
             {
@@ -67,17 +78,29 @@ def consume_enrollment(
             },
         )
     raw_credential = secrets.token_urlsafe(64)
-    device = Device(
-        device_uid=payload.device_uid,
-        hostname=payload.hostname,
-        ip_address=payload.ip_address,
-        operating_system=payload.operating_system,
-        agent_version=payload.agent_version,
-        agent_credential_hash=hash_token(raw_credential),
-        enrollment_status="unassigned",
-        connection_status="offline",
-    )
-    db.add(device)
+    if existing:
+        device = existing
+        device.agent_credential_hash = hash_token(raw_credential)
+        device.hostname = payload.hostname
+        device.operating_system = payload.operating_system
+        device.agent_version = payload.agent_version
+        device.enrollment_status = (
+            "assigned"
+            if any(item.unassigned_at is None for item in device.assignments)
+            else "unassigned"
+        )
+    else:
+        device = Device(
+            device_uid=payload.device_uid,
+            hostname=payload.hostname,
+            ip_address=None,
+            operating_system=payload.operating_system,
+            agent_version=payload.agent_version,
+            agent_credential_hash=hash_token(raw_credential),
+            enrollment_status="unassigned",
+            connection_status="offline",
+        )
+        db.add(device)
     db.flush()
     enrollment.device_id = device.id
     enrollment.consumed_at = now
@@ -90,9 +113,7 @@ def authenticate_agent_credential(db: Session, credential: str | None) -> Device
             status.HTTP_401_UNAUTHORIZED,
             {"code": "agent_not_authenticated", "message": "Agent authentication required"},
         )
-    device = db.scalar(
-        select(Device).where(Device.agent_credential_hash == hash_token(credential))
-    )
+    device = db.scalar(select(Device).where(Device.agent_credential_hash == hash_token(credential)))
     if not device:
         raise HTTPException(
             status.HTTP_401_UNAUTHORIZED,
@@ -121,10 +142,30 @@ def record_heartbeat(
         device.ip_address = source_ip
     device.last_seen_at = now
     device.connection_status = "online"
+    if (
+        payload.service_status == "error"
+        or payload.inventory_status == "error"
+        or payload.policy_sync_status == "error"
+    ):
+        health_status = "error"
+    elif (
+        payload.service_status == "running"
+        and payload.inventory_status == "current"
+        and payload.policy_sync_status in {"current", "not_supported"}
+        and payload.queue_depth == 0
+        and not payload.diagnostic_codes
+    ):
+        health_status = "healthy"
+    elif (
+        payload.service_status == "unknown" or payload.inventory_status == "unknown"
+    ) and not payload.diagnostic_codes:
+        health_status = "unknown"
+    else:
+        health_status = "degraded"
     heartbeat = AgentHeartbeat(
         device_id=device.id,
         agent_version=payload.agent_version,
-        health_status="healthy",
+        health_status=health_status,
         safe_metadata={
             "device_uid": payload.device_uid,
             "hostname": payload.hostname,
@@ -132,6 +173,12 @@ def record_heartbeat(
             "os_version": payload.os_version,
             "architecture": payload.architecture,
             "source_ip": source_ip,
+            "local_ip_addresses": [str(address) for address in payload.local_ip_addresses],
+            "inventory_status": payload.inventory_status,
+            "service_status": payload.service_status,
+            "policy_sync_status": payload.policy_sync_status,
+            "queue_depth": payload.queue_depth,
+            "diagnostic_codes": payload.diagnostic_codes,
         },
     )
     db.add(heartbeat)
@@ -139,38 +186,29 @@ def record_heartbeat(
     return heartbeat
 
 
-def refresh_offline_devices(db: Session) -> int:
-    settings = get_settings()
-    cutoff = datetime.now(UTC) - timedelta(seconds=settings.agent_offline_threshold_seconds)
-    records = list(
-        db.scalars(
-            select(Device).where(
-                Device.last_seen_at.is_not(None),
-                Device.connection_status != "offline",
-            )
-        ).all()
-    )
-    changed = 0
-    for device in records:
-        if utc_aware(device.last_seen_at) <= cutoff:
-            device.connection_status = "offline"
-            changed += 1
-    if changed:
-        db.flush()
-    return changed
+def observed_connection_status(device: Device, *, now: datetime | None = None) -> str:
+    """Derive connectivity from a server-received heartbeat without writing on GET."""
+    if device.last_seen_at is None:
+        return "never_connected"
+    age = (now or datetime.now(UTC)) - utc_aware(device.last_seen_at)
+    threshold = get_settings().agent_offline_threshold_seconds
+    if age.total_seconds() < -threshold:
+        return "stale"
+    if age.total_seconds() <= threshold:
+        return "online"
+    if age.total_seconds() <= 2 * threshold:
+        return "stale"
+    return "offline"
 
 
-def validate_department_for_assignment(
-    db: Session,
-    department_id,
-) -> Department:
-    department = db.get(Department, department_id)
-    if not department or department.status != "active":
+def employee_for_assignment(db: Session, employee_id) -> Employee:
+    employee = db.get(Employee, employee_id)
+    if not employee or employee.status != "active" or employee.department.status != "active":
         raise HTTPException(
             status.HTTP_400_BAD_REQUEST,
-            {"code": "department_unavailable", "message": "Choose an active department"},
+            {"code": "employee_unavailable", "message": "Choose an existing active employee"},
         )
-    return department
+    return employee
 
 
 def assign_device(
@@ -188,24 +226,11 @@ def assign_device(
                 "message": "Device already has an active assignment",
             },
         )
-    department = validate_department_for_assignment(db, payload.department_id)
-    employee = db.scalar(select(Employee).where(Employee.employee_code == payload.employee_code))
-    if employee:
-        employee.display_name = payload.display_name
-        employee.department_id = department.id
-        employee.status = "active"
-    else:
-        employee = Employee(
-            employee_code=payload.employee_code,
-            display_name=payload.display_name,
-            department_id=department.id,
-        )
-        db.add(employee)
-        db.flush()
+    employee = employee_for_assignment(db, payload.employee_id)
     assignment = DeviceAssignment(
         device_id=device.id,
         employee_id=employee.id,
-        department_id=department.id,
+        department_id=employee.department_id,
         assigned_by_user_id=user.id,
     )
     db.add(assignment)
@@ -229,6 +254,7 @@ def update_assignment(
     *,
     device: Device,
     payload: AssignmentCreate,
+    user: User,
 ) -> tuple[DeviceAssignment, Employee]:
     assignment = next(
         (item for item in device.assignments if item.unassigned_at is None),
@@ -239,21 +265,18 @@ def update_assignment(
             status.HTTP_409_CONFLICT,
             {"code": "device_not_assigned", "message": "Device has no active assignment"},
         )
-    department = validate_department_for_assignment(db, payload.department_id)
-    employee = db.scalar(select(Employee).where(Employee.employee_code == payload.employee_code))
-    if employee:
-        employee.display_name = payload.display_name
-        employee.department_id = department.id
-        employee.status = "active"
-    else:
-        employee = Employee(
-            employee_code=payload.employee_code,
-            display_name=payload.display_name,
-            department_id=department.id,
-        )
-        db.add(employee)
+    employee = employee_for_assignment(db, payload.employee_id)
+    if assignment.employee_id != employee.id or assignment.department_id != employee.department_id:
+        assignment.unassigned_at = datetime.now(UTC)
         db.flush()
-    assignment.employee_id = employee.id
-    assignment.department_id = department.id
+        assignment = DeviceAssignment(
+            device_id=device.id,
+            employee_id=employee.id,
+            department_id=employee.department_id,
+            assigned_by_user_id=user.id,
+        )
+        db.add(assignment)
+    else:
+        assignment.department_id = employee.department_id
     db.flush()
     return assignment, employee

@@ -1,5 +1,6 @@
 import base64
 import hashlib
+import re
 import secrets
 from datetime import UTC, datetime, timedelta
 
@@ -55,36 +56,45 @@ def reveal_secret(value: bytes) -> str:
         raise RuntimeError("Stored secret cannot be decrypted with the configured key") from exc
 
 
-def password_policy_errors(password: str, *, username: str = "", email: str = "") -> list[str]:
+def password_policy_errors(
+    password: str, *, username: str = "", email: str = "", display_name: str = ""
+) -> list[str]:
+    """Validate newly set passwords without changing their Unicode text.
+
+    Normalization is used only to compare common and account-specific terms.
+    """
     errors: list[str] = []
-    lowered = password.casefold()
-    common = {
-        "password",
-        "password123",
-        "qwerty123",
-        "administrator",
-        "admin123456",
-        "welcome123",
-        "letmein123",
-    }
     if len(password) < 14:
-        errors.append("Use at least 14 characters")
-    if len(password) > 128:
-        errors.append("Use no more than 128 characters")
-    if lowered in common:
-        errors.append("Choose a password that is not commonly used")
-    for personal in (username, email.split("@", 1)[0] if email else ""):
-        if len(personal) >= 3 and personal.casefold() in lowered:
-            errors.append("Do not include the username or email name")
-            break
-    character_groups = sum(
-        (
-            any(char.islower() for char in password),
-            any(char.isupper() for char in password),
-            any(char.isdigit() for char in password),
-            any(not char.isalnum() for char in password),
-        )
-    )
-    if len(password) < 20 and character_groups < 3:
-        errors.append("Use at least three of lowercase, uppercase, number, and symbol")
+        errors.append("Use at least 14 characters.")
+    if not any("A" <= char <= "Z" for char in password):
+        errors.append("Include an uppercase ASCII letter (A–Z).")
+    if not any("a" <= char <= "z" for char in password):
+        errors.append("Include a lowercase ASCII letter (a–z).")
+    if not any("0" <= char <= "9" for char in password):
+        errors.append("Include an ASCII digit (0–9).")
+    if not any(
+        33 <= ord(char) <= 47
+        or 58 <= ord(char) <= 64
+        or 91 <= ord(char) <= 96
+        or 123 <= ord(char) <= 126
+        for char in password
+    ):
+        errors.append("Include an ASCII punctuation mark (for example !, @, or #).")
+    if any(0xD800 <= ord(char) <= 0xDFFF for char in password):
+        errors.append("Password contains invalid Unicode text.")
+    comparable = "".join(char for char in password.lower() if char.isalnum())
+    if re.fullmatch(
+        r"(?:password|passw0rd|qwerty|welcome|letmein|admin|administrator|changeme|iloveyou)[0-9]*",
+        comparable,
+    ):
+        errors.append("Choose a password that is not commonly used.")
+    identity_parts = [username, email.split("@", 1)[0], display_name]
+    identity_parts.extend(re.split(r"[\W_]+", display_name, flags=re.UNICODE))
+    identifiers = {
+        "".join(char for char in part.lower() if char.isalnum()) for part in identity_parts
+    }
+    if any(len(identifier) >= 3 and identifier in comparable for identifier in identifiers):
+        errors.append("Do not include your username, email name, or display name.")
+    if "lingaasys360" in comparable or "lingaasys" in comparable:
+        errors.append("Do not include the organization name.")
     return errors

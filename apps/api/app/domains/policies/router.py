@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 
 from app.core.audit import record_audit
 from app.core.database import get_db
+from app.domains.auth.department_scope import allowed_departments, require_department_scope
 from app.domains.auth.dependencies import request_ip, require_permissions
 from app.domains.policies.schemas import PolicyWrite
 from app.models.entities import Department, Policy, PolicyScope, User
@@ -53,12 +54,33 @@ def require_policy(db: Session, policy_id: uuid.UUID) -> Policy:
     return policy
 
 
+def require_policy_scope(db: Session, user: User, policy: Policy) -> None:
+    scope = policy.scopes[0] if policy.scopes else None
+    if scope is None or scope.department_id is None:
+        if not user.is_super_admin:
+            raise HTTPException(status.HTTP_404_NOT_FOUND, "Policy not found")
+    else:
+        require_department_scope(db, user, scope.department_id)
+
+
+def require_write_scope(db: Session, user: User, payload: PolicyWrite) -> None:
+    if payload.department_id is None:
+        if not user.is_super_admin:
+            raise HTTPException(status.HTTP_403_FORBIDDEN, "Organization policies require Super Admin")
+    else:
+        require_department_scope(db, user, payload.department_id)
+
+
 @router.get("")
 def list_policies(
     db: Session = Depends(get_db),
-    _: User = Depends(require_permissions("policies:view")),
+    user: User = Depends(require_permissions("policies:view")),
 ):
-    records = db.scalars(select(Policy).order_by(Policy.updated_at.desc())).unique().all()
+    statement = select(Policy).order_by(Policy.updated_at.desc())
+    allowed = allowed_departments(db, user)
+    if allowed is not None:
+        statement = statement.where(Policy.scopes.any(PolicyScope.department_id.in_(allowed)))
+    records = db.scalars(statement).unique().all()
     return {"data": [serialize(db, item) for item in records]}
 
 
@@ -69,6 +91,7 @@ def create_policy(
     db: Session = Depends(get_db),
     user: User = Depends(require_permissions("policies:create")),
 ):
+    require_write_scope(db, user, payload)
     validate_department(db, payload)
     if db.scalar(select(Policy).where(Policy.name == payload.name.strip())):
         raise HTTPException(status.HTTP_409_CONFLICT, "Policy name already exists")
@@ -114,8 +137,10 @@ def update_policy(
     db: Session = Depends(get_db),
     user: User = Depends(require_permissions("policies:edit")),
 ):
-    validate_department(db, payload)
     policy = require_policy(db, policy_id)
+    require_policy_scope(db, user, policy)
+    require_write_scope(db, user, payload)
+    validate_department(db, payload)
     duplicate = db.scalar(
         select(Policy).where(Policy.name == payload.name.strip(), Policy.id != policy.id)
     )
@@ -161,6 +186,7 @@ def delete_policy(
     user: User = Depends(require_permissions("policies:delete")),
 ):
     policy = require_policy(db, policy_id)
+    require_policy_scope(db, user, policy)
     record_audit(
         db,
         action="policy.deleted",

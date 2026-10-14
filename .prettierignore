@@ -2,5 +2,9 @@ node_modules/
 dist/
 coverage/
 package-lock.json
+.venv/
+apps/api/.venv/
+apps/api/.venv-test/
+.local-backups/
 
 apps/agent/packaging/windows/*.wxs

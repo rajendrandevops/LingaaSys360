@@ -28,11 +28,14 @@ def enroll(
     credential_store: CredentialStore,
     transport: AgentTransport,
 ) -> EnrollmentResult:
+    config.validate()
     state = state_store.load()
     if state.enrolled and credential_store.load_device_credential():
         raise AlreadyEnrolled("Device already enrolled.")
     device_uid = ensure_device_uid(state_store)
-    payload = collect_metadata(device_uid=device_uid, agent_version=config.agent_version)
+    payload = collect_metadata(
+        device_uid=device_uid, agent_version=config.agent_version
+    )
     payload["enrollment_token"] = token
     response = transport.post_json("agent-enrollments/consume", payload)
     data = response.data.get("data")
@@ -41,7 +44,9 @@ def enroll(
     device_id = str(data.get("device_id") or "")
     credential = str(data.get("agent_credential") or "")
     if not device_id or not credential:
-        raise TransportError("Enrollment response did not include device credentials", retryable=False)
+        raise TransportError(
+            "Enrollment response did not include device credentials", retryable=False
+        )
     credential_store.save_device_credential(credential)
     persist_enrollment(
         state_store,
@@ -49,5 +54,6 @@ def enroll(
         device_id=device_id,
         server_url=config.normalized_server_url(),
         agent_version=config.agent_version,
+        allow_loopback_http=config.allow_loopback_http,
     )
     return EnrollmentResult(device_uid=device_uid, device_id=device_id)

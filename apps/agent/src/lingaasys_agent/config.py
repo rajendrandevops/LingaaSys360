@@ -4,6 +4,7 @@ import os
 import platform
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from . import __version__
 
@@ -18,13 +19,14 @@ def default_state_dir() -> Path:
         return Path(override).expanduser()
     if platform.system().lower() == "windows":
         root = os.environ.get("ProgramData", r"C:\ProgramData")
-        return Path(root) / "LingaaSys360" / "Agent"
+        return Path(root) / "LingaaSys360" / "Agent" / "state"
     return Path.home() / ".local" / "state" / "lingaasys360-agent"
 
 
 @dataclass(frozen=True)
 class AgentConfig:
     server_url: str = DEFAULT_SERVER_URL
+    allow_loopback_http: bool = False
     heartbeat_interval_seconds: int = DEFAULT_HEARTBEAT_INTERVAL_SECONDS
     state_dir: Path = field(default_factory=default_state_dir)
     agent_version: str = __version__
@@ -35,9 +37,39 @@ class AgentConfig:
         return self.server_url.rstrip("/")
 
     def validate(self) -> None:
-        if not self.server_url.startswith(("http://127.0.0.1", "http://localhost", "https://")):
-            raise ValueError("Non-local agent server URLs must use HTTPS.")
+        validate_server_url(
+            self.server_url, allow_loopback_http=self.allow_loopback_http
+        )
         if self.heartbeat_interval_seconds < MIN_HEARTBEAT_INTERVAL_SECONDS:
             raise ValueError(
                 f"Heartbeat interval must be at least {MIN_HEARTBEAT_INTERVAL_SECONDS} seconds."
             )
+
+
+def validate_server_url(value: str, *, allow_loopback_http: bool = False) -> None:
+    """Validate parsed origins without resolving hosts or exposing URL secrets."""
+    message = "Use HTTPS, or explicitly enable development HTTP on an exact loopback host, without URL credentials, query or fragment."
+    try:
+        url = urlsplit(value)
+        valid = (
+            not any(character.isspace() or ord(character) < 32 for character in value)
+            and "\\" not in value
+            and url.scheme in {"http", "https"}
+            and bool(url.hostname)
+            and url.username is None
+            and url.password is None
+            and not url.query
+            and not url.fragment
+            and (url.port is None or 1 <= url.port <= 65535)
+            and (
+                url.scheme == "https"
+                or (
+                    allow_loopback_http
+                    and url.hostname in {"localhost", "127.0.0.1", "::1"}
+                )
+            )
+        )
+    except ValueError:
+        raise ValueError(message) from None
+    if not valid:
+        raise ValueError(message)

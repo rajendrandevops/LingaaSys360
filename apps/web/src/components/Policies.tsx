@@ -57,8 +57,12 @@ function toDraft(policy: ApiPolicy): Draft {
 
 export default function Policies({
   headingRef,
+  can,
+  isSuperAdmin,
 }: {
   headingRef: Ref<HTMLHeadingElement>;
+  can: (permission: string) => boolean;
+  isSuperAdmin: boolean;
 }) {
   const [records, setRecords] = useState<ApiPolicy[]>([]);
   const [query, setQuery] = useState('');
@@ -142,7 +146,11 @@ export default function Policies({
 
   async function save(event: FormEvent) {
     event.preventDefault();
-    if (!draft) return;
+    if (!draft || !can(draft.id ? 'policies:edit' : 'policies:create')) return;
+    if (!isSuperAdmin && draft.scope_type === 'organization') {
+      setError('Organization policies require Super Admin.');
+      return;
+    }
     if (draft.name.trim().length < 3) {
       setError('Enter a policy name of at least three characters.');
       return;
@@ -181,6 +189,7 @@ export default function Policies({
   }
 
   async function toggle(policy: ApiPolicy) {
+    if (!can('policies:edit')) return;
     try {
       const saved = await api.updatePolicy(policy.id, {
         ...policy,
@@ -196,7 +205,7 @@ export default function Policies({
   }
 
   async function remove() {
-    if (!deleteTarget) return;
+    if (!deleteTarget || !can('policies:delete')) return;
     try {
       await api.deletePolicy(deleteTarget.id);
       setRecords((items) =>
@@ -226,8 +235,16 @@ export default function Policies({
         <button
           className="ops-primary"
           type="button"
+          disabled={
+            !can('policies:create') || (!isSuperAdmin && !departments.length)
+          }
           onClick={() => {
-            setDraft({ ...blank });
+            if (!can('policies:create')) return;
+            setDraft(
+              isSuperAdmin
+                ? { ...blank }
+                : { ...blank, scope_type: 'department' },
+            );
             setError('');
           }}
         >
@@ -318,19 +335,26 @@ export default function Policies({
                       <div className="ops-actions">
                         <button
                           type="button"
+                          disabled={!can('policies:edit')}
                           onClick={() => {
+                            if (!can('policies:edit')) return;
                             setDraft(toDraft(item));
                             setError('');
                           }}
                         >
                           Edit
                         </button>
-                        <button type="button" onClick={() => void toggle(item)}>
+                        <button
+                          type="button"
+                          disabled={!can('policies:edit')}
+                          onClick={() => void toggle(item)}
+                        >
                           {item.is_active ? 'Disable' : 'Enable'}
                         </button>
                         <button
                           type="button"
                           className="ops-danger"
+                          disabled={!can('policies:delete')}
                           onClick={() => setDeleteTarget(item)}
                         >
                           Delete
@@ -457,9 +481,11 @@ export default function Policies({
                   })
                 }
               >
-                <option value="organization">
-                  Organization / All Managed Devices
-                </option>
+                {isSuperAdmin && (
+                  <option value="organization">
+                    Organization / All Managed Devices
+                  </option>
+                )}
                 <option value="department">Department</option>
               </select>
             </label>
@@ -523,7 +549,12 @@ export default function Policies({
               <button type="button" onClick={() => setDraft(null)}>
                 Cancel
               </button>
-              <button className="ops-primary" disabled={saving}>
+              <button
+                className="ops-primary"
+                disabled={
+                  saving || !can(draft.id ? 'policies:edit' : 'policies:create')
+                }
+              >
                 {saving ? 'Saving…' : 'Save Policy'}
               </button>
             </div>
@@ -544,7 +575,11 @@ export default function Policies({
             </p>
             <div className="ops-actions">
               <button onClick={() => setDeleteTarget(null)}>Cancel</button>
-              <button className="ops-danger" onClick={() => void remove()}>
+              <button
+                className="ops-danger"
+                disabled={!can('policies:delete')}
+                onClick={() => void remove()}
+              >
                 Delete Policy
               </button>
             </div>

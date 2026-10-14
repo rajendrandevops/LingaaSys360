@@ -43,8 +43,8 @@ python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -e 'apps/api[dev]'
 cd apps/api
-alembic upgrade head
-uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
+../../.venv/bin/python -B ../../scripts/check_db_revision.py && \
+  uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
 ```
 
 Open `http://127.0.0.1:8000/docs` for the local OpenAPI interface. On first
@@ -72,14 +72,17 @@ npm run check
 .venv/bin/pytest apps/api/tests
 ```
 
-To verify migrations on a configured local PostgreSQL database:
+Check migration compatibility without changing the database:
 
 ```bash
-cd apps/api
-../../.venv/bin/alembic upgrade head
-../../.venv/bin/alembic downgrade -1
-../../.venv/bin/alembic upgrade head
+npm run db:check
 ```
+
+Normal startup never runs migrations. A missing, older, newer, divergent or
+unsupported revision refuses startup. Follow
+[local database recovery and migration approval](docs/local-database-recovery.md)
+before any explicit migration. Upgrade/downgrade rehearsals belong only in a
+verified disposable PostgreSQL instance, never the primary development database.
 
 ## Repository structure
 
@@ -97,8 +100,8 @@ servers.
 
 PostgreSQL must be installed and running on this computer. The development
 launcher does not install packages or start a system service; it checks the
-PostgreSQL prerequisite, applies Alembic migrations to the configured local
-database, starts FastAPI, checks its health endpoint, then starts Vite. Press
+PostgreSQL prerequisite, checks the database revision using a read-only
+connection, starts FastAPI, checks its health endpoint, then starts Vite. Press
 Ctrl+C once to stop both development processes.
 
 One-time PostgreSQL setup on Ubuntu (choose your own local database password):

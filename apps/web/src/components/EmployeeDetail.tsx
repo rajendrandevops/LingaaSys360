@@ -1,11 +1,16 @@
-import { useEffect, useRef, useState, type Ref } from 'react';
+import { useEffect, useRef, useState, type FormEvent, type Ref } from 'react';
 import {
   api,
   apiErrorMessage,
   type AdminUser,
+  type ApiEmployee,
   type EmployeeDetail,
   type EmployeeDetailDevice,
 } from '../lib/api/client';
+import { employeeDetailHash, employeeRoute } from '../lib/routes';
+import { formatIstTimestamp } from '../lib/date-time';
+import EmployeeActivityTimeline from './EmployeeActivityTimeline';
+import { useToast } from './Toast';
 import { Icon } from './ui';
 import Skeleton from './Skeleton';
 import './employee-detail.css';
@@ -114,11 +119,7 @@ const TABS: readonly TabDefinition[] = [
   },
 ];
 
-function formatTimestamp(value: string | null | undefined) {
-  if (!value) return '—';
-  const parsed = new Date(value);
-  return Number.isNaN(parsed.getTime()) ? '—' : parsed.toLocaleString();
-}
+const formatTimestamp = formatIstTimestamp;
 
 function initials(name: string) {
   return name
@@ -135,9 +136,7 @@ function statusLabel(status: string | null | undefined) {
 }
 
 function employeeContextDepartment() {
-  return new URLSearchParams(window.location.hash.split('?')[1] ?? '').get(
-    'department',
-  );
+  return employeeRoute(window.location.hash).department;
 }
 
 function scopedEmployeeHash(
@@ -145,10 +144,7 @@ function scopedEmployeeHash(
   tab: EmployeeDetailTab,
   departmentId: string | null,
 ) {
-  const query = departmentId
-    ? `?department=${encodeURIComponent(departmentId)}`
-    : '';
-  return `#/employees/${encodeURIComponent(employeeId)}/${tab}${query}`;
+  return employeeDetailHash(employeeId, tab, departmentId);
 }
 
 export default function EmployeeDetail({
@@ -165,6 +161,9 @@ export default function EmployeeDetail({
   const [employee, setEmployee] = useState<EmployeeDetail | null>(null);
   const [devices, setDevices] = useState<EmployeeDetailDevice[]>([]);
   const [state, setState] = useState<'loading' | 'ready' | 'error'>('loading');
+  const [deviceState, setDeviceState] = useState<'loading' | 'ready' | 'error'>(
+    'loading',
+  );
   const [errorMessage, setErrorMessage] = useState('');
   const [tab, setTab] = useState<EmployeeDetailTab>(
     (TABS.some((item) => item.id === initialTab)
@@ -172,6 +171,44 @@ export default function EmployeeDetail({
       : 'overview') as EmployeeDetailTab,
   );
   const panelRef = useRef<HTMLDivElement>(null);
+  const notify = useToast();
+  const [editOpen, setEditOpen] = useState(false);
+  const [editPending, setEditPending] = useState(false);
+  const [editError, setEditError] = useState('');
+  const [editDraft, setEditDraft] = useState<Partial<ApiEmployee>>({});
+  const [categories, setCategories] = useState<string[]>([]);
+  const [departments, setDepartments] = useState<
+    { id: string; name: string; status: string }[]
+  >([]);
+  const editRef = useRef<HTMLDialogElement>(null);
+
+  useEffect(() => {
+    let current = true;
+    void Promise.all([api.employeeCategories(), api.departments()])
+      .then(([categoryItems, departmentItems]) => {
+        if (!current) return;
+        setCategories(categoryItems);
+        setDepartments(departmentItems);
+      })
+      .catch(() => {
+        if (current) setCategories([]);
+      });
+    return () => {
+      current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (editOpen && !editRef.current?.open) editRef.current?.showModal();
+    if (!editOpen && editRef.current?.open) editRef.current?.close();
+  }, [editOpen]);
+
+  // Focus after this lazy route mounts so the heading is available to announce.
+  useEffect(() => {
+    if (headingRef && typeof headingRef !== 'function') {
+      headingRef.current?.focus();
+    }
+  }, [employeeId, headingRef]);
 
   const can = (permission: string) =>
     permission === 'super-admin'
@@ -187,22 +224,33 @@ export default function EmployeeDetail({
     let current = true;
     setState('loading');
     setErrorMessage('');
-    void Promise.all([
-      api.getEmployeeById(employeeId),
-      api.employeeDevicesById(employeeId),
-    ])
-      .then(([record, deviceRecords]) => {
+    setEmployee(null);
+    setDevices([]);
+    setDeviceState('loading');
+    void api
+      .getEmployeeById(employeeId)
+      .then((record) => {
         if (!current) return;
         setEmployee(record);
-        setDevices(deviceRecords);
         setState('ready');
       })
       .catch((requestError) => {
         if (!current) return;
         setEmployee(null);
-        setDevices([]);
         setState('error');
         setErrorMessage(apiErrorMessage(requestError));
+      });
+    void api
+      .employeeDevicesById(employeeId)
+      .then((deviceRecords) => {
+        if (!current) return;
+        setDevices(deviceRecords);
+        setDeviceState('ready');
+      })
+      .catch(() => {
+        if (!current) return;
+        setDevices([]);
+        setDeviceState('error');
       });
     return () => {
       current = false;
@@ -210,10 +258,49 @@ export default function EmployeeDetail({
   }, [employeeId]);
 
   useEffect(() => {
-    if (TABS.some((item) => item.id === initialTab)) {
-      setTab(initialTab as EmployeeDetailTab);
-    }
+    setTab(
+      TABS.some((item) => item.id === initialTab)
+        ? (initialTab as EmployeeDetailTab)
+        : 'overview',
+    );
   }, [initialTab]);
+
+  async function saveEmployee(event: FormEvent) {
+    event.preventDefault();
+    if (!can('employees:edit') || !employee || editPending) return;
+    setEditError('');
+    setEditPending(true);
+    try {
+      await api.updateEmployee(employeeId, {
+        employee_code: editDraft.employee_code ?? undefined,
+        display_name: editDraft.display_name ?? undefined,
+        category: editDraft.category ?? undefined,
+        department_id: editDraft.department_id ?? undefined,
+        status: editDraft.status ?? undefined,
+      });
+      // Refetch to get full EmployeeDetail (including assignment, devices, timestamps)
+      const refreshed = await api.getEmployeeById(employeeId);
+      setEmployee(refreshed);
+      setEditOpen(false);
+      notify('Employee updated');
+    } catch (requestError) {
+      setEditError(apiErrorMessage(requestError));
+    } finally {
+      setEditPending(false);
+    }
+  }
+
+  function openEdit() {
+    if (!can('employees:edit') || !employee) return;
+    setEditDraft({
+      employee_code: employee.employee_code,
+      display_name: employee.display_name ?? '',
+      category: employee.category,
+      department_id: employee.department_id ?? '',
+      status: employee.status,
+    });
+    setEditOpen(true);
+  }
 
   const activeTab = TABS.find((item) => item.id === tab) ?? TABS[0];
   const authorized = can(activeTab.permission);
@@ -234,49 +321,121 @@ export default function EmployeeDetail({
     if (!employee) return null;
     const assigned = devices[0];
     return (
-      <>
-        <div className="emp360__cards">
-          <div>
-            <span>Employee code</span>
-            <strong>{employee.employee_code}</strong>
+      <div className="emp360__overview">
+        <section className="emp360__overview-section">
+          <div className="emp360__section-heading">
+            <h3>Employee information</h3>
+            <span>Account record</span>
           </div>
-          <div>
-            <span>Department</span>
-            <strong>{employee.department_name ?? 'Unassigned'}</strong>
+          <dl className="emp360__overview-facts">
+            <div>
+              <dt>Employment status</dt>
+              <dd>{statusLabel(employee.status)}</dd>
+            </div>
+            <div>
+              <dt>Department</dt>
+              <dd>{employee.department_name ?? 'Unassigned'}</dd>
+            </div>
+            <div>
+              <dt>Record created</dt>
+              <dd>{formatTimestamp(employee.created_at)}</dd>
+            </div>
+          </dl>
+        </section>
+        <section className="emp360__overview-section">
+          <div className="emp360__section-heading">
+            <h3>Assigned devices</h3>
+            {deviceState === 'ready' && (
+              <span>
+                {devices.length} device{devices.length === 1 ? '' : 's'}
+              </span>
+            )}
           </div>
-          <div>
-            <span>Employment status</span>
-            <strong>{statusLabel(employee.status)}</strong>
-          </div>
-          <div>
-            <span>Assigned devices</span>
-            <strong>{String(devices.length)}</strong>
-          </div>
-          <div>
-            <span>Primary device</span>
-            <strong>{assigned?.hostname ?? 'None assigned'}</strong>
-          </div>
-          <div>
-            <span>Record created</span>
-            <strong>{formatTimestamp(employee.created_at)}</strong>
-          </div>
-        </div>
-        <h3 className="emp360__nav-label">Monitoring readiness</h3>
-        {devices.length ? (
-          <p className="emp360__hint">
-            {devices.length} assigned device{devices.length > 1 ? 's' : ''}{' '}
-            found. No monitoring data collected yet — activity, screenshots,
-            attendance, and application observations appear once an authorized
-            endpoint agent reports them.
-          </p>
-        ) : (
-          renderEmpty(TABS[0])
+          {deviceState === 'loading' ? (
+            <p className="emp360__device-notice" role="status">
+              Loading device details…
+            </p>
+          ) : deviceState === 'error' ? (
+            <p className="emp360__error" role="alert">
+              Device details could not be loaded. Try again shortly.
+            </p>
+          ) : devices.length ? (
+            <ul className="emp360__device-list">
+              {devices.map((device) => (
+                <li key={device.id}>
+                  <span className="emp360__device-icon" aria-hidden="true">
+                    <Icon name="devices" size={19} />
+                  </span>
+                  <span>
+                    <strong>{device.hostname || device.device_uid}</strong>
+                    <small>{device.device_uid}</small>
+                  </span>
+                  <span className="emp360__device-status">
+                    {statusLabel(device.connection_status)}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          ) : (
+            <div className="emp360__no-device">
+              <span className="emp360__device-icon" aria-hidden="true">
+                <Icon name="devices" size={20} />
+              </span>
+              <div>
+                <strong>No device assigned</strong>
+                <p>Monitoring requires an assigned endpoint.</p>
+              </div>
+            </div>
+          )}
+        </section>
+        {deviceState === 'ready' && assigned && (
+          <section className="emp360__overview-section">
+            <div className="emp360__section-heading">
+              <h3>Connectivity and agent status</h3>
+            </div>
+            <dl className="emp360__overview-facts">
+              <div>
+                <dt>Connection</dt>
+                <dd>{statusLabel(assigned.connection_status)}</dd>
+              </div>
+              <div>
+                <dt>Last seen</dt>
+                <dd>{formatTimestamp(assigned.last_seen_at)}</dd>
+              </div>
+              <div>
+                <dt>Agent version</dt>
+                <dd>{assigned.agent_version ?? 'Not available'}</dd>
+              </div>
+            </dl>
+          </section>
         )}
-      </>
+        {deviceState === 'ready' && (
+          <section className="emp360__overview-section emp360__readiness">
+            <span className="emp360__device-icon" aria-hidden="true">
+              <Icon name="activity" size={19} />
+            </span>
+            <div>
+              <h3>Monitoring readiness</h3>
+              <p>
+                {devices.length
+                  ? 'No monitoring data collected yet. Activity, screenshots, attendance, and application observations appear only when an authorized endpoint agent reports them.'
+                  : 'Assign an endpoint before monitoring can begin. No activity or connectivity is inferred for this employee.'}
+              </p>
+            </div>
+          </section>
+        )}
+      </div>
     );
   }
 
   function renderDevices() {
+    if (deviceState === 'loading') return <Skeleton lines={6} />;
+    if (deviceState === 'error')
+      return (
+        <div className="emp360__error" role="alert">
+          Device details could not be loaded. Try again shortly.
+        </div>
+      );
     if (!devices.length)
       return renderEmpty(TABS.find((item) => item.id === 'agent')!);
     return (
@@ -317,11 +476,19 @@ export default function EmployeeDetail({
   }
 
   function renderContent() {
+    if (!authorized) {
+      return (
+        <div className="emp360__error" role="alert">
+          Your role does not include permission for this section (
+          <code>{activeTab.permission}</code>).
+        </div>
+      );
+    }
     if (state === 'loading') return <Skeleton lines={6} />;
     if (state === 'error' || !employee) {
       const notFound = /404|not found/i.test(errorMessage);
       return (
-        <div className="emp360__empty">
+        <div className="emp360__empty" role="alert">
           <span className="emp360__empty-icon" aria-hidden="true">
             <Icon name={notFound ? 'reports' : 'alerts'} size={26} />
           </span>
@@ -337,19 +504,13 @@ export default function EmployeeDetail({
         </div>
       );
     }
-    if (!authorized) {
-      return (
-        <div className="emp360__error" role="alert">
-          Your role does not include permission for this section (
-          <code>{activeTab.permission}</code>).
-        </div>
-      );
-    }
     switch (tab) {
       case 'overview':
         return renderOverview();
       case 'agent':
         return renderDevices();
+      case 'activity':
+        return <EmployeeActivityTimeline employeeId={employeeId} />;
       default:
         return renderEmpty(activeTab);
     }
@@ -364,48 +525,14 @@ export default function EmployeeDetail({
     ? 'Back to Department Employees'
     : 'Back to Employees';
   const rail = (
-    <aside className="emp360__rail" aria-label="Employee identity">
-      <div className="emp360__identity">
-        <span className="emp360__avatar" aria-hidden="true">
-          {employee ? initials(employee.display_name) : '…'}
-        </span>
-        <div>
-          <h2 className="emp360__name">
-            {employee ? employee.display_name : 'Loading employee'}
-          </h2>
-          <p className="emp360__code">
-            {employee ? employee.employee_code : '—'}
-          </p>
-          <span
-            className={`emp360__badge${
-              employee?.status === 'inactive' ? ' emp360__badge--inactive' : ''
-            }`}
-          >
-            {employee ? statusLabel(employee.status) : '—'}
-          </span>
-        </div>
+    <aside className="emp360__rail" aria-label="Employee workspace navigation">
+      <div className="emp360__rail-heading">
+        <span>WORKSPACE</span>
+        <strong>Monitoring sections</strong>
       </div>
-      <ul className="emp360__facts">
-        <li>
-          <span>Official email</span>
-          <strong>Not stored in employee profile</strong>
-        </li>
-        <li>
-          <span>Employee code</span>
-          <strong>{employee?.employee_code ?? '—'}</strong>
-        </li>
-        <li>
-          <span>Department</span>
-          <strong>{departmentName ?? 'Unassigned'}</strong>
-        </li>
-        <li>
-          <span>Employment status</span>
-          <strong>{employee ? statusLabel(employee.status) : '—'}</strong>
-        </li>
-      </ul>
       {employee?.assignment ? (
         <div className="emp360__device-chip">
-          <strong>Assigned device</strong>
+          <strong>Endpoint assignment</strong>
           <span>{employee.assignment.device_hostname}</span>
           <span>
             Assigned {formatTimestamp(employee.assignment.assigned_at)}
@@ -413,8 +540,16 @@ export default function EmployeeDetail({
         </div>
       ) : (
         <div className="emp360__device-chip">
-          <strong>Assigned device</strong>
-          <span>No device assigned.</span>
+          <strong>Endpoint assignment</strong>
+          <span>
+            {state === 'loading' || deviceState === 'loading'
+              ? 'Loading assignment…'
+              : state === 'error'
+                ? 'Assignment unavailable.'
+                : deviceState === 'error'
+                  ? 'Device details unavailable.'
+                  : 'No device assigned.'}
+          </span>
         </div>
       )}
       <label className="emp360__select-label" htmlFor="emp360-section-select">
@@ -444,21 +579,17 @@ export default function EmployeeDetail({
         <ul className="emp360__nav">
           {visibleTabs.map((item) => (
             <li key={item.id}>
-              <button
-                type="button"
-                aria-selected={tab === item.id}
-                onClick={() => {
-                  window.location.hash = scopedEmployeeHash(
-                    employeeId,
-                    item.id,
-                    departmentContext,
-                  );
-                  setTab(item.id);
-                }}
+              <a
+                href={scopedEmployeeHash(
+                  employeeId,
+                  item.id,
+                  departmentContext,
+                )}
+                aria-current={tab === item.id ? 'page' : undefined}
               >
                 <Icon name={item.icon} size={18} />
                 <span>{item.label}</span>
-              </button>
+              </a>
             </li>
           ))}
         </ul>
@@ -469,25 +600,70 @@ export default function EmployeeDetail({
   return (
     <div className="emp360">
       <div className="emp360__top">
-        <div>
+        <div className="emp360__top-content">
           <p className="page__eyebrow">ORGANIZATION / EMPLOYEE DETAIL</p>
-          <h1 ref={headingRef} tabIndex={-1}>
-            {employee ? employee.display_name : 'Employee Detail'}
-          </h1>
-          <p className="page__description">
-            Employee 360 workspace · identity and assignments persisted by the
-            LingaaSys360 API.
-          </p>
+          <div className="emp360__header-identity">
+            <span className="emp360__avatar" aria-hidden="true">
+              {employee
+                ? initials(employee.display_name ?? employee.employee_code)
+                : '…'}
+            </span>
+            <div>
+              <h1 ref={headingRef} tabIndex={-1}>
+                {employee
+                  ? (employee.display_name ?? employee.employee_code)
+                  : state === 'error'
+                    ? 'Employee unavailable'
+                    : 'Employee Detail'}
+              </h1>
+              <p className="emp360__subtitle">Employee 360 profile</p>
+            </div>
+          </div>
+          <dl className="emp360__header-facts">
+            <div>
+              <dt>Employee ID</dt>
+              <dd>{employee?.employee_code ?? '—'}</dd>
+            </div>
+            <div>
+              <dt>Category</dt>
+              <dd>{employee?.category ?? '—'}</dd>
+            </div>
+            <div>
+              <dt>Department</dt>
+              <dd>{employee ? (departmentName ?? 'Unassigned') : '—'}</dd>
+            </div>
+            <div>
+              <dt>Status</dt>
+              <dd>
+                <span
+                  className={`emp360__badge${
+                    employee?.status === 'inactive'
+                      ? ' emp360__badge--inactive'
+                      : ''
+                  }`}
+                >
+                  {employee ? statusLabel(employee.status) : '—'}
+                </span>
+              </dd>
+            </div>
+          </dl>
         </div>
-        <a className="emp360__back" href={backHref}>
-          <Icon name="chevron" size={16} /> {backLabel}
-        </a>
+        <div className="emp360__top-actions">
+          <a className="emp360__back" href={backHref}>
+            <Icon name="chevron" size={16} /> {backLabel}
+          </a>
+          {can('employees:edit') && (
+            <button
+              className="emp360__edit-button"
+              type="button"
+              disabled={!employee}
+              onClick={openEdit}
+            >
+              Edit Employee
+            </button>
+          )}
+        </div>
       </div>
-      {state === 'error' ? (
-        <p className="emp360__error emp360__state" role="alert">
-          {errorMessage}
-        </p>
-      ) : null}
       {rail}
       <section
         className="emp360__main"
@@ -496,13 +672,129 @@ export default function EmployeeDetail({
         aria-busy={state === 'loading'}
       >
         <div className="emp360__panel-head">
-          <h2>{activeTab.label}</h2>
-          <span className="ops-status">
-            Employee scoped · {activeTab.permission}
-          </span>
+          <div>
+            <p className="emp360__panel-eyebrow">EMPLOYEE WORKSPACE</p>
+            <h2>{activeTab.label}</h2>
+          </div>
+          <span className="emp360__scope-note">This employee only</span>
         </div>
         {renderContent()}
       </section>
+      <dialog
+        ref={editRef}
+        className="ops-dialog"
+        onClose={() => setEditOpen(false)}
+        aria-label="Edit Employee"
+      >
+        {editOpen && (
+          <form onSubmit={saveEmployee} noValidate>
+            <h2>Edit Employee</h2>
+            <p>Choose an existing department. A device is optional.</p>
+            <label>
+              Employee ID
+              <input
+                autoFocus
+                maxLength={40}
+                value={editDraft.employee_code ?? ''}
+                onChange={(event) =>
+                  setEditDraft({
+                    ...editDraft,
+                    employee_code: event.target.value,
+                  })
+                }
+              />
+            </label>
+            <label>
+              Employee name (optional)
+              <input
+                maxLength={160}
+                value={editDraft.display_name ?? ''}
+                onChange={(event) =>
+                  setEditDraft({
+                    ...editDraft,
+                    display_name: event.target.value,
+                  })
+                }
+              />
+            </label>
+            <label>
+              Employee category
+              <select
+                value={editDraft.category ?? ''}
+                onChange={(event) =>
+                  setEditDraft({
+                    ...editDraft,
+                    category: event.target.value,
+                  })
+                }
+              >
+                {categories.map((category) => (
+                  <option key={category} value={category}>
+                    {category}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label>
+              Department
+              <select
+                value={editDraft.department_id ?? ''}
+                onChange={(event) =>
+                  setEditDraft({
+                    ...editDraft,
+                    department_id: event.target.value,
+                  })
+                }
+              >
+                <option value="">Select department</option>
+                {departments
+                  .filter((item) => item.status === 'Active')
+                  .map((item) => (
+                    <option value={item.id} key={item.id}>
+                      {item.name}
+                    </option>
+                  ))}
+              </select>
+            </label>
+            <label>
+              Status
+              <select
+                value={editDraft.status ?? ''}
+                onChange={(event) =>
+                  setEditDraft({
+                    ...editDraft,
+                    status: event.target.value,
+                  })
+                }
+              >
+                <option value="active">Active</option>
+                <option value="inactive">Inactive</option>
+              </select>
+            </label>
+            {editError && (
+              <p className="ops-error" role="alert">
+                {editError}
+              </p>
+            )}
+            <div className="ops-actions">
+              <button
+                type="button"
+                disabled={editPending}
+                onClick={() => setEditOpen(false)}
+              >
+                Cancel
+              </button>
+              <button
+                className="ops-primary"
+                type="submit"
+                disabled={editPending}
+              >
+                {editPending ? 'Updating…' : 'Update Employee'}
+              </button>
+            </div>
+          </form>
+        )}
+      </dialog>
     </div>
   );
 }

@@ -1,8 +1,7 @@
 from collections import defaultdict, deque
 from datetime import UTC, datetime, timedelta
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
-from sqlalchemy import update
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from sqlalchemy.orm import Session
 
 from app.core.audit import record_audit
@@ -13,6 +12,7 @@ from app.domains.auth.dependencies import get_current_session, get_current_user,
 from app.domains.auth.schemas import (
     BootstrapRequest,
     ChallengeTokenRequest,
+    ChallengeTotpStartRequest,
     ChallengeVerifyRequest,
     LoginRequest,
     PasswordChangeRequest,
@@ -21,6 +21,7 @@ from app.domains.auth.schemas import (
 )
 from app.domains.auth.service import (
     authenticate,
+    authentication_action,
     bootstrap_admin,
     bootstrap_open,
     cancel_totp_enrollment,
@@ -29,6 +30,8 @@ from app.domains.auth.service import (
     disable_totp_enrollment,
     password_expiry_for,
     require_pending_authentication,
+    session_expiry_for,
+    session_timeout_minutes,
     start_totp_enrollment,
     totp_status,
     user_payload,
@@ -36,6 +39,7 @@ from app.domains.auth.service import (
     verify_login_totp,
     verify_totp_enrollment,
 )
+from app.domains.auth.state import invalidate_security
 from app.models.entities import (
     AuthSession,
     User,
@@ -45,14 +49,31 @@ router = APIRouter(tags=["authentication"])
 login_attempts: dict[str, deque[datetime]] = defaultdict(deque)
 
 
-def session_response(db: Session, user: User, request: Request) -> dict:
-    token, session = create_session(db, user, request_ip(request), request.headers.get("user-agent"))
+def session_response(
+    db: Session, user: User, request: Request, response: Response, *, strength: str = "password"
+) -> dict:
+    token, session = create_session(
+        db, user, request_ip(request), request.headers.get("user-agent"), strength=strength
+    )
+    if (
+        request.headers.get("x-lingaasys-request") == "browser"
+        and request.headers.get("origin") in get_settings().allowed_origins
+    ):
+        response.set_cookie(
+            "lingaasys_session",
+            token,
+            httponly=True,
+            secure=get_settings().environment not in {"development", "test"},
+            samesite="strict",
+            path="/api/v1",
+        )
+    response.headers["Cache-Control"] = "no-store"
     return {
         "access_token": token,
         "token_type": "bearer",
         "expires_in_seconds": max(
-                1, int((utc_aware(session.expires_at) - datetime.now(UTC)).total_seconds())
-            ),
+            1, int((utc_aware(session.expires_at) - datetime.now(UTC)).total_seconds())
+        ),
         "authentication_state": "authenticated",
         "requires_second_factor": False,
         "pending_token": None,
@@ -81,7 +102,6 @@ def challenge_response(
     }
 
 
-
 def email_otp_unavailable() -> None:
     raise HTTPException(
         status.HTTP_404_NOT_FOUND,
@@ -92,8 +112,9 @@ def email_otp_unavailable() -> None:
     )
 
 
-def next_authentication_step(db: Session, user: User, request: Request) -> dict:
-    if user.password_change_required:
+def next_authentication_step(db: Session, user: User, request: Request, response: Response) -> dict:
+    action = authentication_action(db, user)
+    if action == "password_change":
         token, _ = create_pending_authentication(
             db,
             user,
@@ -103,17 +124,24 @@ def next_authentication_step(db: Session, user: User, request: Request) -> dict:
             user_agent=request.headers.get("user-agent"),
         )
         return challenge_response(token, user, state="password_change_required")
-    if user.two_factor_method == "totp" and user.two_factor_required:
+    if action in {"second_factor", "two_factor_enrollment"}:
         token, _ = create_pending_authentication(
             db,
             user,
-            required_action="second_factor",
+            required_action=action,
             method="totp",
             source_ip=request_ip(request),
             user_agent=request.headers.get("user-agent"),
         )
-        return challenge_response(token, user, state="second_factor_required", method="totp")
-    return session_response(db, user, request)
+        return challenge_response(
+            token,
+            user,
+            state="second_factor_required"
+            if action == "second_factor"
+            else "two_factor_enrollment_required",
+            method="totp",
+        )
+    return session_response(db, user, request, response)
 
 
 @router.get("/bootstrap/status")
@@ -130,7 +158,9 @@ def bootstrap(payload: BootstrapRequest, request: Request, db: Session = Depends
 
 
 @router.post("/auth/login")
-def login(payload: LoginRequest, request: Request, db: Session = Depends(get_db)):
+def login(
+    payload: LoginRequest, request: Request, response: Response, db: Session = Depends(get_db)
+):
     key = f"{request_ip(request)}:{payload.username.lower()}"
     now = datetime.now(UTC)
     attempts = login_attempts[key]
@@ -160,12 +190,15 @@ def login(payload: LoginRequest, request: Request, db: Session = Depends(get_db)
             {"code": "invalid_credentials", "message": "Invalid username or password"},
         )
     attempts.clear()
-    return {"data": next_authentication_step(db, user, request)}
+    return {"data": next_authentication_step(db, user, request, response)}
 
 
 @router.post("/auth/challenge/verify")
 def verify_challenge(
-    payload: ChallengeVerifyRequest, request: Request, db: Session = Depends(get_db)
+    payload: ChallengeVerifyRequest,
+    request: Request,
+    response: Response,
+    db: Session = Depends(get_db),
 ):
     pending = require_pending_authentication(
         db, payload.pending_token, required_action="second_factor"
@@ -182,8 +215,7 @@ def verify_challenge(
         source_ip=request_ip(request),
         metadata={"method": pending.method},
     )
-    db.commit()
-    return {"data": session_response(db, user, request)}
+    return {"data": session_response(db, user, request, response, strength="mfa")}
 
 
 @router.post("/auth/challenge/resend")
@@ -196,14 +228,20 @@ def resend_challenge():
 
 @router.post("/auth/challenge/password")
 def pending_password_change(
-    payload: PendingPasswordChangeRequest, request: Request, db: Session = Depends(get_db)
+    payload: PendingPasswordChangeRequest,
+    request: Request,
+    response: Response,
+    db: Session = Depends(get_db),
 ):
     pending = require_pending_authentication(
         db, payload.pending_token, required_action="password_change"
     )
     user = db.get(User, pending.user_id)
     errors = password_policy_errors(
-        payload.new_password, username=user.username, email=user.email or ""
+        payload.new_password,
+        username=user.username,
+        email=user.email or "",
+        display_name=user.display_name,
     )
     if errors:
         raise HTTPException(
@@ -219,6 +257,7 @@ def pending_password_change(
     user.password_changed_at = datetime.now(UTC)
     user.password_change_required = False
     user.password_expires_at = password_expiry_for(db, user)
+    invalidate_security(db, user)
     pending.consumed_at = datetime.now(UTC)
     record_audit(
         db,
@@ -229,36 +268,42 @@ def pending_password_change(
         source_ip=request_ip(request),
         metadata={"required_change": True},
     )
-    db.commit()
-    return {"data": next_authentication_step(db, user, request)}
+    db.flush()
+    return {"data": next_authentication_step(db, user, request, response)}
 
 
 @router.post("/auth/challenge/totp/start")
 def challenge_totp_start(
-    payload: ChallengeTokenRequest, request: Request, db: Session = Depends(get_db)
+    payload: ChallengeTotpStartRequest, request: Request, db: Session = Depends(get_db)
 ):
     pending = require_pending_authentication(
         db, payload.pending_token, required_action="two_factor_enrollment"
     )
     user = db.get(User, pending.user_id)
-    return {"data": start_totp_enrollment(db, user, request_ip(request))}
+    return {
+        "data": start_totp_enrollment(
+            db, user, request_ip(request), pending=pending, restart=payload.restart
+        )
+    }
 
 
 @router.post("/auth/challenge/totp/verify")
 def challenge_totp_verify(
-    payload: ChallengeVerifyRequest, request: Request, db: Session = Depends(get_db)
+    payload: ChallengeVerifyRequest,
+    request: Request,
+    response: Response,
+    db: Session = Depends(get_db),
 ):
     pending = require_pending_authentication(
         db, payload.pending_token, required_action="two_factor_enrollment"
     )
     user = db.get(User, pending.user_id)
-    result = verify_totp_enrollment(db, user, payload.code, request_ip(request))
+    result = verify_totp_enrollment(db, user, payload.code, request_ip(request), pending=pending)
     pending.consumed_at = datetime.now(UTC)
-    db.commit()
     return {
-        "data": session_response(db, user, request) | {"recovery_codes": result["recovery_codes"]}
+        "data": session_response(db, user, request, response, strength="mfa")
+        | {"recovery_codes": result["recovery_codes"]}
     }
-
 
 
 @router.get("/auth/two-factor/methods")
@@ -312,14 +357,52 @@ def me(user: User = Depends(get_current_user)):
     return {"data": user_payload(user)}
 
 
+def session_metadata(db: Session, session: AuthSession) -> dict:
+    timeout = session_timeout_minutes(db)
+    deadline = min(
+        utc_aware(session.expires_at),
+        utc_aware(session.last_activity_at) + timedelta(minutes=timeout),
+    )
+    return {
+        "timeout_seconds": timeout * 60,
+        "remaining_seconds": max(0, (deadline - datetime.now(UTC)).total_seconds()),
+    }
+
+
+@router.get("/auth/session")
+def inspect_session(
+    response: Response,
+    current: tuple[User, AuthSession] = Depends(get_current_session),
+    db: Session = Depends(get_db),
+):
+    response.headers["Cache-Control"] = "no-store"
+    return {"data": session_metadata(db, current[1])}
+
+
+@router.post("/auth/activity")
+def record_activity(
+    response: Response,
+    current: tuple[User, AuthSession] = Depends(get_current_session),
+    db: Session = Depends(get_db),
+):
+    session = current[1]
+    session.last_activity_at = datetime.now(UTC)
+    session.expires_at = session_expiry_for(db)
+    db.commit()
+    response.headers["Cache-Control"] = "no-store"
+    return {"data": session_metadata(db, session)}
+
+
 @router.post("/auth/logout", status_code=status.HTTP_204_NO_CONTENT)
 def logout(
     request: Request,
+    response: Response,
     current: tuple[User, AuthSession] = Depends(get_current_session),
     db: Session = Depends(get_db),
 ):
     user, session = current
     session.revoked_at = datetime.now(UTC)
+    response.delete_cookie("lingaasys_session", path="/api/v1")
     record_audit(
         db,
         action="auth.logout",
@@ -358,36 +441,62 @@ def get_totp_status(user: User = Depends(get_current_user), db: Session = Depend
 
 @router.post("/auth/totp/start")
 def start_totp(
-    request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)
+    request: Request,
+    current: tuple[User, AuthSession] = Depends(get_current_session),
+    db: Session = Depends(get_db),
 ):
-    return {"data": start_totp_enrollment(db, user, request_ip(request))}
+    user, session = current
+    return {"data": start_totp_enrollment(db, user, request_ip(request), session=session)}
 
 
 @router.post("/auth/totp/verify")
 def verify_totp(
     payload: TotpVerifyRequest,
     request: Request,
-    user: User = Depends(get_current_user),
+    current: tuple[User, AuthSession] = Depends(get_current_session),
     db: Session = Depends(get_db),
 ):
-    return {"data": verify_totp_enrollment(db, user, payload.code, request_ip(request))}
+    user, session = current
+    return {
+        "data": verify_totp_enrollment(db, user, payload.code, request_ip(request), session=session)
+    }
 
 
 @router.post("/auth/totp/cancel")
 def cancel_totp(
-    request: Request, user: User = Depends(get_current_user), db: Session = Depends(get_db)
+    request: Request,
+    current: tuple[User, AuthSession] = Depends(get_current_session),
+    db: Session = Depends(get_db),
 ):
-    return {"data": cancel_totp_enrollment(db, user, request_ip(request))}
+    user, session = current
+    return {"data": cancel_totp_enrollment(db, user, request_ip(request), session=session)}
 
 
 @router.post("/auth/totp/disable")
 def disable_totp(
     payload: TotpVerifyRequest,
     request: Request,
-    user: User = Depends(get_current_user),
+    current: tuple[User, AuthSession] = Depends(get_current_session),
     db: Session = Depends(get_db),
 ):
-    return {"data": disable_totp_enrollment(db, user, payload.code, request_ip(request))}
+    user, session = current
+    return {
+        "data": disable_totp_enrollment(
+            db, user, payload.code, request_ip(request), session=session
+        )
+    }
+
+
+@router.post("/auth/challenge/totp/cancel")
+def cancel_challenge_totp(
+    payload: ChallengeTokenRequest, request: Request, db: Session = Depends(get_db)
+):
+    pending = require_pending_authentication(
+        db, payload.pending_token, required_action="two_factor_enrollment"
+    )
+    user = db.get(User, pending.user_id)
+    return {"data": cancel_totp_enrollment(db, user, request_ip(request), pending=pending)}
+
 
 @router.post("/auth/password")
 def change_password(
@@ -402,7 +511,10 @@ def change_password(
             {"code": "current_password_invalid", "message": "Current password is incorrect"},
         )
     errors = password_policy_errors(
-        payload.new_password, username=user.username, email=user.email or ""
+        payload.new_password,
+        username=user.username,
+        email=user.email or "",
+        display_name=user.display_name,
     )
     if errors:
         raise HTTPException(
@@ -418,11 +530,7 @@ def change_password(
     user.password_changed_at = datetime.now(UTC)
     user.password_change_required = False
     user.password_expires_at = password_expiry_for(db, user)
-    db.execute(
-        update(AuthSession)
-        .where(AuthSession.user_id == user.id, AuthSession.revoked_at.is_(None))
-        .values(revoked_at=datetime.now(UTC))
-    )
+    invalidate_security(db, user)
     record_audit(
         db,
         action="auth.password_changed",

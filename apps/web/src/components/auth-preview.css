@@ -79,27 +79,11 @@
 .auth-story {
   max-width: 32rem;
 }
-.auth-story__badge {
-  display: inline-flex;
-  padding: 0.45rem 0.7rem;
-  border: 1px solid rgba(117, 231, 208, 0.3);
-  border-radius: 999px;
-  color: #8ee8d8;
-  font-size: 0.72rem;
-  font-weight: 800;
-  letter-spacing: 0.11em;
-}
 .auth-story h2 {
-  margin: 1.35rem 0 1rem;
+  margin: 0;
   font-size: clamp(2.35rem, 5vw, 4.6rem);
   line-height: 0.98;
   letter-spacing: -0.055em;
-}
-.auth-story p {
-  max-width: 30rem;
-  color: #bad0d1;
-  font-size: 1.05rem;
-  line-height: 1.75;
 }
 .auth-card {
   width: 100%;

@@ -75,7 +75,7 @@ export default function GlobalSearch({
         onFocus={() => setOpen(true)}
         placeholder={
           compact
-            ? 'Search employee or device'
+            ? 'Search Employee ID or device'
             : 'Search Employee ID, hostname, IP or device ID'
         }
         aria-controls={

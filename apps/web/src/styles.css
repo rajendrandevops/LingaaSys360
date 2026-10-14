@@ -20,6 +20,7 @@
   --teal: #096d62;
   --mint: #a4efcf;
   --focus: #126fbb;
+  --topbar-height: 72px;
 }
 * {
   box-sizing: border-box;
@@ -210,7 +211,7 @@ a {
   display: flex;
   justify-content: space-between;
   align-items: center;
-  min-height: 72px;
+  min-height: var(--topbar-height);
   padding: 0 clamp(1.2rem, 3vw, 3rem);
   border-bottom: 1px solid var(--line);
   background: #fffffff0;
@@ -310,8 +311,11 @@ a {
   }
 }
 @media (max-width: 560px) {
+  :root {
+    --topbar-height: 64px;
+  }
   .topbar {
-    min-height: 64px;
+    min-height: var(--topbar-height);
     padding: 0 1rem;
   }
   .topbar__trailing {

@@ -3,11 +3,20 @@ import { useEffect, useState, type FormEvent, type KeyboardEvent } from 'react';
 import {
   api,
   apiErrorMessage,
+  clearAccessToken,
   pendingAuthentication,
+  type AdminUser,
   type AuthResult,
   type TotpStart,
 } from '../lib/api/client';
+import { validVerificationCode } from '../lib/authentication';
 import { BrandMark } from './ui';
+import { restoredRoute } from '../lib/routes';
+import {
+  PASSWORD_REQUIREMENTS,
+  passwordConfirmationError,
+  passwordPolicyErrors,
+} from '../lib/password-policy';
 import './auth-preview.css';
 
 type Screen = 'login' | 'verify';
@@ -29,10 +38,14 @@ export default function AuthPreview({
   screen,
   logo,
   organizationName = 'LingaaSys360',
+  sessionMessage = '',
+  canRestoreRoute,
 }: {
   screen: Screen;
   logo: string | null;
   organizationName?: string;
+  sessionMessage?: string;
+  canRestoreRoute: (route: string, user: AdminUser) => boolean;
 }) {
   const [bootstrapRequired, setBootstrapRequired] = useState<boolean | null>(
     null,
@@ -43,6 +56,8 @@ export default function AuthPreview({
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [code, setCode] = useState('');
+  const [useRecoveryCode, setUseRecoveryCode] = useState(false);
+  const [expired, setExpired] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
   const [capsLock, setCapsLock] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -72,6 +87,15 @@ export default function AuthPreview({
   }, []);
 
   useEffect(() => {
+    if (screen === 'login') {
+      clearAccessToken();
+      setTotpSetup(null);
+      setTotpQr('');
+      setRecoveryCodes([]);
+      setCode('');
+      setExpired(false);
+      setUseRecoveryCode(false);
+    }
     setShowPassword(false);
     setPassword('');
     setConfirmPassword('');
@@ -110,13 +134,77 @@ export default function AuthPreview({
     };
   }, [pending.state, screen, totpSetup]);
 
-  function routeResult(result: AuthResult) {
+  useEffect(() => {
+    if (screen !== 'verify' || !pending.expiresAt) return;
+    const timer = window.setTimeout(
+      () => {
+        clearAccessToken();
+        setTotpSetup(null);
+        setTotpQr('');
+        setCode('');
+        setExpired(true);
+      },
+      Math.max(0, pending.expiresAt - Date.now()),
+    );
+    return () => window.clearTimeout(timer);
+  }, [screen, pending.expiresAt]);
+
+  async function restartSetup() {
+    setBusy(true);
+    setError('');
+    setCode('');
+    setTotpQr('');
+    try {
+      const setup = await api.startChallengeTotp(true);
+      const qr = await QRCode.toDataURL(setup.otpauth_uri, {
+        width: 224,
+        margin: 2,
+      });
+      setTotpSetup(setup);
+      setTotpQr(qr);
+      setNotice(
+        'Setup restarted. Discard the previous QR code and scan this one.',
+      );
+    } catch (requestError) {
+      setTotpSetup(null);
+      setError(apiErrorMessage(requestError));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function cancelSetup() {
+    setBusy(true);
+    try {
+      await api.cancelChallengeTotp();
+    } catch (requestError) {
+      setError(apiErrorMessage(requestError));
+    } finally {
+      clearAccessToken();
+      setTotpSetup(null);
+      setTotpQr('');
+      setBusy(false);
+      window.location.hash = '#/login';
+    }
+  }
+
+  async function finishSignIn() {
+    const profile = await api.me();
+    window.location.hash = restoredRoute((route) =>
+      canRestoreRoute(route, profile),
+    );
+  }
+
+  async function routeResult(result: AuthResult) {
+    setExpired(false);
+    setTotpSetup(null);
+    setTotpQr('');
     if (result.authentication_state === 'authenticated') {
       if (result.recovery_codes?.length) {
         setRecoveryCodes(result.recovery_codes);
         return;
       }
-      window.location.hash = '#/dashboard';
+      await finishSignIn();
     } else {
       setCode('');
       window.location.hash = '#/verify';
@@ -129,6 +217,24 @@ export default function AuthPreview({
 
   async function bootstrap(event: FormEvent) {
     event.preventDefault();
+    const policyErrors = passwordPolicyErrors(password, {
+      username,
+      email,
+      displayName,
+    });
+    const confirmationError = passwordConfirmationError(
+      password,
+      confirmPassword,
+    );
+    if (policyErrors.length || confirmationError) {
+      setError(
+        [
+          ...policyErrors,
+          ...(confirmationError ? [confirmationError] : []),
+        ].join(' '),
+      );
+      return;
+    }
     setBusy(true);
     setError('');
     setNotice('');
@@ -163,7 +269,7 @@ export default function AuthPreview({
     try {
       const result = await api.login({ username: username.trim(), password });
       setPassword('');
-      routeResult(result);
+      await routeResult(result);
     } catch (requestError) {
       setPassword('');
       setError(apiErrorMessage(requestError));
@@ -174,8 +280,12 @@ export default function AuthPreview({
 
   async function verify(event: FormEvent) {
     event.preventDefault();
-    if (!/^\d{6}$/.test(code)) {
-      setError('Enter the current six-digit verification code.');
+    if (!validVerificationCode(code, useRecoveryCode)) {
+      setError(
+        useRecoveryCode
+          ? 'Enter a recovery code in XXXXXXXX-XXXXXXXX format.'
+          : 'Enter the current six-digit verification code.',
+      );
       return;
     }
     setBusy(true);
@@ -184,8 +294,8 @@ export default function AuthPreview({
       const result =
         pending.state === 'two_factor_enrollment_required'
           ? await api.verifyChallengeTotp(code)
-          : await api.verifyChallenge(code);
-      routeResult(result);
+          : await api.verifyChallenge(code.trim().toUpperCase());
+      await routeResult(result);
     } catch (requestError) {
       setError(apiErrorMessage(requestError));
     } finally {
@@ -195,13 +305,27 @@ export default function AuthPreview({
 
   async function changeRequiredPassword(event: FormEvent) {
     event.preventDefault();
+    const policyErrors = passwordPolicyErrors(password, { username });
+    const confirmationError = passwordConfirmationError(
+      password,
+      confirmPassword,
+    );
+    if (policyErrors.length || confirmationError) {
+      setError(
+        [
+          ...policyErrors,
+          ...(confirmationError ? [confirmationError] : []),
+        ].join(' '),
+      );
+      return;
+    }
     setBusy(true);
     setError('');
     try {
       const result = await api.pendingPasswordChange(password, confirmPassword);
       setPassword('');
       setConfirmPassword('');
-      routeResult(result);
+      await routeResult(result);
     } catch (requestError) {
       setError(apiErrorMessage(requestError));
     } finally {
@@ -210,7 +334,9 @@ export default function AuthPreview({
   }
 
   const verificationExpired =
-    screen === 'verify' && !pending.token && recoveryCodes.length === 0;
+    screen === 'verify' &&
+    (expired || !pending.token) &&
+    recoveryCodes.length === 0;
   return (
     <main className="auth-page">
       <div className="auth-ambient" aria-hidden="true">
@@ -223,12 +349,7 @@ export default function AuthPreview({
           className="auth-story"
           aria-label="LingaaSys360 administration"
         >
-          <div className="auth-story__badge">WORKFORCE OPERATIONS · INDIA</div>
           <h2>One secure view of your managed workplace.</h2>
-          <p>
-            Administration, policy, and monitoring controls designed around
-            transparency, accountability, and authorized access.
-          </p>
         </section>
         <section className="auth-card" aria-busy={busy}>
           <div className="auth-brand">
@@ -264,8 +385,11 @@ export default function AuthPreview({
                 className="ops-primary"
                 type="button"
                 onClick={() => {
-                  setRecoveryCodes([]);
-                  window.location.hash = '#/dashboard';
+                  void finishSignIn()
+                    .then(() => setRecoveryCodes([]))
+                    .catch((requestError) =>
+                      setError(apiErrorMessage(requestError)),
+                    );
                 }}
               >
                 I have saved these codes
@@ -300,7 +424,6 @@ export default function AuthPreview({
                         setShowPassword(false);
                       }}
                       onKeyUp={updateCaps}
-                      minLength={14}
                       required
                     />
                     <button
@@ -322,13 +445,10 @@ export default function AuthPreview({
                     value={confirmPassword}
                     onChange={(event) => setConfirmPassword(event.target.value)}
                     onKeyUp={updateCaps}
-                    minLength={14}
                     required
                   />
                 </label>
-                <small>
-                  Use 14 or more characters. Long passphrases are supported.
-                </small>
+                <small>{PASSWORD_REQUIREMENTS}</small>
                 {capsLock && (
                   <p className="auth-caps" role="status">
                     Caps Lock is on.
@@ -363,17 +483,59 @@ export default function AuthPreview({
                   alt="Authenticator enrollment QR code"
                 />
               )}
+              {pending.state === 'second_factor_required' && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => {
+                    setUseRecoveryCode(!useRecoveryCode);
+                    setCode('');
+                    setError('');
+                  }}
+                >
+                  {useRecoveryCode
+                    ? 'Use authenticator code'
+                    : 'Use a recovery code'}
+                </button>
+              )}
+              {pending.state === 'two_factor_enrollment_required' && (
+                <div className="ops-actions">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void restartSetup()}
+                  >
+                    Restart setup
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void cancelSetup()}
+                  >
+                    Cancel and sign out
+                  </button>
+                </div>
+              )}
+              <p>
+                Lost your authenticator and recovery codes? Contact your
+                administrator. Root administrators must use the documented local
+                recovery procedure. Required MFA cannot be skipped.
+              </p>
               <form onSubmit={verify}>
                 <label>
-                  Six-digit code
+                  {useRecoveryCode ? 'Recovery code' : 'Six-digit code'}
                   <input
                     className="auth-code"
-                    inputMode="numeric"
+                    inputMode={useRecoveryCode ? 'text' : 'numeric'}
                     autoComplete="one-time-code"
-                    maxLength={6}
+                    maxLength={useRecoveryCode ? 17 : 6}
                     value={code}
                     onChange={(event) =>
-                      setCode(event.target.value.replace(/\D/g, ''))
+                      setCode(
+                        useRecoveryCode
+                          ? event.target.value.toUpperCase()
+                          : event.target.value.replace(/\D/g, ''),
+                      )
                     }
                     autoFocus
                     required
@@ -387,7 +549,12 @@ export default function AuthPreview({
                 <button
                   className="ops-primary"
                   type="submit"
-                  disabled={busy || !/^\d{6}$/.test(code)}
+                  disabled={
+                    busy ||
+                    !validVerificationCode(code, useRecoveryCode) ||
+                    (pending.state === 'two_factor_enrollment_required' &&
+                      !totpQr)
+                  }
                 >
                   {busy ? 'Verifying…' : 'Verify and continue'}
                 </button>
@@ -397,7 +564,16 @@ export default function AuthPreview({
                   {notice}
                 </p>
               )}
-              <a href="#/login" onClick={() => setError('')}>
+              <a
+                href="#/login"
+                onClick={() => {
+                  clearAccessToken();
+                  setTotpSetup(null);
+                  setTotpQr('');
+                  setCode('');
+                  setError('');
+                }}
+              >
                 Use another account
               </a>
             </>
@@ -455,7 +631,6 @@ export default function AuthPreview({
                         setShowPassword(false);
                       }}
                       onKeyUp={updateCaps}
-                      minLength={14}
                       required
                     />
                     <button
@@ -477,14 +652,10 @@ export default function AuthPreview({
                     value={confirmPassword}
                     onChange={(event) => setConfirmPassword(event.target.value)}
                     onKeyUp={updateCaps}
-                    minLength={14}
                     required
                   />
                 </label>
-                <small>
-                  Use at least 14 characters and avoid your username or email
-                  name.
-                </small>
+                <small>{PASSWORD_REQUIREMENTS}</small>
                 {capsLock && (
                   <p className="auth-caps" role="status">
                     Caps Lock is on.
@@ -560,6 +731,11 @@ export default function AuthPreview({
                 </button>
               </form>
             </>
+          )}
+          {sessionMessage && (
+            <p className="auth-success" role="status">
+              {sessionMessage}
+            </p>
           )}
           <p className="auth-foot">
             Authorized access only. Administrative actions are audited.

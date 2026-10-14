@@ -29,8 +29,12 @@ def windows_program_files_root() -> Path:
 
 
 def windows_layout() -> WindowsLayout:
-    program_files_root = windows_program_files_root() / WINDOWS_VENDOR_DIR / WINDOWS_AGENT_DIR
-    program_data_root = windows_program_data_root() / WINDOWS_VENDOR_DIR / WINDOWS_AGENT_DIR
+    program_files_root = (
+        windows_program_files_root() / WINDOWS_VENDOR_DIR / WINDOWS_AGENT_DIR
+    )
+    program_data_root = (
+        windows_program_data_root() / WINDOWS_VENDOR_DIR / WINDOWS_AGENT_DIR
+    )
     return WindowsLayout(
         program_files_root=program_files_root,
         program_data_root=program_data_root,

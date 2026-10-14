@@ -499,7 +499,7 @@
 .product-callout h3 {
   margin: 0;
 }
-.product-callout button {
+.product-callout button:not(.ops-primary):not(.ops-danger) {
   justify-self: start;
   padding: 0.55rem 0.8rem;
   border: 1px solid var(--teal);
@@ -512,7 +512,7 @@
 .product-account .ops-tabs {
   margin-bottom: 1rem;
 }
-.ops-panel a {
+.ops-panel a:not(.ops-primary) {
   color: var(--teal);
 }
 :root[data-theme='dark'] .ops-hero {

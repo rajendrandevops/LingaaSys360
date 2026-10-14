@@ -48,6 +48,7 @@ class FakeTransport:
 def make_config(tmp_path: Path, interval=DEFAULT_HEARTBEAT_INTERVAL_SECONDS):
     return AgentConfig(
         server_url="http://127.0.0.1:8000/api/v1",
+        allow_loopback_http=True,
         state_dir=tmp_path,
         heartbeat_interval_seconds=interval,
         request_timeout_seconds=0.1,
@@ -206,6 +207,24 @@ def test_heartbeat_does_not_send_assignment_or_authoritative_status(tmp_path):
     assert forbidden.isdisjoint(payload)
 
 
+def test_heartbeat_reports_unknown_for_unavailable_measurements(tmp_path):
+    """Heartbeat should report 'unknown'/'not_supported' for genuinely unavailable metrics."""
+    config, state, credentials = enrolled_state(tmp_path)
+    transport = FakeTransport()
+    send_heartbeat(
+        config=config,
+        state=state,
+        credential_store=credentials,
+        transport=transport,
+    )
+    payload = transport.calls[0]["payload"]
+    assert payload["service_status"] == "unknown"
+    assert payload["policy_sync_status"] == "not_supported"
+    assert payload["queue_depth"] == 0
+    # diagnostic_codes may be empty or contain inventory_unavailable depending on psutil
+    assert isinstance(payload["diagnostic_codes"], list)
+
+
 def test_default_heartbeat_interval_is_60_seconds():
     assert DEFAULT_HEARTBEAT_INTERVAL_SECONDS == 60
     assert AgentConfig().heartbeat_interval_seconds == 60
@@ -222,6 +241,7 @@ def test_temporary_server_failure_triggers_bounded_retry_backoff(tmp_path):
         transport=FakeTransport(failures=[TransportError("Server unavailable; retrying")]),
         logger=messages.append,
         sleeper=sleeps.append,
+        jitter=lambda: 0.5,
     )
 
     assert loop.run_once() is False
@@ -241,6 +261,7 @@ def test_retry_is_bounded_and_does_not_busy_loop(tmp_path):
         transport=FakeTransport(failures=failures),
         logger=lambda message: None,
         sleeper=sleeps.append,
+        jitter=lambda: 0.5,
     )
     for _ in range(10):
         loop.run_once()
@@ -260,6 +281,7 @@ def test_successful_reconnect_resumes_heartbeat(tmp_path):
         transport=FakeTransport(failures=[TransportError("temporary"), None]),
         logger=messages.append,
         sleeper=sleeps.append,
+        jitter=lambda: 0.5,
     )
     assert loop.run_once() is False
     assert loop.run_once() is True

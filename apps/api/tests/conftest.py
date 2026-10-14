@@ -1,13 +1,7 @@
+import base64
 import os
-from typing import Any
-
-os.environ.setdefault("LINGAASYS_ENVIRONMENT", "test")
-os.environ.setdefault(
-    "LINGAASYS_SECRET_ENCRYPTION_KEY",
-    "MDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDA=",
-)
-
 from contextlib import asynccontextmanager
+from typing import Any
 
 import anyio
 import fastapi.concurrency
@@ -16,13 +10,35 @@ import fastapi.routing
 import httpx
 import pytest
 import starlette.concurrency
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event
+from sqlalchemy.engine import Engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from app.core.database import Base, get_db
-from app.domains.auth.router import login_attempts
-from app.main import create_app
+from app.core.config import Settings, get_settings
+
+# This affects only the test process. Never inherit deployment configuration.
+for variable in tuple(os.environ):
+    if variable.startswith("LINGAASYS_"):
+        del os.environ[variable]
+os.environ["LINGAASYS_ENVIRONMENT"] = "test"
+os.environ["LINGAASYS_DATABASE_URL"] = "sqlite+pysqlite:///:memory:"
+os.environ["LINGAASYS_SECRET_ENCRYPTION_KEY"] = base64.urlsafe_b64encode(os.urandom(32)).decode()
+
+# Disable dotenv for every settings-cache refresh, before importing database/app.
+Settings.model_config["env_file"] = None
+get_settings.cache_clear()
+
+
+@event.listens_for(Engine, "do_connect")
+def require_isolated_test_database(dialect, connection_record, connection_args, connection_params):
+    if dialect.name != "sqlite" or not connection_args or connection_args[0] != ":memory:":
+        raise RuntimeError("Backend tests may connect only to in-memory SQLite")
+
+
+from app.core.database import Base, get_db  # noqa: E402 (isolation must precede app imports)
+from app.domains.auth.router import login_attempts  # noqa: E402
+from app.main import create_app  # noqa: E402
 
 
 async def inline_run_in_threadpool(func: Any, *args: Any, **kwargs: Any) -> Any:
@@ -60,8 +76,9 @@ class LocalAsgiClient:
     def request(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
         async def send() -> httpx.Response:
             transport = httpx.ASGITransport(app=self.app)
+            cookies = kwargs.pop("cookies", None)
             async with httpx.AsyncClient(
-                transport=transport, base_url=self.base_url
+                transport=transport, base_url=self.base_url, cookies=cookies
             ) as client:
                 response = await client.request(method, url, **kwargs)
                 await response.aread()
@@ -120,13 +137,13 @@ def authenticated(api):
         "username": "admin",
         "display_name": "Initial Administrator",
         "email": "admin@example.com",
-        "password": "CorrectHorse!23",
-        "confirm_password": "CorrectHorse!23",
+        "password": "CorrectHorse!2345",
+        "confirm_password": "CorrectHorse!2345",
     }
     assert client.post("/api/v1/bootstrap", json=bootstrap).status_code == 201
     response = client.post(
         "/api/v1/auth/login",
-        json={"username": "admin", "password": "CorrectHorse!23"},
+        json={"username": "admin", "password": "CorrectHorse!2345"},
     )
     assert response.status_code == 200
     token = response.json()["data"]["access_token"]

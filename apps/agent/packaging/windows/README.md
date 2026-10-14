@@ -1,6 +1,10 @@
 # Windows packaging foundation
 
 This directory documents the Batch 3 packaging strategy. It does not contain a built MSI or executable.
+The [lab validation and enrollment procedure](../../../../docs/windows-agent-foundation.md)
+must be completed before the installer is considered deployable. In particular,
+verify the state directory and credential-file ACLs on Windows; Linux tests
+cannot validate Windows ACL or DPAPI behavior.
 
 ## Executable build
 
@@ -14,7 +18,7 @@ The build configuration excludes repository secrets, `.env`, `local-certs/`, tes
 
 ## Installer strategy
 
-The preferred future artifact is a signed `LingaaSys360Agent-0.1.0-x64.msi` built on Windows. The MSI should:
+The preferred future artifact is a signed `LingaaSys360Agent-0.1.0-x64.msi` built on Windows. The MSI must:
 
 - require administrator elevation
 - install binaries under `%ProgramFiles%\LingaaSys360\Agent\`

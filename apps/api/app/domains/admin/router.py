@@ -8,7 +8,13 @@ from sqlalchemy.orm import Session
 from app.core.audit import record_audit
 from app.core.database import get_db
 from app.core.security import hash_password, password_policy_errors
-from app.domains.admin.schemas import PasswordReset, RoleWrite, UserCreate, UserUpdate
+from app.domains.admin.schemas import (
+    PasswordReset,
+    RoleWrite,
+    UserCreate,
+    UserDepartmentAccess,
+    UserUpdate,
+)
 from app.domains.auth.dependencies import request_ip, require_permissions
 from app.domains.auth.recovery import reset_user_two_factor
 from app.domains.auth.service import (
@@ -18,15 +24,18 @@ from app.domains.auth.service import (
     user_permissions,
     utc_aware,
 )
+from app.domains.auth.state import invalidate_security, lock_user
 from app.models.entities import (
     AuditLog,
     AuthSession,
+    Department,
     PendingAuthentication,
     Permission,
     RecoveryCode,
     Role,
     TotpEnrollment,
     User,
+    UserDepartmentAssignment,
 )
 
 router = APIRouter(prefix="/admin", tags=["administration"])
@@ -103,7 +112,7 @@ def ensure_default_roles(db: Session) -> None:
 
 
 def require_user(db: Session, user_id: uuid.UUID) -> User:
-    user = db.get(User, user_id)
+    user = lock_user(db, user_id)
     if not user or user.deleted_at:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "User not found")
     return user
@@ -117,6 +126,16 @@ def require_managed_user(db: Session, user_id: uuid.UUID) -> User:
             "Super Admin accounts are managed through protected account security flows",
         )
     return user
+
+
+def require_root_audit_scope(user: User) -> None:
+    # Audit records lack an immutable event-time department key. Filtering by
+    # the actor or a target's current department would expose other scopes.
+    if not user.is_super_admin:
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            {"code": "audit_scope_unavailable", "message": "Scoped audit access is not available"},
+        )
 
 
 def user_summary(db: Session, item: User) -> dict:
@@ -275,14 +294,18 @@ def create_user(
     actor: User = Depends(require_permissions("users:create", "users:administer")),
 ):
     username = payload.username.lower()
-    email = str(payload.email).lower()
-    if db.scalar(
-        select(User).where(
-            (func.lower(User.username) == username) | (func.lower(User.email) == email)
-        )
-    ):
+    email = str(payload.email).lower() if payload.email else None
+    duplicate = func.lower(User.username) == username
+    if email:
+        duplicate = duplicate | (func.lower(User.email) == email)
+    if db.scalar(select(User).where(duplicate)):
         raise HTTPException(status.HTTP_409_CONFLICT, "Username or email already exists")
-    errors = password_policy_errors(payload.temporary_password, username=username, email=email)
+    errors = password_policy_errors(
+        payload.temporary_password,
+        username=username,
+        email=email or "",
+        display_name=payload.display_name,
+    )
     if errors:
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -320,6 +343,79 @@ def create_user(
     db.commit()
     db.refresh(user)
     return {"data": user_payload(user)}
+
+
+@router.get("/users/{user_id}/departments")
+def user_departments(
+    user_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    actor: User = Depends(require_permissions("users:administer")),
+):
+    if not actor.is_super_admin:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Only Super Admin can manage department access")
+    require_managed_user(db, user_id)
+    ids = db.scalars(
+        select(UserDepartmentAssignment.department_id)
+        .where(UserDepartmentAssignment.user_id == user_id)
+        .order_by(UserDepartmentAssignment.department_id)
+    ).all()
+    return {"data": {"department_ids": ids}}
+
+
+@router.put("/users/{user_id}/departments")
+def set_user_departments(
+    user_id: uuid.UUID,
+    payload: UserDepartmentAccess,
+    request: Request,
+    db: Session = Depends(get_db),
+    actor: User = Depends(require_permissions("users:administer")),
+):
+    if not actor.is_super_admin:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Only Super Admin can manage department access")
+    target = require_managed_user(db, user_id)
+    if target.is_super_admin:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Root account scope cannot be changed")
+    requested = set(payload.department_ids)
+    valid = set(
+        db.scalars(
+            select(Department.id).where(Department.id.in_(requested), Department.status == "active")
+        ).all()
+    )
+    if valid != requested:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            {"code": "department_invalid", "message": "Choose existing active departments"},
+        )
+    existing = {
+        row.department_id: row
+        for row in db.scalars(
+            select(UserDepartmentAssignment).where(UserDepartmentAssignment.user_id == target.id)
+        ).all()
+    }
+    for department_id, row in existing.items():
+        if department_id not in requested:
+            db.delete(row)
+    for department_id in requested - existing.keys():
+        db.add(
+            UserDepartmentAssignment(
+                user_id=target.id,
+                department_id=department_id,
+                assigned_by_user_id=actor.id,
+            )
+        )
+    if requested != set(existing):
+        invalidate_security(db, target)
+        record_audit(
+            db,
+            action="user.department_access_changed",
+            actor=actor,
+            target_type="user",
+            target_id=str(target.id),
+            source_ip=request_ip(request),
+            metadata={"department_ids": sorted(str(item) for item in requested)},
+        )
+        db.commit()
+    return {"data": {"department_ids": sorted(requested)}}
 
 
 @router.patch("/users/{user_id}")
@@ -382,6 +478,12 @@ def update_user(
             .where(AuthSession.user_id == target.id, AuthSession.revoked_at.is_(None))
             .values(revoked_at=datetime.now(UTC))
         )
+    if (
+        set(values)
+        & {"is_active", "two_factor_required", "password_never_expires", "email", "role_ids"}
+        or "role_ids" in payload.model_fields_set
+    ):
+        invalidate_security(db, target)
     record_audit(
         db,
         action="user.updated",
@@ -406,7 +508,10 @@ def reset_password(
 ):
     target = require_managed_user(db, user_id)
     errors = password_policy_errors(
-        payload.temporary_password, username=target.username, email=target.email or ""
+        payload.temporary_password,
+        username=target.username,
+        email=target.email or "",
+        display_name=target.display_name,
     )
     if errors:
         raise HTTPException(
@@ -429,6 +534,7 @@ def reset_password(
         .where(AuthSession.user_id == target.id, AuthSession.revoked_at.is_(None))
         .values(revoked_at=datetime.now(UTC))
     )
+    invalidate_security(db, target)
     record_audit(
         db,
         action="user.password_reset",
@@ -481,6 +587,7 @@ def force_password_change(
         .where(AuthSession.user_id == target.id, AuthSession.revoked_at.is_(None))
         .values(revoked_at=datetime.now(UTC))
     )
+    invalidate_security(db, target)
     record_audit(
         db,
         action="user.password_change_forced",
@@ -507,7 +614,6 @@ def disable_two_factor(
         enrollment.pending_secret_ciphertext = None
     db.query(RecoveryCode).filter(RecoveryCode.user_id == target.id).delete()
     target.two_factor_method = None
-    target.two_factor_required = False
     db.execute(
         update(PendingAuthentication)
         .where(
@@ -520,6 +626,7 @@ def disable_two_factor(
         .where(AuthSession.user_id == target.id, AuthSession.revoked_at.is_(None))
         .values(revoked_at=datetime.now(UTC))
     )
+    invalidate_security(db, target)
     record_audit(
         db,
         action="user.two_factor_disabled",
@@ -593,8 +700,9 @@ def delete_user(
 def user_activity(
     user_id: uuid.UUID,
     db: Session = Depends(get_db),
-    _: User = Depends(require_permissions("audit_logs:view")),
+    viewer: User = Depends(require_permissions("audit_logs:view")),
 ):
+    require_root_audit_scope(viewer)
     target = require_managed_user(db, user_id)
     sessions = db.scalars(
         select(AuthSession)
@@ -674,18 +782,27 @@ def list_audit(
     action: str | None = None,
     limit: int = 100,
     db: Session = Depends(get_db),
-    _: User = Depends(require_permissions("audit_logs:view")),
+    viewer: User = Depends(require_permissions("audit_logs:view")),
 ):
+    require_root_audit_scope(viewer)
     statement = (
         select(AuditLog).order_by(AuditLog.occurred_at.desc()).limit(min(max(limit, 1), 500))
     )
     if action:
         statement = statement.where(AuditLog.action == action)
+    events = db.scalars(statement).all()
+    actor_ids = {item.actor_user_id for item in events if item.actor_user_id}
+    actor_names = (
+        dict(db.execute(select(User.id, User.username).where(User.id.in_(actor_ids))).all())
+        if actor_ids
+        else {}
+    )
     return {
         "data": [
             {
                 "id": item.id,
                 "actor_user_id": item.actor_user_id,
+                "actor_username": actor_names.get(item.actor_user_id),
                 "action": item.action,
                 "target_type": item.target_type,
                 "target_id": item.target_id,
@@ -693,6 +810,6 @@ def list_audit(
                 "source_ip": item.source_ip,
                 "metadata": item.metadata_json,
             }
-            for item in db.scalars(statement).all()
+            for item in events
         ]
     }

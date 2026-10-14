@@ -1,46 +1,90 @@
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.core.config import get_settings
 from app.core.database import get_db
 from app.core.security import hash_token
-from app.domains.auth.service import session_expiry_for, user_permissions, utc_aware
+from app.domains.auth.service import (
+    session_satisfies_policy,
+    session_timeout_minutes,
+    user_permissions,
+    utc_aware,
+)
+from app.domains.auth.state import lock_user
 from app.models.entities import AuthSession, User
 
 bearer = HTTPBearer(auto_error=False)
 
 
 def get_current_session(
+    request: Request,
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer),
     db: Session = Depends(get_db),
 ) -> tuple[User, AuthSession]:
-    if not credentials or credentials.scheme.lower() != "bearer":
+    token = (
+        credentials.credentials
+        if credentials and credentials.scheme.lower() == "bearer"
+        else request.cookies.get("lingaasys_session")
+    )
+    if not token:
         raise HTTPException(
             status.HTTP_401_UNAUTHORIZED,
             {"code": "not_authenticated", "message": "Authentication required"},
         )
-    session = db.scalar(
-        select(AuthSession).where(AuthSession.token_hash == hash_token(credentials.credentials))
-    )
+    if not credentials and request.method not in {"GET", "HEAD", "OPTIONS"}:
+        if (
+            request.headers.get("origin") not in get_settings().allowed_origins
+            or request.headers.get("x-lingaasys-request") != "browser"
+        ):
+            raise HTTPException(
+                403, {"code": "csrf_rejected", "message": "Request origin could not be verified."}
+            )
+    session = db.scalar(select(AuthSession).where(AuthSession.token_hash == hash_token(token)))
     now = datetime.now(UTC)
-    if not session or session.revoked_at or utc_aware(session.expires_at) <= now:
+    if (
+        not session
+        or session.revoked_at
+        or min(
+            utc_aware(session.expires_at),
+            utc_aware(session.last_activity_at) + timedelta(minutes=session_timeout_minutes(db)),
+        )
+        <= now
+    ):
         raise HTTPException(
             status.HTTP_401_UNAUTHORIZED,
             {"code": "session_invalid", "message": "Session is invalid or expired"},
         )
-    user = db.get(User, session.user_id)
+    user = lock_user(db, session.user_id)
+    session = db.scalar(
+        select(AuthSession)
+        .where(AuthSession.id == session.id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+    now = datetime.now(UTC)
     if not user or not user.is_active or user.deleted_at:
         raise HTTPException(
             status.HTTP_401_UNAUTHORIZED,
             {"code": "account_inactive", "message": "Account is unavailable"},
         )
-    session.last_activity_at = now
-    session.expires_at = session_expiry_for(db)
-    db.commit()
+    if (
+        session.revoked_at
+        or min(
+            utc_aware(session.expires_at),
+            utc_aware(session.last_activity_at) + timedelta(minutes=session_timeout_minutes(db)),
+        )
+        <= now
+        or session.verification_attempt_count >= 5
+        or not session_satisfies_policy(db, user, session)
+    ):
+        raise HTTPException(
+            401, {"code": "session_invalid", "message": "Account security changed. Sign in again."}
+        )
     return user, session
 
 

@@ -1,12 +1,22 @@
 from __future__ import annotations
 
 import json
+import ssl
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from typing import Any, Protocol
 
+from .config import validate_server_url
+
 USER_AGENT_PREFIX = "LingaaSys360-Agent"
+
+
+class _RejectRedirects(urllib.request.HTTPRedirectHandler):
+    """Never forward a device credential or enrollment token to a Location URL."""
+
+    def redirect_request(self, request, response, code, message, headers, new_url):
+        return None
 
 
 class TransportError(RuntimeError):
@@ -36,10 +46,25 @@ class AgentTransport(Protocol):
 
 
 class UrlLibTransport:
-    def __init__(self, *, base_url: str, agent_version: str, timeout_seconds: float = 10.0):
+    def __init__(
+        self,
+        *,
+        base_url: str,
+        agent_version: str,
+        timeout_seconds: float = 10.0,
+        allow_loopback_http: bool = False,
+    ):
+        validate_server_url(base_url, allow_loopback_http=allow_loopback_http)
+        if not 0 < timeout_seconds <= 120:
+            raise ValueError("Agent request timeout must be between 0 and 120 seconds")
         self.base_url = base_url.rstrip("/")
         self.agent_version = agent_version
         self.timeout_seconds = timeout_seconds
+        # create_default_context verifies the server certificate and hostname.
+        self._opener = urllib.request.build_opener(
+            _RejectRedirects(),
+            urllib.request.HTTPSHandler(context=ssl.create_default_context()),
+        )
 
     def post_json(
         self,
@@ -63,25 +88,50 @@ class UrlLibTransport:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout_seconds) as response:
+            with self._opener.open(request, timeout=self.timeout_seconds) as response:
                 return HttpResponse(response.status, self._read_json(response.read()))
         except urllib.error.HTTPError as exc:
-            payload = self._read_json(exc.read())
+            if 300 <= exc.code <= 399:
+                raise TransportError(
+                    "Agent endpoint redirected the request", retryable=False
+                ) from None
             if exc.code in {401, 403}:
-                raise AuthenticationRejected("Agent credential rejected") from exc
+                raise AuthenticationRejected("Agent credential rejected") from None
             if exc.code == 404:
-                raise TransportError("Agent endpoint or device was not found", retryable=False) from exc
+                raise TransportError(
+                    "Agent endpoint or device was not found", retryable=False
+                ) from None
             if 500 <= exc.code <= 599:
-                raise TransportError("Server temporary failure", retryable=True) from exc
-            raise TransportError("Agent protocol request failed", retryable=False) from exc
-        except (TimeoutError, OSError, urllib.error.URLError) as exc:
-            raise TransportError("Server unavailable; retrying", retryable=True) from exc
+                raise TransportError(
+                    "Server temporary failure", retryable=True
+                ) from None
+            raise TransportError(
+                "Agent protocol request failed", retryable=False
+            ) from None
+        except urllib.error.URLError as exc:
+            if isinstance(exc.reason, ssl.SSLError):
+                raise TransportError(
+                    "TLS verification failed", retryable=False
+                ) from None
+            raise TransportError(
+                "Server unavailable; retrying", retryable=True
+            ) from None
+        except ssl.SSLError:
+            raise TransportError("TLS verification failed", retryable=False) from None
+        except (TimeoutError, OSError):
+            raise TransportError(
+                "Server unavailable; retrying", retryable=True
+            ) from None
 
     def _read_json(self, data: bytes) -> dict[str, Any]:
         try:
             decoded = json.loads(data.decode("utf-8") or "{}")
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise TransportError("Invalid JSON response from server", retryable=False) from exc
+            raise TransportError(
+                "Invalid JSON response from server", retryable=False
+            ) from exc
         if not isinstance(decoded, dict):
-            raise TransportError("Invalid protocol response from server", retryable=False)
+            raise TransportError(
+                "Invalid protocol response from server", retryable=False
+            )
         return decoded

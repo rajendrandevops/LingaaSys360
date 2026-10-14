@@ -1,3 +1,5 @@
+import { challengeExpired } from '../authentication';
+
 export type ApiDepartment = {
   id: string;
   name: string;
@@ -8,20 +10,47 @@ export type ApiDepartment = {
   employee_count: number;
 };
 
+export type ApiEmployee = {
+  id: string;
+  employee_code: string;
+  display_name: string | null;
+  ec_number: string | null;
+  category: string;
+  department_id: string;
+  department_name: string;
+  status: string;
+  device_ids: string[];
+  device_hostnames: string[];
+};
+
 export type ApiDevice = {
   id: string;
   device_uid: string;
   hostname: string;
   ip_address: string | null;
+  observed_source_ip?: string | null;
+  local_ip_addresses?: string[];
+  inventory_updated_at?: string | null;
+  inventory_status?: 'current' | 'partial' | 'error' | 'unknown';
+  agent_health?: 'healthy' | 'degraded' | 'error' | 'unknown';
+  service_status?: 'running' | 'degraded' | 'error' | 'unknown';
+  policy_sync_status?: 'not_supported' | 'current' | 'stale' | 'error';
+  queue_depth?: number | null;
+  diagnostic_codes?: string[];
   operating_system: string | null;
+  os_version: string | null;
+  architecture: string | null;
+  hardware_details: null;
   agent_version: string | null;
-  enrollment_status: 'unassigned' | 'assigned';
-  connection_status: 'online' | 'offline' | 'idle';
+  enrollment_status: 'unassigned' | 'assigned' | 'needs_attention';
+  connection_status: 'online' | 'offline' | 'stale' | 'never_connected';
   first_seen_at: string;
   last_seen_at: string | null;
   employee_id: string | null;
   employee_code: string | null;
   employee_name: string | null;
+  employee_ec_number: string | null;
+  employee_category: string | null;
   department_id: string | null;
 };
 
@@ -187,6 +216,7 @@ export type UserActivity = {
 export type AuditRecord = {
   id: string;
   actor_user_id: string | null;
+  actor_username: string | null;
   action: string;
   target_type: string | null;
   target_id: string | null;
@@ -240,7 +270,9 @@ export type EmployeeDetailDevice = {
 export type EmployeeDetail = {
   id: string;
   employee_code: string;
-  display_name: string;
+  display_name: string | null;
+  ec_number: string | null;
+  category: string;
   department_id: string | null;
   department_name: string | null;
   department_status: string | null;
@@ -255,18 +287,20 @@ export type EmployeeDetail = {
   devices: EmployeeDetailDevice[];
 };
 
+export type { EmployeeActivity } from '../activity-timeline';
+
 type Envelope<T> = { data: T };
 type ErrorEnvelope = {
   error?: { code?: string; message?: string; details?: unknown };
 };
 
-const API_ROOT =
-  import.meta.env.VITE_API_BASE_URL ?? 'http://127.0.0.1:8000/api/v1';
-let accessToken: string | null = null;
+const API_ROOT = import.meta.env.VITE_API_BASE_URL ?? '/api/v1';
+let authGeneration = 0;
 let pendingToken: string | null = null;
 let pendingState: AuthState | null = null;
 let pendingMethod: AuthResult['method'] = null;
-let sessionTimeoutMs = 15 * 60 * 1000;
+let pendingExpiresAt = 0;
+let restoredSession = false;
 
 type AuthExpiredReason = 'api_401' | 'inactivity' | 'manual';
 type AuthExpiredListener = (event: {
@@ -288,22 +322,26 @@ export class ApiError extends Error {
 }
 
 export function hasAccessToken() {
-  return Boolean(accessToken);
+  return restoredSession;
 }
 
 export function pendingAuthentication() {
-  return { token: pendingToken, state: pendingState, method: pendingMethod };
+  if (challengeExpired(pendingExpiresAt)) clearAccessToken();
+  return {
+    token: pendingToken,
+    state: pendingState,
+    method: pendingMethod,
+    expiresAt: pendingExpiresAt,
+  };
 }
 
 export function clearAccessToken() {
-  accessToken = null;
+  authGeneration += 1;
+  restoredSession = false;
   pendingToken = null;
   pendingState = null;
   pendingMethod = null;
-}
-
-export function getSessionTimeoutMs() {
-  return sessionTimeoutMs;
+  pendingExpiresAt = 0;
 }
 
 export function addAuthExpiredListener(listener: AuthExpiredListener) {
@@ -317,7 +355,7 @@ function emitAuthExpired(reason: AuthExpiredReason, message: string) {
 
 export function assetUrl(path: string | null) {
   if (!path) return null;
-  return new URL(path, API_ROOT).toString();
+  return new URL(path, new URL(API_ROOT, window.location.origin)).toString();
 }
 
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
@@ -325,13 +363,18 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   if (init.body && !(init.body instanceof FormData)) {
     headers.set('Content-Type', 'application/json');
   }
-  if (accessToken) headers.set('Authorization', `Bearer ${accessToken}`);
+  headers.set('X-LingaaSys-Request', 'browser');
+  const generation = authGeneration;
   let response: Response;
   try {
-    response = await fetch(`${API_ROOT}${path}`, { ...init, headers });
-  } catch (requestError) {
-    if (import.meta.env.DEV)
-      console.warn('LingaaSys360 API request failed', requestError);
+    response = await fetch(`${API_ROOT}${path}`, {
+      ...init,
+      headers,
+      credentials: 'include',
+      cache: 'no-store',
+    });
+  } catch {
+    if (import.meta.env.DEV) console.warn('LingaaSys360 API request failed');
     throw new ApiError(
       'Service temporarily unavailable. Please try again shortly.',
       0,
@@ -343,7 +386,16 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     Envelope<T> | ErrorEnvelope;
   if (!response.ok) {
     const error = (body as ErrorEnvelope).error;
-    if (response.status === 401 && accessToken) {
+    if (
+      path.startsWith('/auth/challenge/') &&
+      ['challenge_invalid', 'challenge_locked'].includes(error?.code ?? '')
+    )
+      clearAccessToken();
+    if (
+      response.status === 401 &&
+      hasAccessToken() &&
+      generation === authGeneration
+    ) {
       clearAccessToken();
       emitAuthExpired(
         'api_401',
@@ -362,17 +414,21 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
 
 function acceptAuth(result: AuthResult) {
   if (result.authentication_state === 'authenticated' && result.access_token) {
-    accessToken = result.access_token;
-    sessionTimeoutMs = Math.max(5, result.expires_in_seconds / 60) * 60 * 1000;
+    authGeneration += 1;
+    restoredSession = true;
+    if (typeof window !== 'undefined')
+      window.sessionStorage.removeItem('lingaasys-signed-out');
     pendingToken = null;
     pendingState = null;
     pendingMethod = null;
+    pendingExpiresAt = 0;
   } else {
-    accessToken = null;
-    sessionTimeoutMs = Math.max(5, result.expires_in_seconds / 60) * 60 * 1000;
+    authGeneration += 1;
+    restoredSession = false;
     pendingToken = result.pending_token;
     pendingState = result.authentication_state;
     pendingMethod = result.method;
+    pendingExpiresAt = Date.now() + result.expires_in_seconds * 1000;
   }
   return result;
 }
@@ -396,7 +452,7 @@ export const api = {
       body: JSON.stringify(payload),
     }).then(acceptAuth),
   verifyChallenge: (code: string) => {
-    if (!pendingToken)
+    if (!pendingAuthentication().token)
       throw new ApiError(
         'Sign in again to continue.',
         401,
@@ -408,7 +464,7 @@ export const api = {
     }).then(acceptAuth);
   },
   resendChallenge: () => {
-    if (!pendingToken)
+    if (!pendingAuthentication().token)
       throw new ApiError(
         'Sign in again to continue.',
         401,
@@ -423,7 +479,7 @@ export const api = {
     );
   },
   pendingPasswordChange: (newPassword: string, confirmPassword: string) => {
-    if (!pendingToken)
+    if (!pendingAuthentication().token)
       throw new ApiError(
         'Sign in again to continue.',
         401,
@@ -438,8 +494,8 @@ export const api = {
       }),
     }).then(acceptAuth);
   },
-  startChallengeTotp: () => {
-    if (!pendingToken)
+  startChallengeTotp: (restart = false) => {
+    if (!pendingAuthentication().token)
       throw new ApiError(
         'Sign in again to continue.',
         401,
@@ -447,11 +503,27 @@ export const api = {
       );
     return request<TotpStart>('/auth/challenge/totp/start', {
       method: 'POST',
-      body: JSON.stringify({ pending_token: pendingToken }),
+      body: JSON.stringify({ pending_token: pendingToken, restart }),
     });
   },
+  cancelChallengeTotp: async () => {
+    if (!pendingAuthentication().token)
+      throw new ApiError(
+        'Sign in again to continue.',
+        401,
+        'challenge_missing',
+      );
+    try {
+      await request('/auth/challenge/totp/cancel', {
+        method: 'POST',
+        body: JSON.stringify({ pending_token: pendingToken }),
+      });
+    } finally {
+      clearAccessToken();
+    }
+  },
   verifyChallengeTotp: (code: string) => {
-    if (!pendingToken)
+    if (!pendingAuthentication().token)
       throw new ApiError(
         'Sign in again to continue.',
         401,
@@ -462,17 +534,49 @@ export const api = {
       body: JSON.stringify({ pending_token: pendingToken, code }),
     }).then(acceptAuth);
   },
-  me: () => request<AdminUser>('/auth/me'),
+  me: async () => {
+    if (
+      typeof window !== 'undefined' &&
+      window.sessionStorage.getItem('lingaasys-signed-out') === 'true'
+    )
+      throw new ApiError('Signed out. Sign in again.', 401, 'signed_out');
+    const generation = authGeneration;
+    const user = await request<AdminUser>('/auth/me');
+    if (generation !== authGeneration)
+      throw new ApiError(
+        'Session changed. Sign in again.',
+        401,
+        'session_changed',
+      );
+    restoredSession = true;
+    return user;
+  },
+  session: () =>
+    request<{ timeout_seconds: number; remaining_seconds: number }>(
+      '/auth/session',
+    ),
+  activity: () =>
+    request<{ timeout_seconds: number; remaining_seconds: number }>(
+      '/auth/activity',
+      { method: 'POST' },
+    ),
   logout: async () => {
     try {
-      if (accessToken) await request<void>('/auth/logout', { method: 'POST' });
+      if (hasAccessToken())
+        await request<void>('/auth/logout', { method: 'POST' });
     } finally {
+      if (typeof window !== 'undefined') {
+        window.sessionStorage.setItem('lingaasys-signed-out', 'true');
+        window.dispatchEvent(
+          new CustomEvent('lingaasys-session-change', { detail: 'logout' }),
+        );
+      }
       clearAccessToken();
     }
   },
   recordSessionTimeout: async () => {
     try {
-      if (accessToken) {
+      if (hasAccessToken()) {
         await request<void>('/auth/session-timeout', { method: 'POST' });
       }
     } finally {
@@ -562,6 +666,12 @@ export const api = {
         session_timeout_minutes,
         password_expiry_days,
       }),
+    }).then((saved) => {
+      if (typeof window !== 'undefined')
+        window.dispatchEvent(
+          new CustomEvent('lingaasys-session-change', { detail: 'policy' }),
+        );
+      return saved;
     }),
   privacy: () => request<Record<string, boolean | number>>('/settings/privacy'),
   savePrivacy: (payload: Record<string, boolean | number>) =>
@@ -570,6 +680,41 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   departments: () => request<ApiDepartment[]>('/departments'),
+  employees: () => request<ApiEmployee[]>('/employees'),
+  createEmployee: (
+    payload: Pick<
+      ApiEmployee,
+      'employee_code' | 'display_name' | 'category' | 'department_id'
+    >,
+  ) =>
+    request<ApiEmployee>('/employees', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateEmployee: (
+    employeeId: string,
+    payload: Partial<
+      Pick<
+        ApiEmployee,
+        | 'employee_code'
+        | 'display_name'
+        | 'ec_number'
+        | 'category'
+        | 'department_id'
+        | 'status'
+      >
+    >,
+  ) =>
+    request<ApiEmployee>(`/employees/id/${encodeURIComponent(employeeId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+  employeeCategories: () => request<string[]>('/employee-categories'),
+  updateEmployeeCategories: (values: string[]) =>
+    request<string[]>('/employee-categories', {
+      method: 'PUT',
+      body: JSON.stringify({ values }),
+    }),
   createDepartment: (payload: Omit<ApiDepartment, 'id' | 'employee_count'>) =>
     request<ApiDepartment>('/departments', {
       method: 'POST',
@@ -585,16 +730,27 @@ export const api = {
     }),
   deleteDepartment: (id: string) =>
     request<void>(`/departments/${id}`, { method: 'DELETE' }),
-  devices: () => request<ApiDevice[]>('/devices'),
+  devices: (filters?: {
+    employeeId?: string | null;
+    departmentId?: string | null;
+    q?: string | null;
+  }) => {
+    const query = new URLSearchParams();
+    if (filters?.employeeId) query.set('employee_id', filters.employeeId);
+    if (filters?.departmentId) query.set('department_id', filters.departmentId);
+    if (filters?.q) query.set('q', filters.q);
+    return request<ApiDevice[]>(
+      `/devices${query.size ? `?${query.toString()}` : ''}`,
+    );
+  },
   createAgentEnrollment: () =>
     request<AgentEnrollmentToken>('/agent-enrollments', { method: 'POST' }),
   agentArtifacts: () => request<AgentArtifact[]>('/agent-artifacts'),
   downloadAgentArtifact: async (id: string) => {
     const headers = new Headers();
-    if (accessToken) headers.set('Authorization', `Bearer ${accessToken}`);
     const response = await fetch(
       `${API_ROOT}/agent-artifacts/${encodeURIComponent(id)}/download`,
-      { headers },
+      { headers, credentials: 'include', cache: 'no-store' },
     );
     if (!response.ok) {
       throw new ApiError(
@@ -613,11 +769,7 @@ export const api = {
   },
   assignDevice: (
     id: string,
-    payload: {
-      employee_code: string;
-      display_name: string;
-      department_id: string;
-    },
+    payload: { employee_id: string },
     update = false,
   ) =>
     request<ApiDevice>(`/devices/${id}/assignment`, {
@@ -678,6 +830,13 @@ export const api = {
   deletePolicy: (id: string) =>
     request<void>(`/policies/${id}`, { method: 'DELETE' }),
   adminUsers: () => request<AdminUser[]>('/admin/users'),
+  adminUserDepartments: (id: string) =>
+    request<{ department_ids: string[] }>(`/admin/users/${id}/departments`),
+  setAdminUserDepartments: (id: string, departmentIds: string[]) =>
+    request<{ department_ids: string[] }>(`/admin/users/${id}/departments`, {
+      method: 'PUT',
+      body: JSON.stringify({ department_ids: departmentIds }),
+    }),
   adminRoles: () => request<AdminRole[]>('/admin/roles'),
   createAdminUser: (payload: Record<string, unknown>) =>
     request<AdminUser>('/admin/users', {
@@ -712,6 +871,8 @@ export const api = {
       managed_devices: number;
       online_devices: number;
       offline_devices: number;
+      stale_devices: number;
+      never_connected_devices: number;
       open_alerts: number;
       usage_observations: number;
       telemetry_available: boolean;
@@ -725,6 +886,10 @@ export const api = {
   employeeDevicesById: (employeeId: string) =>
     request<EmployeeDetailDevice[]>(
       `/employees/id/${encodeURIComponent(employeeId)}/devices`,
+    ),
+  employeeActivity: (employeeId: string, date: string) =>
+    request<import('../activity-timeline').EmployeeActivity>(
+      `/monitoring/employees/${encodeURIComponent(employeeId)}/activity?date=${encodeURIComponent(date)}`,
     ),
 };
 

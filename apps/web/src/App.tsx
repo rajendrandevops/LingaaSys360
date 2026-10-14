@@ -2,6 +2,18 @@ import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import AuthPreview from './components/AuthPreview';
 import GlobalSearch from './components/GlobalSearch';
 import Skeleton from './components/Skeleton';
+import { canPerform } from './lib/settings';
+import { bindAccountMenuDismissal } from './lib/account-menu';
+import {
+  canonicalDepartmentHash,
+  canRestoreAuthorizedRoute,
+  clearReturnRoute,
+  employeeRoute,
+  primaryNavPage,
+  rememberRoute,
+  restoredRoute,
+} from './lib/routes';
+import { watchSession } from './lib/session';
 
 const Dashboard = lazy(() => import('./components/Dashboard'));
 const Departments = lazy(() => import('./components/Departments'));
@@ -25,8 +37,7 @@ import {
   addAuthExpiredListener,
   apiErrorMessage,
   assetUrl,
-  getSessionTimeoutMs,
-  hasAccessToken,
+  clearAccessToken,
   type AdminUser,
 } from './lib/api/client';
 import { navigation, pages, type PageId } from './navigation';
@@ -54,6 +65,7 @@ const pagePermissions: Partial<Record<PageId, string>> = {
  * `usb_events:*` catalog keys, which are retained for future policy work. */
 const superAdminOnlyPages: ReadonlySet<PageId> = new Set<PageId>([
   'usb-events',
+  'audit-logs',
 ]);
 function canViewPage(page: PageId, user: AdminUser | null) {
   if (!user) return false;
@@ -67,24 +79,22 @@ function canViewPage(page: PageId, user: AdminUser | null) {
     user.is_super_admin || !permission || user.permissions.includes(permission)
   );
 }
+function canRestoreRoute(hash: string, user: AdminUser) {
+  return canRestoreAuthorizedRoute(hash, user, (requested) =>
+    Object.hasOwn(pages, requested)
+      ? canViewPage(requested as PageId, user)
+      : false,
+  );
+}
 function routeFromHash(): PageId {
-  const requested = window.location.hash.replace(/^#\/?/, '').split('?')[0];
-  if (requested.split('/')[0] === 'employees') return 'employees';
+  const requested = primaryNavPage(window.location.hash);
   return Object.hasOwn(pages, requested) ? (requested as PageId) : 'dashboard';
 }
 function employeeIdFromHash(): string | null {
-  const route = window.location.hash.replace(/^#\/?/, '').split('?')[0];
-  const segments = route.split('/');
-  if (segments[0] !== 'employees' || segments.length < 2) return null;
-  const candidate = segments[1];
-  return candidate ? decodeURIComponent(candidate) : null;
+  return employeeRoute(window.location.hash).id;
 }
 function employeeTabFromHash(): string | undefined {
-  const route = window.location.hash.replace(/^#\/?/, '').split('?')[0];
-  const segments = route.split('/');
-  return segments[0] === 'employees' && segments.length > 2
-    ? decodeURIComponent(segments[2])
-    : undefined;
+  return employeeRoute(window.location.hash).tab;
 }
 function authFromHash(): 'login' | 'verify' | null {
   const route = window.location.hash.replace(/^#\/?/, '').split('?')[0];
@@ -113,11 +123,13 @@ export default function App() {
   const [organizationName, setOrganizationName] = useState('LingaaSys360');
   const [serviceState, setServiceState] = useState<
     'auth' | 'loading' | 'online' | 'error'
-  >('auth');
+  >('loading');
   const [serviceMessage, setServiceMessage] = useState('');
   const [integrationRevision, setIntegrationRevision] = useState(0);
   const headingRef = useRef<HTMLHeadingElement>(null);
   const menuRef = useRef<HTMLButtonElement>(null);
+  const accountRef = useRef<HTMLDivElement>(null);
+  const accountTriggerRef = useRef<HTMLButtonElement>(null);
   const sidebarRef = useRef<HTMLElement>(null);
   const collapseTimer = useRef<number | null>(null);
   const pointerInsideSidebar = useRef(false);
@@ -151,6 +163,10 @@ export default function App() {
   }, []);
   useEffect(() => {
     const onHash = () => {
+      const canonical = canonicalDepartmentHash(window.location.hash);
+      if (canonical !== window.location.hash) {
+        window.history.replaceState(window.history.state, '', canonical);
+      }
       hasNavigated.current = true;
       setPage(routeFromHash());
       setAuth(authFromHash());
@@ -158,25 +174,41 @@ export default function App() {
       setActiveEmployeeId(employeeIdFromHash());
       setActiveEmployeeTab(employeeTabFromHash());
       setMobileOpen(false);
+      setAccountMenuOpen(false);
     };
+    if (canonicalDepartmentHash(window.location.hash) !== window.location.hash)
+      onHash();
     window.addEventListener('hashchange', onHash);
     return () => window.removeEventListener('hashchange', onHash);
   }, []);
   useEffect(() => {
-    if (hasNavigated.current && !auth) headingRef.current?.focus();
+    // EmployeeDetail focuses its heading after the lazy route has mounted.
+    if (hasNavigated.current && !auth && !activeEmployeeId)
+      headingRef.current?.focus();
   }, [page, activeEmployeeId, auth]);
   useEffect(() => {
-    if (auth) return;
-    if (!hasAccessToken()) {
-      redirectToLogin('Sign in required');
-      return;
-    }
+    if (auth === 'verify') return;
     let current = true;
+    if (auth === 'login') {
+      api
+        .me()
+        .then((profile) => {
+          if (current)
+            window.location.hash = restoredRoute((route) =>
+              canRestoreRoute(route, profile),
+            );
+        })
+        .catch(() => undefined);
+      return () => {
+        current = false;
+      };
+    }
     setServiceState('loading');
     setServiceMessage('Loading persisted records');
     api
       .me()
       .then(async (profile) => {
+        if (!current) return profile;
         await hydrateOperationalData(
           profile.permissions,
           profile.is_super_admin,
@@ -198,7 +230,13 @@ export default function App() {
           'status' in requestError &&
           (requestError as { status?: number }).status === 401
         ) {
-          redirectToLogin('Session expired. Sign in again.');
+          // A fresh browser has no session to expire. The API's 401 only
+          // establishes that this initial session restore did not succeed.
+          redirectToLogin(
+            (requestError as { code?: string }).code === 'signed_out'
+              ? 'Signed out'
+              : '',
+          );
           return;
         }
         clearOperationalData();
@@ -231,42 +269,31 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (!currentUser || !hasAccessToken() || auth) return;
-    let timeoutHandle = 0;
-    const resetTimer = () => {
-      window.clearTimeout(timeoutHandle);
-      timeoutHandle = window.setTimeout(() => {
-        void api.recordSessionTimeout();
-      }, getSessionTimeoutMs());
-    };
-    const activityEvents = [
-      'pointerdown',
-      'keydown',
-      'touchstart',
-      'focus',
-    ] as const;
-    for (const eventName of activityEvents) {
-      window.addEventListener(eventName, resetTimer, { passive: true });
-    }
-    resetTimer();
-    return () => {
-      window.clearTimeout(timeoutHandle);
-      for (const eventName of activityEvents) {
-        window.removeEventListener(eventName, resetTimer);
-      }
-    };
+    if (!currentUser || auth) return;
+    return watchSession((message) =>
+      redirectToLogin(message, message !== 'Signed out in another tab.'),
+    );
   }, [auth, currentUser]);
 
   useEffect(() => {
+    if (!accountMenuOpen) return;
+    const container = accountRef.current;
+    const trigger = accountTriggerRef.current;
+    if (!container || !trigger) return;
+    return bindAccountMenuDismissal(container, trigger, () =>
+      setAccountMenuOpen(false),
+    );
+  }, [accountMenuOpen]);
+  useEffect(() => {
     const onEscape = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && mobileOpen) {
+      if (event.key === 'Escape' && mobileOpen && !accountMenuOpen) {
         setMobileOpen(false);
         menuRef.current?.focus();
       }
     };
     window.addEventListener('keydown', onEscape);
     return () => window.removeEventListener('keydown', onEscape);
-  }, [mobileOpen]);
+  }, [mobileOpen, accountMenuOpen]);
   function openSidebar() {
     if (collapseTimer.current) window.clearTimeout(collapseTimer.current);
     setExpanded(true);
@@ -276,9 +303,14 @@ export default function App() {
     if (!pinned)
       collapseTimer.current = window.setTimeout(() => setExpanded(false), 300);
   }
-  function redirectToLogin(message = 'Sign in required') {
+  function redirectToLogin(message = 'Sign in required', preserveRoute = true) {
+    if (preserveRoute) rememberRoute(window.location.hash);
+    else clearReturnRoute();
+    clearAccessToken();
     clearOperationalData();
     setCurrentUser(null);
+    setAccountMenuOpen(false);
+    setMobileOpen(false);
     setServiceState('auth');
     setServiceMessage(message);
     setIntegrationRevision((value) => value + 1);
@@ -286,10 +318,17 @@ export default function App() {
   }
 
   async function signOut() {
+    clearReturnRoute();
+    setAccountMenuOpen(false);
+    setMobileOpen(false);
+    let message = 'Signed out';
     try {
       await api.logout();
+    } catch {
+      message =
+        'Signed out locally. Server revocation could not be confirmed; the session still expires under the inactivity policy.';
     } finally {
-      redirectToLogin('Signed out');
+      redirectToLogin(message, false);
     }
   }
   if (auth)
@@ -298,6 +337,8 @@ export default function App() {
         screen={auth}
         logo={logo}
         organizationName={organizationName}
+        sessionMessage={serviceMessage}
+        canRestoreRoute={canRestoreRoute}
       />
     );
   const detail = pages[page];
@@ -405,36 +446,42 @@ export default function App() {
               <p className="nav-group__label">{group.label}</p>
               {group.items
                 .filter((id) => canViewPage(id, currentUser))
-                .map((id) => (
-                  <a
-                    key={id}
-                    className={`nav-link${id === page ? ' nav-link--active' : ''}`}
-                    href={`#/${id}`}
-                    title={pages[id].label}
-                    aria-current={id === page ? 'page' : undefined}
-                    onClick={() => {
-                      setMobileOpen(false);
-                      if (!pinned) openSidebar();
-                    }}
-                  >
-                    <Icon name={pages[id].icon} size={19} />
-                    <span>{pages[id].label}</span>
-                    {id === page && (
-                      <span
-                        className="nav-link__indicator"
-                        aria-hidden="true"
-                      />
-                    )}
-                  </a>
-                ))}
+                .map((id) => {
+                  const active = id === page;
+                  const href = `#/${id}`;
+                  return (
+                    <a
+                      key={id}
+                      className={`nav-link${active ? ' nav-link--active' : ''}`}
+                      href={href}
+                      title={pages[id].label}
+                      aria-current={active ? 'page' : undefined}
+                      onClick={() => {
+                        setMobileOpen(false);
+                        if (!pinned) openSidebar();
+                      }}
+                    >
+                      <Icon name={pages[id].icon} size={19} />
+                      <span>{pages[id].label}</span>
+                      {active && (
+                        <span
+                          className="nav-link__indicator"
+                          aria-hidden="true"
+                        />
+                      )}
+                    </a>
+                  );
+                })}
             </div>
           ))}
         </nav>
-        <div className="sidebar-account">
+        <div className="sidebar-account" ref={accountRef}>
           <button
+            ref={accountTriggerRef}
             type="button"
             className="sidebar-account__trigger"
             aria-expanded={accountMenuOpen}
+            aria-controls="sidebar-account-actions"
             aria-label="Account menu"
             onClick={() => {
               openSidebar();
@@ -454,21 +501,13 @@ export default function App() {
             </span>
           </button>
           {accountMenuOpen && (
-            <nav className="sidebar-account__menu" aria-label="Account actions">
+            <nav
+              id="sidebar-account-actions"
+              className="sidebar-account__menu"
+              aria-label="Account actions"
+            >
               <a href="#/account" onClick={() => setAccountMenuOpen(false)}>
                 My Account
-              </a>
-              <a
-                href="#/account?section=password"
-                onClick={() => setAccountMenuOpen(false)}
-              >
-                Change Password
-              </a>
-              <a
-                href="#/settings?section=security"
-                onClick={() => setAccountMenuOpen(false)}
-              >
-                Security / 2FA
               </a>
               <button type="button" onClick={() => void signOut()}>
                 Sign Out
@@ -498,12 +537,6 @@ export default function App() {
             </div>
           </div>
           <div className="topbar__trailing">
-            <span
-              className={`service-status service-status--${serviceState}`}
-              title={serviceMessage}
-            >
-              {serviceMessage}
-            </span>
             {(currentUser?.is_super_admin ||
               currentUser?.permissions.includes('devices:view')) && (
               <GlobalSearch compact />
@@ -530,6 +563,13 @@ export default function App() {
               role="alert"
             >
               {serviceMessage}
+              <button
+                type="button"
+                className="ops-primary"
+                onClick={() => window.location.reload()}
+              >
+                Retry connection
+              </button>
             </div>
           )}
           {serviceState === 'online' &&
@@ -563,6 +603,7 @@ export default function App() {
                 <Departments
                   key={integrationRevision}
                   headingRef={headingRef}
+                  can={(permission) => canPerform(currentUser, permission)}
                 />
               ) : page === 'employees' && activeEmployeeId ? (
                 <EmployeeDetail
@@ -573,16 +614,39 @@ export default function App() {
                   initialTab={activeEmployeeTab}
                 />
               ) : page === 'employees' ? (
-                <Employees key={integrationRevision} headingRef={headingRef} />
+                <Employees
+                  key={integrationRevision}
+                  headingRef={headingRef}
+                  isSuperAdmin={currentUser.is_super_admin}
+                  can={(permission) =>
+                    permission === 'devices:edit'
+                      ? currentUser.is_super_admin
+                      : canPerform(currentUser, permission)
+                  }
+                />
               ) : page === 'devices' ? (
-                <Devices key={integrationRevision} headingRef={headingRef} />
+                <Devices
+                  key={integrationRevision}
+                  headingRef={headingRef}
+                  can={(permission) =>
+                    permission === 'devices:edit'
+                      ? currentUser.is_super_admin
+                      : canPerform(currentUser, permission)
+                  }
+                />
               ) : page === 'productivity' ? (
                 <Productivity
                   key={integrationRevision}
                   headingRef={headingRef}
+                  can={(permission) => canPerform(currentUser, permission)}
+                  isSuperAdmin={currentUser.is_super_admin}
                 />
               ) : page === 'policies' ? (
-                <Policies headingRef={headingRef} />
+                <Policies
+                  headingRef={headingRef}
+                  can={(permission) => canPerform(currentUser, permission)}
+                  isSuperAdmin={currentUser.is_super_admin}
+                />
               ) : page === 'settings' ? (
                 <Settings
                   headingRef={headingRef}

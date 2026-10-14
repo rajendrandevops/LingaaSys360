@@ -78,6 +78,7 @@ def enrolled_runtime(tmp_path: Path, transport: RuntimeTransport):
         transport_factory=lambda: transport,
         logger=messages.append,
         sleeper=sleeps.append,
+        jitter=lambda: 0.5,
     )
     return runtime, sleeps, messages, store, credentials
 

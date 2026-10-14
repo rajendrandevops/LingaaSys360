@@ -45,6 +45,10 @@ class DATA_BLOB(ctypes.Structure):
 
 
 class WindowsDpapiCredentialStore(CredentialStore):
+    # Machine scope lets an administrator enroll the device and LocalService
+    # use the credential later. Restrictive ProgramData ACLs remain mandatory.
+    MACHINE_SCOPE = 0x4
+
     def __init__(self, state_dir: Path):
         self.state_dir = state_dir
         self.path = state_dir / "device.credential.dpapi"
@@ -58,7 +62,13 @@ class WindowsDpapiCredentialStore(CredentialStore):
         in_blob = self._blob_from_bytes(data)
         out_blob = DATA_BLOB()
         if not ctypes.windll.crypt32.CryptProtectData(
-            ctypes.byref(in_blob), None, None, None, None, 0, ctypes.byref(out_blob)
+            ctypes.byref(in_blob),
+            None,
+            None,
+            None,
+            None,
+            self.MACHINE_SCOPE,
+            ctypes.byref(out_blob),
         ):
             raise OSError("Windows DPAPI credential protection failed")
         try:

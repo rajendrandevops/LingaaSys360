@@ -55,6 +55,7 @@ class User(Base, IdentityMixin, TimestampMixin):
     )
     two_factor_required: Mapped[bool] = mapped_column(Boolean, default=False)
     two_factor_method: Mapped[str | None] = mapped_column(String(30), nullable=True)
+    security_generation: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     locked_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     roles: Mapped[list["Role"]] = relationship(secondary="user_roles", back_populates="users")
 
@@ -88,6 +89,23 @@ class UserRole(Base):
     )
 
 
+class UserDepartmentAssignment(Base):
+    """Explicit organizational read/write boundary for non-root users."""
+
+    __tablename__ = "user_department_assignments"
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    )
+    department_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("departments.id", ondelete="RESTRICT"), primary_key=True
+    )
+    assigned_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    assigned_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    __table_args__ = (Index("ix_user_department_assignments_department", "department_id"),)
+
+
 class RolePermission(Base):
     __tablename__ = "role_permissions"
     role_id: Mapped[uuid.UUID] = mapped_column(
@@ -104,6 +122,11 @@ class AuthSession(Base, IdentityMixin):
         ForeignKey("users.id", ondelete="CASCADE"), index=True
     )
     token_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    security_generation: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    authentication_strength: Mapped[str] = mapped_column(
+        String(20), default="legacy", server_default="legacy"
+    )
+    verification_attempt_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     last_activity_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
@@ -118,6 +141,7 @@ class PendingAuthentication(Base, IdentityMixin):
         ForeignKey("users.id", ondelete="CASCADE"), index=True
     )
     token_hash: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    security_generation: Mapped[int] = mapped_column(Integer, default=0, server_default="-1")
     required_action: Mapped[str] = mapped_column(String(40), index=True)
     method: Mapped[str | None] = mapped_column(String(30), nullable=True)
     otp_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
@@ -139,6 +163,17 @@ class TotpEnrollment(Base, IdentityMixin, TimestampMixin):
     )
     secret_ciphertext: Mapped[bytes] = mapped_column(LargeBinary)
     pending_secret_ciphertext: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    pending_authentication_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("pending_authentications.id"), nullable=True
+    )
+    pending_session_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("auth_sessions.id"), nullable=True
+    )
+    pending_expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    pending_attempt_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    last_accepted_step: Mapped[int | None] = mapped_column(Integer, nullable=True)
     verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     disabled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
@@ -165,7 +200,11 @@ class Department(Base, IdentityMixin, TimestampMixin):
 class Employee(Base, IdentityMixin, TimestampMixin):
     __tablename__ = "employees"
     employee_code: Mapped[str] = mapped_column(String(80), unique=True, index=True)
-    display_name: Mapped[str] = mapped_column(String(160), index=True)
+    display_name: Mapped[str | None] = mapped_column(String(160), index=True, nullable=True)
+    ec_number: Mapped[str | None] = mapped_column(
+        String(80), unique=True, index=True, nullable=True
+    )
+    category: Mapped[str] = mapped_column(String(80), default="Employee", server_default="Employee")
     department_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("departments.id"), index=True)
     status: Mapped[str] = mapped_column(String(20), default="active", index=True)
     department: Mapped[Department] = relationship(back_populates="employees")
@@ -246,7 +285,7 @@ class AgentHeartbeat(Base, IdentityMixin):
         DateTime(timezone=True), default=utcnow, index=True
     )
     agent_version: Mapped[str] = mapped_column(String(80))
-    health_status: Mapped[str] = mapped_column(String(30), default="healthy")
+    health_status: Mapped[str] = mapped_column(String(30), default="unknown")
     safe_metadata: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
 
 
@@ -400,6 +439,10 @@ class Alert(Base, IdentityMixin, TimestampMixin):
     )
     device_id: Mapped[uuid.UUID | None] = mapped_column(
         ForeignKey("devices.id"), nullable=True, index=True
+    )
+    # Set at event time; null legacy alerts are root-only until reviewed.
+    department_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("departments.id"), nullable=True, index=True
     )
     severity: Mapped[str] = mapped_column(String(20), index=True)
     status: Mapped[str] = mapped_column(String(30), default="open", index=True)

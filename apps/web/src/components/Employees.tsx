@@ -11,6 +11,8 @@ import {
   getManagedDevices,
   getOperationalDepartments,
   getOperationalEmployees,
+  addOperationalEmployee,
+  updateOperationalEmployee,
   mapApiDevice,
   setManagedDevices,
   type DeviceAssignment,
@@ -35,8 +37,12 @@ function queryParam(key: string) {
 }
 export default function Employees({
   headingRef,
+  isSuperAdmin,
+  can,
 }: {
   headingRef: Ref<HTMLHeadingElement>;
+  isSuperAdmin: boolean;
+  can: (permission: string) => boolean;
 }) {
   const [devices, setDevices] = useState(getManagedDevices);
   const [selectedId, setSelectedId] = useState(queryParam('employee'));
@@ -52,11 +58,39 @@ export default function Employees({
     employeeCode: '',
     displayName: '',
     departmentId: '',
+    ecNumber: null,
+    category: 'Employee',
   });
   const [error, setError] = useState('');
   const manageRef = useRef<HTMLDialogElement>(null);
   const confirmRef = useRef<HTMLDialogElement>(null);
   const notify = useToast();
+  const [createOpen, setCreateOpen] = useState(false);
+  const [createPending, setCreatePending] = useState(false);
+  const [createError, setCreateError] = useState('');
+  const [createDraft, setCreateDraft] = useState({
+    employee_code: '',
+    display_name: '',
+    category: '',
+    department_id: '',
+  });
+  const createRef = useRef<HTMLDialogElement>(null);
+  const [updateOpen, setUpdateOpen] = useState(false);
+  const [updatePending, setUpdatePending] = useState(false);
+  const [updateError, setUpdateError] = useState('');
+  const [updateDraft, setUpdateDraft] = useState({
+    employee_code: '',
+    display_name: '',
+    category: '',
+    department_id: '',
+  });
+  const updateRef = useRef<HTMLDialogElement>(null);
+  const categoryRef = useRef<HTMLDialogElement>(null);
+  const [categories, setCategories] = useState<string[]>([]);
+  const [categoryError, setCategoryError] = useState('');
+  const [categoryEditor, setCategoryEditor] = useState(false);
+  const [categorySaving, setCategorySaving] = useState(false);
+  const [categoryDraft, setCategoryDraft] = useState('');
   const departments = getOperationalDepartments();
   const employees = getOperationalEmployees();
   const selected = employees.find((employee) => employee.id === selectedId);
@@ -94,6 +128,23 @@ export default function Employees({
     return () => window.removeEventListener('hashchange', onHash);
   }, []);
   useEffect(() => {
+    let current = true;
+    api
+      .employeeCategories()
+      .then((items) => {
+        if (current) {
+          setCategories(items);
+          setCategoryError('');
+        }
+      })
+      .catch(() => {
+        if (current) setCategories([]);
+      });
+    return () => {
+      current = false;
+    };
+  }, []);
+  useEffect(() => {
     if (manage && !manageRef.current?.open) manageRef.current?.showModal();
     if (!manage && manageRef.current?.open) manageRef.current.close();
   }, [manage]);
@@ -103,15 +154,29 @@ export default function Employees({
     if (!confirmUnassign && confirmRef.current?.open)
       confirmRef.current.close();
   }, [confirmUnassign]);
+  useEffect(() => {
+    if (createOpen && !createRef.current?.open) createRef.current?.showModal();
+    if (!createOpen && createRef.current?.open) createRef.current?.close();
+  }, [createOpen]);
+  useEffect(() => {
+    if (updateOpen && !updateRef.current?.open) updateRef.current?.showModal();
+    if (!updateOpen && updateRef.current?.open) updateRef.current?.close();
+  }, [updateOpen]);
+  useEffect(() => {
+    if (categoryEditor && !categoryRef.current?.open)
+      categoryRef.current?.showModal();
+    if (!categoryEditor && categoryRef.current?.open)
+      categoryRef.current?.close();
+  }, [categoryEditor]);
   function openManage() {
-    if (!primary?.assignment) return;
+    if (!can('devices:edit') || !primary?.assignment) return;
     setAssignment({ ...primary.assignment });
     setError('');
     setManage(true);
   }
   async function saveAssignment(event: FormEvent) {
     event.preventDefault();
-    if (!primary) return;
+    if (!can('devices:edit') || !primary) return;
     if (
       !/^[A-Za-z0-9._-]{2,40}$/.test(assignment.employeeCode.trim()) ||
       assignment.displayName.trim().length < 2 ||
@@ -129,10 +194,11 @@ export default function Employees({
       const saved = await api.assignDevice(
         primary.id,
         {
+          employee_id: selected.id,
           employee_code: assignment.employeeCode.trim(),
           display_name: assignment.displayName.trim(),
           department_id: assignment.departmentId,
-        },
+        } as { employee_id: string },
         true,
       );
       const mapped = mapApiDevice(saved);
@@ -151,7 +217,7 @@ export default function Employees({
     }
   }
   async function unassign() {
-    if (!primary) return;
+    if (!can('devices:edit') || !primary) return;
     try {
       await api.unassignDevice(primary.id);
       const next = devices.map((device) =>
@@ -173,6 +239,126 @@ export default function Employees({
       notify(apiErrorMessage(requestError), 'error');
     }
   }
+  async function createEmployee(event: FormEvent) {
+    event.preventDefault();
+    if (!can('employees:create') || createPending) return;
+    const payload = {
+      employee_code: createDraft.employee_code.trim(),
+      display_name: createDraft.display_name.trim() || null,
+      category: createDraft.category,
+      department_id: createDraft.department_id,
+    };
+    if (
+      !/^[A-Za-z0-9._-]{2,40}$/.test(payload.employee_code) ||
+      (payload.display_name !== null && payload.display_name.length < 2) ||
+      !categories.includes(payload.category) ||
+      !departments.some(
+        (item) => item.id === payload.department_id && item.status === 'Active',
+      )
+    ) {
+      setCreateError(
+        'Enter an Employee ID, choose an available category and active department. Name is optional.',
+      );
+      return;
+    }
+    setCreateError('');
+    setCreatePending(true);
+    try {
+      const created = await api.createEmployee(payload);
+      addOperationalEmployee(created);
+      setCreateOpen(false);
+      setCreateDraft({
+        employee_code: '',
+        display_name: '',
+        category: 'Employee',
+        department_id: '',
+      });
+      notify('Employee created');
+      window.location.hash = `#/employees/${encodeURIComponent(created.id)}`;
+    } catch (requestError) {
+      setCreateError(apiErrorMessage(requestError));
+    } finally {
+      setCreatePending(false);
+    }
+  }
+  async function updateEmployee(event: FormEvent) {
+    event.preventDefault();
+    if (!can('employees:edit') || updatePending) return;
+    if (!selected) return;
+    const payload = {
+      employee_code: updateDraft.employee_code.trim(),
+      display_name: updateDraft.display_name.trim() || null,
+      category: updateDraft.category,
+      department_id: updateDraft.department_id,
+    };
+    if (
+      !/^[A-Za-z0-9._-]{2,40}$/.test(payload.employee_code) ||
+      (payload.display_name !== null && payload.display_name.length < 2) ||
+      !categories.includes(payload.category) ||
+      !departments.some(
+        (item) => item.id === payload.department_id && item.status === 'Active',
+      )
+    ) {
+      setUpdateError(
+        'Enter an Employee ID, choose an available category and active department. Name is optional.',
+      );
+      return;
+    }
+    setUpdateError('');
+    setUpdatePending(true);
+    try {
+      const updated = await api.updateEmployee(selected.id, payload);
+      updateOperationalEmployee(selected.id, {
+        employee_code: updated.employee_code,
+        display_name: updated.display_name,
+        ec_number: updated.ec_number,
+        category: updated.category,
+        department_id: updated.department_id,
+      });
+      setUpdateOpen(false);
+      setUpdateDraft({
+        employee_code: '',
+        display_name: '',
+        category: 'Employee',
+        department_id: '',
+      });
+      notify('Employee updated');
+    } catch (requestError) {
+      setUpdateError(apiErrorMessage(requestError));
+    } finally {
+      setUpdatePending(false);
+    }
+  }
+  async function saveCategories(event: FormEvent) {
+    event.preventDefault();
+    if (!isSuperAdmin || categorySaving) return;
+    const values = categoryDraft
+      .split(',')
+      .map((value) => value.trim())
+      .filter(Boolean);
+    if (
+      !values.includes('Employee') ||
+      values.some((value) => value.length < 2 || value.length > 80) ||
+      new Set(values.map((value) => value.toLowerCase())).size !== values.length
+    ) {
+      setCategoryError(
+        'Use unique labels of 2–80 characters and keep Employee in the list.',
+      );
+      return;
+    }
+    setCategorySaving(true);
+    try {
+      const saved = await api.updateEmployeeCategories(values);
+      setCategories(saved);
+      setCategoryError('');
+      setCategoryEditor(false);
+      notify('Employee categories updated');
+    } catch (requestError) {
+      setCategoryError(apiErrorMessage(requestError));
+    } finally {
+      setCategorySaving(false);
+    }
+  }
   return (
     <div className="ops">
       <div className="ops__heading">
@@ -185,9 +371,45 @@ export default function Employees({
             Employees are linked through reviewed managed-device assignments.
           </p>
         </div>
-        {selected && (
+        {selected && can('devices:edit') && (
           <button className="ops-primary" type="button" onClick={openManage}>
             Manage Assignment
+          </button>
+        )}
+        {selected && can('employees:edit') && (
+          <button
+            className="ops-secondary"
+            type="button"
+            onClick={() => {
+              setUpdateDraft({
+                employee_code: selected.employeeCode,
+                display_name: selected.displayName ?? selected.name ?? '',
+                category: selected.category,
+                department_id: selected.departmentId,
+              });
+              setUpdateOpen(true);
+            }}
+          >
+            Edit Employee
+          </button>
+        )}
+        {can('employees:create') && (
+          <button
+            className="ops-secondary"
+            type="button"
+            onClick={() => {
+              setCreateDraft({
+                employee_code: '',
+                display_name: '',
+                category: categories.length > 0 ? categories[0] : 'Employee',
+                department_id:
+                  departments.find((item) => item.status === 'Active')?.id ??
+                  '',
+              });
+              setCreateOpen(true);
+            }}
+          >
+            Add Employee
           </button>
         )}
       </div>
@@ -381,7 +603,7 @@ export default function Employees({
                         </td>
                         <td>{employee.devices.length}</td>
                         <td>
-                          {employee.devices[0]?.connectionStatus ?? 'Offline'}
+                          {employee.devices[0]?.connectionStatus ?? 'No device'}
                         </td>
                         <td>
                           <a
@@ -518,6 +740,235 @@ export default function Employees({
             Unassign Device
           </button>
         </div>
+      </dialog>
+      <dialog
+        ref={createRef}
+        className="ops-dialog"
+        onClose={() => setCreateOpen(false)}
+        aria-label="Create Employee"
+      >
+        <form onSubmit={createEmployee} noValidate>
+          <h2>Create Employee</h2>
+          <p>
+            Create a new employee record. Changes are saved to the local
+            development workspace.
+          </p>
+          <label>
+            Employee ID
+            <input
+              required
+              value={createDraft.employee_code}
+              onChange={(event) =>
+                setCreateDraft({
+                  ...createDraft,
+                  employee_code: event.target.value,
+                })
+              }
+            />
+          </label>
+          <label>
+            Display Name
+            <input
+              value={createDraft.display_name || ''}
+              onChange={(event) =>
+                setCreateDraft({
+                  ...createDraft,
+                  display_name: event.target.value,
+                })
+              }
+            />
+          </label>
+          <label>
+            Category
+            <select
+              value={createDraft.category}
+              onChange={(event) =>
+                setCreateDraft({
+                  ...createDraft,
+                  category: event.target.value,
+                })
+              }
+            >
+              {categories.map((item) => (
+                <option key={item} value={item}>
+                  {item}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label>
+            Department
+            <select
+              value={createDraft.department_id}
+              onChange={(event) =>
+                setCreateDraft({
+                  ...createDraft,
+                  department_id: event.target.value,
+                })
+              }
+            >
+              <option value="">Select department</option>
+              {departments
+                .filter((item) => item.status === 'Active')
+                .map((item) => (
+                  <option value={item.id} key={item.id}>
+                    {item.name}
+                  </option>
+                ))}
+            </select>
+          </label>
+          {createError && (
+            <p className="ops-error" role="alert">
+              {createError}
+            </p>
+          )}
+          <div className="ops-actions">
+            <button
+              type="button"
+              disabled={createPending}
+              onClick={() => setCreateOpen(false)}
+            >
+              Cancel
+            </button>
+            <button className="ops-primary" disabled={createPending}>
+              {createPending ? 'Creating...' : 'Create Employee'}
+            </button>
+          </div>
+        </form>
+      </dialog>
+      <dialog
+        ref={updateRef}
+        className="ops-dialog"
+        onClose={() => setUpdateOpen(false)}
+        aria-label="Edit Employee"
+      >
+        <form onSubmit={updateEmployee} noValidate>
+          <h2>Edit Employee</h2>
+          <p>
+            Update employee details. Changes are saved to the local development
+            workspace.
+          </p>
+          <label>
+            Employee ID
+            <input
+              required
+              value={updateDraft.employee_code}
+              onChange={(event) =>
+                setUpdateDraft({
+                  ...updateDraft,
+                  employee_code: event.target.value,
+                })
+              }
+            />
+          </label>
+          <label>
+            Display Name
+            <input
+              value={updateDraft.display_name || ''}
+              onChange={(event) =>
+                setUpdateDraft({
+                  ...updateDraft,
+                  display_name: event.target.value,
+                })
+              }
+            />
+          </label>
+          <label>
+            Category
+            <select
+              value={updateDraft.category}
+              onChange={(event) =>
+                setUpdateDraft({
+                  ...updateDraft,
+                  category: event.target.value,
+                })
+              }
+            >
+              {categories.map((item) => (
+                <option key={item} value={item}>
+                  {item}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label>
+            Department
+            <select
+              value={updateDraft.department_id}
+              onChange={(event) =>
+                setUpdateDraft({
+                  ...updateDraft,
+                  department_id: event.target.value,
+                })
+              }
+            >
+              <option value="">Select department</option>
+              {departments
+                .filter((item) => item.status === 'Active')
+                .map((item) => (
+                  <option value={item.id} key={item.id}>
+                    {item.name}
+                  </option>
+                ))}
+            </select>
+          </label>
+          {updateError && (
+            <p className="ops-error" role="alert">
+              {updateError}
+            </p>
+          )}
+          <div className="ops-actions">
+            <button
+              type="button"
+              disabled={updatePending}
+              onClick={() => setUpdateOpen(false)}
+            >
+              Cancel
+            </button>
+            <button className="ops-primary" disabled={updatePending}>
+              {updatePending ? 'Updating...' : 'Save Employee'}
+            </button>
+          </div>
+        </form>
+      </dialog>
+      <dialog
+        ref={categoryRef}
+        className="ops-dialog"
+        onClose={() => setCategoryEditor(false)}
+        aria-label="Manage Employee Categories"
+      >
+        <form onSubmit={saveCategories} noValidate>
+          <h2>Manage Employee Categories</h2>
+          <p>
+            Enter comma-separated category labels. The "Employee" category must
+            remain in the list.
+          </p>
+          <label>
+            Categories
+            <textarea
+              rows={4}
+              value={categoryDraft}
+              onChange={(event) => setCategoryDraft(event.target.value)}
+            />
+          </label>
+          {categoryError && (
+            <p className="ops-error" role="alert">
+              {categoryError}
+            </p>
+          )}
+          <div className="ops-actions">
+            <button
+              type="button"
+              disabled={categorySaving}
+              onClick={() => setCategoryEditor(false)}
+            >
+              Cancel
+            </button>
+            <button className="ops-primary" disabled={categorySaving}>
+              {categorySaving ? 'Saving...' : 'Save Categories'}
+            </button>
+          </div>
+        </form>
       </dialog>
     </div>
   );

@@ -47,7 +47,7 @@ if [[ ! -f apps/api/.env ]]; then
   echo "Missing apps/api/.env. Copy apps/api/.env.example and set your local database URL first." >&2
   exit 1
 fi
-if [[ ! -x .venv/bin/alembic || ! -x .venv/bin/uvicorn ]]; then
+if [[ ! -x .venv/bin/python || ! -x .venv/bin/uvicorn ]]; then
   echo "Repository Python environment is incomplete. See README.md for setup." >&2
   exit 1
 fi
@@ -58,8 +58,8 @@ fi
 require_free_port 8000 "FastAPI"
 require_free_port 5173 "Vite"
 
-printf 'Applying local PostgreSQL migrations...\n'
-(cd apps/api && ../../.venv/bin/alembic upgrade head)
+printf 'Checking local PostgreSQL migration compatibility (read-only)...\n'
+.venv/bin/python -B scripts/check_db_revision.py
 printf 'Starting FastAPI at http://127.0.0.1:8000...\n'
 cd apps/api
 ../../.venv/bin/uvicorn app.main:app --reload --host 127.0.0.1 --port 8000 &

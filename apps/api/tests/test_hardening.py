@@ -33,6 +33,32 @@ from app.models.entities import (
 )
 
 
+def test_admin_user_without_email_has_audit_username(authenticated):
+    client, _, headers = authenticated
+    roles = client.get("/api/v1/admin/roles", headers=headers).json()["data"]
+    viewer = next(item for item in roles if item["name"] == "Auditor / Read Only")
+    created = client.post(
+        "/api/v1/admin/users",
+        headers=headers,
+        json={
+            "username": "no-email-auditor",
+            "display_name": "No Email Auditor",
+            "temporary_password": "Valid!Password42",
+            "role_ids": [viewer["id"]],
+            "two_factor_required": True,
+        },
+    )
+    assert created.status_code == 201
+    assert created.json()["data"]["email"] is None
+    assert created.json()["data"]["two_factor_required"] is True
+
+    events = client.get("/api/v1/admin/audit", headers=headers)
+    assert events.status_code == 200
+    event = next(item for item in events.json()["data"] if item["action"] == "user.created")
+    assert event["actor_user_id"]
+    assert event["actor_username"]
+
+
 @pytest.fixture(autouse=True)
 def clear_settings_cache():
     get_settings.cache_clear()
@@ -104,7 +130,7 @@ def test_login_requires_totp_before_new_session(authenticated):
 
     primary = client.post(
         "/api/v1/auth/login",
-        json={"username": "admin", "password": "CorrectHorse!23"},
+        json={"username": "admin", "password": "CorrectHorse!2345"},
     )
     assert primary.status_code == 200
     data = primary.json()["data"]
@@ -113,7 +139,7 @@ def test_login_requires_totp_before_new_session(authenticated):
     assert data["pending_token"]
     assert client.get("/api/v1/departments").status_code == 401
 
-    code = _totp_code(secret, int(__import__("time").time() // 30))
+    code = _totp_code(secret, int(__import__("time").time() // 30) + 1)
     completed = client.post(
         "/api/v1/auth/challenge/verify",
         json={"pending_token": data["pending_token"], "code": code},
@@ -147,7 +173,7 @@ def test_user_lifecycle_password_change_and_final_admin_guard(authenticated):
             "username": "auditor",
             "display_name": "Audit User",
             "email": "auditor@example.com",
-            "temporary_password": "Initial!AuditPassphrase47",
+            "temporary_password": "Initial!SecurePassphrase47",
             "role_ids": [viewer["id"]],
             "two_factor_required": True,
         },
@@ -158,19 +184,20 @@ def test_user_lifecycle_password_change_and_final_admin_guard(authenticated):
 
     login = client.post(
         "/api/v1/auth/login",
-        json={"username": "auditor", "password": "Initial!AuditPassphrase47"},
+        json={"username": "auditor", "password": "Initial!SecurePassphrase47"},
     ).json()["data"]
     assert login["authentication_state"] == "password_change_required"
     changed = client.post(
         "/api/v1/auth/challenge/password",
         json={
             "pending_token": login["pending_token"],
-            "new_password": "Longer!AuditPassphrase82",
-            "confirm_password": "Longer!AuditPassphrase82",
+            "new_password": "Longer!SecurePassphrase82",
+            "confirm_password": "Longer!SecurePassphrase82",
         },
     )
     assert changed.status_code == 200
-    assert changed.json()["data"]["authentication_state"] == "authenticated"
+    assert changed.json()["data"]["authentication_state"] == "two_factor_enrollment_required"
+    assert changed.json()["data"]["access_token"] is None
 
     current_admin = client.get("/api/v1/auth/me", headers=headers).json()["data"]
     blocked = client.patch(
@@ -337,9 +364,9 @@ def test_totp_cancel_replacement_preserves_active_enrollment(authenticated):
     replacement_code = _totp_code(replacement_secret, int(__import__("time").time() // 30))
     assert (
         client.post("/api/v1/auth/totp/verify", headers=headers, json={"code": replacement_code}).status_code
-        == 400
+        == 409
     )
-    active_code = _totp_code(active_secret, int(__import__("time").time() // 30))
+    active_code = _totp_code(active_secret, int(__import__("time").time() // 30) + 1)
     assert client.post("/api/v1/auth/totp/disable", headers=headers, json={"code": active_code}).status_code == 200
 
 
@@ -1173,6 +1200,7 @@ def test_operator_recovery_resets_super_admin_two_factor(authenticated):
 
     with session_factory() as db:
         user = db.scalar(select(User).where(User.username == "admin"))
+        user.two_factor_required = True
         password_hash = user.password_hash
         email = user.email
         create_pending_authentication(
@@ -1359,11 +1387,12 @@ def test_self_service_totp_disable_verifies_code_and_preserves_current_session(a
         user = db.scalar(select(User).where(User.username == "admin"))
         enrollment = db.scalar(select(TotpEnrollment).where(TotpEnrollment.user_id == user.id))
         assert user.two_factor_method == "totp"
-        assert user.two_factor_required is True
+        assert user.two_factor_required is False
         assert enrollment.disabled_at is None
         assert db.query(RecoveryCode).filter(RecoveryCode.user_id == user.id).count() == 10
         assert not db.scalar(select(AuditLog).where(AuditLog.action == "auth.totp_disabled"))
 
+    valid_code = _totp_code(secret, int(__import__("time").time() // 30) + 1)
     disabled = client.post(
         "/api/v1/auth/totp/disable", headers=headers, json={"code": valid_code}
     )
@@ -1405,7 +1434,7 @@ def test_self_service_totp_disable_verifies_code_and_preserves_current_session(a
     assert client.post("/api/v1/auth/logout", headers=headers).status_code == 204
     login = client.post(
         "/api/v1/auth/login",
-        json={"username": "admin", "password": "CorrectHorse!23"},
+        json={"username": "admin", "password": "CorrectHorse!2345"},
     )
     assert login.status_code == 200
     data = login.json()["data"]
@@ -1446,13 +1475,13 @@ def test_self_service_totp_disable_verifies_code_and_preserves_current_session(a
     assert reenabled.status_code == 200
     with session_factory() as db:
         user = db.scalar(select(User).where(User.username == "admin"))
-        assert user.two_factor_required is True
+        assert user.two_factor_required is False
         assert user.two_factor_method == "totp"
 
     assert client.post("/api/v1/auth/logout", headers=reenroll_headers).status_code == 204
     future_login = client.post(
         "/api/v1/auth/login",
-        json={"username": "admin", "password": "CorrectHorse!23"},
+        json={"username": "admin", "password": "CorrectHorse!2345"},
     )
     assert future_login.status_code == 200
     future_data = future_login.json()["data"]
@@ -1533,7 +1562,7 @@ def test_super_admin_self_service_totp_disable_does_not_weaken_admin_protection(
         == 409
     )
 
-    code = _totp_code(secret, int(__import__("time").time() // 30))
+    code = _totp_code(secret, int(__import__("time").time() // 30) + 1)
     assert (
         client.post("/api/v1/auth/totp/disable", headers=headers, json={"code": code}).status_code
         == 200
@@ -1575,7 +1604,7 @@ def test_administrator_recovery_actions_are_audited(authenticated):
     )
     with session_factory() as db:
         target = db.get(User, uuid.UUID(user_id))
-        assert target.two_factor_required is False
+        assert target.two_factor_required is True
         assert target.password_change_required is True
         actions = set(db.scalars(select(AuditLog.action)).all())
         assert {"user.two_factor_disabled", "user.password_change_forced"}.issubset(actions)
@@ -1611,9 +1640,10 @@ def test_disabling_user_invalidates_pending_second_factor(authenticated):
             "confirm_password": "Another!Passphrase7192",
         },
     ).json()["data"]
-    assert changed["authentication_state"] == "authenticated"
-    target_headers = {"Authorization": f"Bearer {changed['access_token']}"}
-    assert client.get("/api/v1/auth/me", headers=target_headers).status_code == 200
+    assert changed["authentication_state"] == "two_factor_enrollment_required"
+    assert changed["access_token"] is None
+    target_headers = {"Authorization": f"Bearer {changed['pending_token']}"}
+    assert client.get("/api/v1/auth/me", headers=target_headers).status_code == 401
     assert (
         client.patch(
             f"/api/v1/admin/users/{user_id}", headers=headers, json={"is_active": False}
@@ -1621,6 +1651,7 @@ def test_disabling_user_invalidates_pending_second_factor(authenticated):
         == 200
     )
     assert client.get("/api/v1/auth/me", headers=target_headers).status_code == 401
+    assert client.post("/api/v1/auth/challenge/totp/start", json={"pending_token": changed["pending_token"]}).status_code == 401
 
 
 def test_department_manager_cannot_reach_global_settings(authenticated):
@@ -1755,14 +1786,13 @@ def test_login_with_dormant_email_two_factor_method_does_not_send_email(api):
         "/api/v1/auth/login",
         json={"username": "legacy-email-user", "password": "Legacy!EmailPassphrase88"},
     )
-    assert response.status_code == 200
-    data = response.json()["data"]
-    assert data["authentication_state"] == "authenticated"
-    assert data["access_token"]
-    assert data["method"] is None
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "mfa_recovery_required"
+    with session_factory() as db:
+        assert db.query(AuthSession).count() == 0
 
 
-def test_optional_totp_not_forced_when_required_flag_has_no_method(api):
+def test_required_totp_without_method_requires_enrollment(api):
     client, session_factory = api
     with session_factory() as db:
         user = User(
@@ -1781,9 +1811,9 @@ def test_optional_totp_not_forced_when_required_flag_has_no_method(api):
     )
     assert response.status_code == 200
     data = response.json()["data"]
-    assert data["authentication_state"] == "authenticated"
-    assert data["access_token"]
-    assert data["requires_second_factor"] is False
+    assert data["authentication_state"] == "two_factor_enrollment_required"
+    assert data["access_token"] is None
+    assert data["requires_second_factor"] is True
 def test_email_change_resets_verified_email_otp_state(authenticated):
     client, session_factory, headers = authenticated
     roles = client.get("/api/v1/admin/roles", headers=headers).json()["data"]
@@ -1866,7 +1896,8 @@ def test_user_activity_requires_audit_permission(authenticated):
 
 def test_audit_metadata_excludes_sensitive_auth_values(authenticated):
     client, session_factory, headers = authenticated
-    secret = enroll_totp(client, session_factory, headers)
+    started = client.post("/api/v1/auth/totp/start", headers=headers)
+    secret = secret_from_otpauth_uri(started.json()["data"]["otpauth_uri"])
     code = _totp_code(secret, int(__import__("time").time() // 30))
     recovery_codes = client.post(
         "/api/v1/auth/totp/verify",

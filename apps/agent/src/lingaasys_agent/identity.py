@@ -21,11 +21,13 @@ def persist_enrollment(
     device_id: str,
     server_url: str,
     agent_version: str,
+    allow_loopback_http: bool = False,
 ) -> AgentState:
     state = store.load()
     state.device_uid = device_uid
     state.device_id = device_id
     state.server_url = server_url
     state.agent_version = agent_version
+    state.allow_loopback_http = allow_loopback_http
     store.save(state)
     return state

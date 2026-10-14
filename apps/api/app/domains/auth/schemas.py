@@ -8,8 +8,8 @@ class BootstrapRequest(BaseModel):
     username: str = Field(min_length=3, max_length=80, pattern=r"^[A-Za-z0-9._-]+$")
     display_name: str = Field(min_length=2, max_length=120)
     email: EmailStr | None = None
-    password: str = Field(min_length=14, max_length=128)
-    confirm_password: str = Field(min_length=14, max_length=128)
+    password: str
+    confirm_password: str
 
     @model_validator(mode="after")
     def passwords_match(self):
@@ -20,13 +20,13 @@ class BootstrapRequest(BaseModel):
 
 class LoginRequest(BaseModel):
     username: str = Field(min_length=1, max_length=320)
-    password: str = Field(min_length=1, max_length=128)
+    password: str
 
 
 class PasswordChangeRequest(BaseModel):
-    current_password: str = Field(min_length=1, max_length=128)
-    new_password: str = Field(min_length=14, max_length=128)
-    confirm_password: str = Field(min_length=14, max_length=128)
+    current_password: str
+    new_password: str
+    confirm_password: str
 
     @model_validator(mode="after")
     def passwords_match(self):
@@ -37,8 +37,8 @@ class PasswordChangeRequest(BaseModel):
 
 class PendingPasswordChangeRequest(BaseModel):
     pending_token: str = Field(min_length=20, max_length=200)
-    new_password: str = Field(min_length=14, max_length=128)
-    confirm_password: str = Field(min_length=14, max_length=128)
+    new_password: str
+    confirm_password: str
 
     @model_validator(mode="after")
     def passwords_match(self):
@@ -54,6 +54,10 @@ class ChallengeVerifyRequest(BaseModel):
 
 class ChallengeTokenRequest(BaseModel):
     pending_token: str = Field(min_length=20, max_length=200)
+
+
+class ChallengeTotpStartRequest(ChallengeTokenRequest):
+    restart: bool = False
 
 
 class UserRead(BaseModel):

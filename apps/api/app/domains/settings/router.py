@@ -10,7 +10,8 @@ from sqlalchemy.orm import Session
 from app.core.audit import record_audit
 from app.core.database import get_db
 from app.core.security import protect_secret
-from app.domains.auth.dependencies import request_ip, require_permissions
+from app.domains.auth.dependencies import get_current_session, request_ip, require_permissions
+from app.domains.auth.service import session_expiry_for, session_timeout_minutes
 from app.domains.notifications.service import (
     EffectiveSmtpConfiguration,
     get_effective_smtp_configuration,
@@ -25,6 +26,7 @@ from app.domains.settings.schemas import (
     SecuritySettingsUpdate,
 )
 from app.models.entities import (
+    AuthSession,
     NotificationConfiguration,
     OrganizationProfile,
     SystemSetting,
@@ -457,7 +459,9 @@ def get_security_settings(
     saved = dict(setting.value_json if setting else {})
     saved.pop("allow_email_otp", None)
     return {
-        "data": {"session_timeout_minutes": 15, "password_expiry_days": 90} | saved
+        "data": {"password_expiry_days": 90}
+        | saved
+        | {"session_timeout_minutes": session_timeout_minutes(db)}
     }
 
 
@@ -467,6 +471,7 @@ def save_security_settings(
     request: Request,
     db: Session = Depends(get_db),
     user: User = Depends(require_permissions("security_settings:configure")),
+    current: tuple[User, AuthSession] = Depends(get_current_session),
 ):
     setting = db.scalar(select(SystemSetting).where(SystemSetting.key == "security"))
     if not setting:
@@ -477,6 +482,11 @@ def save_security_settings(
         account.password_expires_at = account.password_changed_at + timedelta(
             days=payload.password_expiry_days
         )
+    # Saving policy is explicit activity. Renew atomically using the saved value,
+    # so shortening the timeout cannot expire the saving session mid-update.
+    db.flush()
+    current[1].last_activity_at = datetime.now(UTC)
+    current[1].expires_at = session_expiry_for(db)
     record_audit(
         db,
         action="settings.security_updated",

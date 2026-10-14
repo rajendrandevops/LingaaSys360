@@ -66,7 +66,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
         print(
             "Super Admin 2FA reset completed locally. "
-            f"Username: {user.username}. Two-factor enrollment is still required."
+            f"Username: {user.username}. The existing MFA requirement is preserved. "
+            "Sign in and complete the account's required security steps."
         )
         return 0
     except RecoveryError as exc:

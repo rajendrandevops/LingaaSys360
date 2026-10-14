@@ -12,8 +12,12 @@ import './operations.css';
 
 export default function Productivity({
   headingRef,
+  can,
+  isSuperAdmin,
 }: {
   headingRef: Ref<HTMLHeadingElement>;
+  can: (permission: string) => boolean;
+  isSuperAdmin: boolean;
 }) {
   const departments = getOperationalDepartments().filter(
     (item) => item.status === 'Active',
@@ -29,6 +33,8 @@ export default function Productivity({
   const [saving, setSaving] = useState('');
   const [error, setError] = useState('');
   const notify = useToast();
+  const canConfigure =
+    can('productivity:configure') && (scope !== 'organization' || isSuperAdmin);
 
   useEffect(() => {
     let current = true;
@@ -118,6 +124,7 @@ export default function Productivity({
     category: ApiCategory,
     value: ApiRule['classification'],
   ) {
+    if (!canConfigure) return;
     setSaving(category.id);
     setError('');
     try {
@@ -145,6 +152,7 @@ export default function Productivity({
   }
 
   async function reset(category: ApiCategory) {
+    if (!canConfigure) return;
     setSaving(category.id);
     try {
       await api.deleteRule(
@@ -273,7 +281,7 @@ export default function Productivity({
                         <select
                           aria-label={`Classify ${category.label}`}
                           value={effective.classification}
-                          disabled={saving === category.id}
+                          disabled={saving === category.id || !canConfigure}
                           onChange={(event) =>
                             void classify(
                               category,
@@ -300,7 +308,9 @@ export default function Productivity({
                       <td>
                         <button
                           type="button"
-                          disabled={!explicit || saving === category.id}
+                          disabled={
+                            !explicit || saving === category.id || !canConfigure
+                          }
                           onClick={() => void reset(category)}
                         >
                           Reset{' '}

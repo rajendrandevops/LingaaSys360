@@ -1,88 +1,32 @@
 import { useEffect, useState, type Ref } from 'react';
 import {
-  getManagedDevices,
-  getOperationalDepartments,
-  getOperationalEmployees,
-} from '../data/operational';
+  api,
+  apiErrorMessage,
+  type ApiDevice,
+  type EmployeeDetail,
+} from '../lib/api/client';
 import { pages, type PageId } from '../navigation';
-import GlobalSearch from './GlobalSearch';
 import './operations.css';
-const emptyMessages: Partial<Record<PageId, string>> = {
+
+const availability: Partial<Record<PageId, string>> = {
   'live-view':
-    'No live session is available. A connected LingaaSys360 Agent and secure streaming service are required.',
-  activity: 'No activity has been received from managed devices.',
-  screenshots: 'No screenshots captured.',
-  'apps-urls': 'No application or website activity available.',
-  'usb-events': 'No USB events recorded.',
-  attendance: 'No attendance records available.',
-  productivity: 'No activity data available for analysis.',
-  alerts: 'No alerts.',
-  reports: 'No report data available.',
+    'Live View is not implemented. It will require an enrolled online agent, explicit authorization, visible user notification, audit logging, and a way to end the session.',
+  activity:
+    'No live activity collection is implemented. Missing observations are not idle time.',
+  screenshots: 'Screenshot collection is not implemented.',
+  'apps-urls': 'Application and domain collection is not implemented.',
+  'usb-events': 'USB event collection is not implemented.',
+  attendance: 'No approved attendance source is connected.',
+  productivity: 'No collected activity is available for analysis.',
+  alerts: 'No collected endpoint alerts are available.',
+  reports: 'No monitoring records are available for a report.',
 };
-function queryValue(name: string, fallback = 'all') {
-  return (
-    new URLSearchParams(window.location.hash.split('?')[1] ?? '').get(name) ??
-    fallback
-  );
+
+function contextFromHash() {
+  const query = new URLSearchParams(window.location.hash.split('?')[1] ?? '');
+  return { employeeId: query.get('employee'), deviceId: query.get('device') };
 }
 
-function requestedStatus() {
-  return queryValue('status', queryValue('state', 'all')).toLowerCase();
-}
-
-const columns: Partial<Record<PageId, string[]>> = {
-  activity: ['Time', 'Employee', 'Device', 'Session', 'State', 'Duration'],
-  screenshots: [
-    'Captured Time',
-    'Employee',
-    'Device',
-    'User Session',
-    'Policy',
-  ],
-  'apps-urls': [
-    'Employee',
-    'Employee ID',
-    'Hostname',
-    'Application',
-    'Domain',
-    'Category',
-    'First Seen',
-    'Last Seen',
-    'Duration',
-    'Policy Status',
-  ],
-  'usb-events': [
-    'Timestamp',
-    'Event',
-    'Device Name',
-    'Manufacturer',
-    'Serial Number',
-    'Drive Letter',
-    'Hostname',
-    'User Session',
-  ],
-  attendance: [
-    'Date',
-    'Employee',
-    'Department',
-    'Clock In',
-    'Clock Out',
-    'Status',
-  ],
-  alerts: [
-    'Timestamp',
-    'Severity',
-    'Employee',
-    'Employee ID',
-    'Device',
-    'IP',
-    'Department',
-    'Rule',
-    'Event',
-    'Status',
-  ],
-  reports: ['Report', 'Period', 'Department', 'Records', 'Status'],
-};
 export default function MonitoringPage({
   page,
   headingRef,
@@ -90,29 +34,59 @@ export default function MonitoringPage({
   page: PageId;
   headingRef: Ref<HTMLHeadingElement>;
 }) {
-  const [department, setDepartment] = useState('all');
-  const [employee, setEmployee] = useState('all');
-  const [device, setDevice] = useState('all');
-  const [application, setApplication] = useState('');
-  const [domain, setDomain] = useState('');
-  const [category, setCategory] = useState('all');
-  const [date, setDate] = useState('');
-  const [status, setStatus] = useState(requestedStatus);
-  const [severity, setSeverity] = useState(() =>
-    queryValue('severity', 'all').toLowerCase(),
-  );
-  const departments = getOperationalDepartments();
-  const employees = getOperationalEmployees();
-  const devices = getManagedDevices();
+  const [context, setContext] = useState(contextFromHash);
+  const [employee, setEmployee] = useState<EmployeeDetail | null>(null);
+  const [device, setDevice] = useState<ApiDevice | null>(null);
+  const [inventoryCount, setInventoryCount] = useState<number | null>(null);
+  const [state, setState] = useState<'loading' | 'ready' | 'error'>('loading');
+  const [error, setError] = useState('');
   const detail = pages[page];
+
   useEffect(() => {
-    const onHash = () => {
-      setStatus(requestedStatus());
-      setSeverity(queryValue('severity', 'all').toLowerCase());
-    };
+    const onHash = () => setContext(contextFromHash());
     window.addEventListener('hashchange', onHash);
     return () => window.removeEventListener('hashchange', onHash);
   }, []);
+  useEffect(() => {
+    let current = true;
+    setState('loading');
+    setError('');
+    Promise.all([
+      context.employeeId
+        ? api.getEmployeeById(context.employeeId)
+        : Promise.resolve(null),
+      page === 'live-view' || context.deviceId
+        ? api.devices()
+        : Promise.resolve([]),
+    ])
+      .then(([employeeRecord, inventory]) => {
+        if (!current) return;
+        setEmployee(employeeRecord);
+        setDevice(
+          inventory.find((item) => item.id === context.deviceId) ?? null,
+        );
+        setInventoryCount(inventory.length);
+        setState('ready');
+      })
+      .catch((requestError) => {
+        if (!current) return;
+        setEmployee(null);
+        setDevice(null);
+        setInventoryCount(null);
+        setError(apiErrorMessage(requestError));
+        setState('error');
+      });
+    return () => {
+      current = false;
+    };
+  }, [context.employeeId, context.deviceId, page]);
+
+  const unavailableContext = Boolean(
+    (context.employeeId && !employee) || (context.deviceId && !device),
+  );
+  const mismatch = Boolean(
+    employee && device && device.employee_id !== employee.id,
+  );
   return (
     <div className="ops">
       <div className="ops__heading">
@@ -126,201 +100,72 @@ export default function MonitoringPage({
           <p className="page__description">{detail.description}</p>
         </div>
       </div>
-      {page === 'live-view' ? (
-        <>
-          <GlobalSearch />
-          <section className="ops-empty">
-            <span className="ops-empty__icon">◉</span>
-            <h2>Live View</h2>
-            <p>{emptyMessages[page]}</p>
-            <p className="ops-hint">
-              Search by Employee ID, hostname, IP address, or device ID to
-              resolve a future managed device.
+      <section className="ops-panel" aria-busy={state === 'loading'}>
+        <h2>Selected context</h2>
+        {state === 'loading' ? (
+          <p>Checking authorized employee and device records…</p>
+        ) : null}
+        {state === 'error' ? (
+          <p role="alert">
+            Permission denied or selected context unavailable: {error}
+          </p>
+        ) : null}
+        {state === 'ready' ? (
+          <>
+            <p>
+              Employee:{' '}
+              {employee
+                ? `${employee.display_name} · ${employee.employee_code}`
+                : context.employeeId
+                  ? 'Unavailable'
+                  : 'All authorized employees'}
             </p>
-          </section>
-        </>
-      ) : (
-        <>
-          <section className="ops-panel">
-            <div className="ops-filters">
-              <label>
-                Date
-                <input
-                  type="date"
-                  value={date}
-                  onChange={(event) => setDate(event.target.value)}
-                />
-              </label>
-              <label>
-                Department
-                <select
-                  value={department}
-                  onChange={(event) => setDepartment(event.target.value)}
-                >
-                  <option value="all">All departments</option>
-                  {departments.map((item) => (
-                    <option value={item.id} key={item.id}>
-                      {item.name}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label>
-                Employee
-                <select
-                  value={employee}
-                  onChange={(event) => setEmployee(event.target.value)}
-                >
-                  <option value="all">All employees</option>
-                  {employees.map((item) => (
-                    <option value={item.id} key={item.id}>
-                      {item.name}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              {[
-                'apps-urls',
-                'screenshots',
-                'usb-events',
-                'activity',
-                'alerts',
-              ].includes(page) && (
-                <label>
-                  Device
-                  <select
-                    value={device}
-                    onChange={(event) => setDevice(event.target.value)}
-                  >
-                    <option value="all">All devices</option>
-                    {devices.map((item) => (
-                      <option value={item.id} key={item.id}>
-                        {item.hostname || item.id}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-              )}
-              {page === 'apps-urls' && (
-                <>
-                  <label>
-                    Application
-                    <input
-                      value={application}
-                      onChange={(event) => setApplication(event.target.value)}
-                      placeholder="Application name"
-                    />
-                  </label>
-                  <label>
-                    Domain
-                    <input
-                      value={domain}
-                      onChange={(event) => setDomain(event.target.value)}
-                      placeholder="Domain only"
-                    />
-                  </label>
-                  <label>
-                    Category
-                    <select
-                      value={category}
-                      onChange={(event) => setCategory(event.target.value)}
-                    >
-                      <option value="all">All categories</option>
-                      <option>Unclassified</option>
-                      <option>Work-related</option>
-                      <option>Watched</option>
-                      <option>Blocked policy</option>
-                    </select>
-                  </label>
-                </>
-              )}
-              {page === 'activity' && (
-                <label>
-                  State
-                  <select
-                    value={status}
-                    onChange={(event) => setStatus(event.target.value)}
-                  >
-                    <option value="all">All states</option>
-                    <option value="active">Active</option>
-                    <option value="idle">Idle</option>
-                    <option value="offline">Offline</option>
-                  </select>
-                </label>
-              )}
-              {page === 'alerts' && (
-                <>
-                  <label>
-                    Severity
-                    <select
-                      value={severity}
-                      onChange={(event) => setSeverity(event.target.value)}
-                    >
-                      <option value="all">All severities</option>
-                      <option value="low">Low</option>
-                      <option value="medium">Medium</option>
-                      <option value="high">High</option>
-                      <option value="critical">Critical</option>
-                    </select>
-                  </label>
-                  <label>
-                    Status
-                    <select
-                      value={status}
-                      onChange={(event) => setStatus(event.target.value)}
-                    >
-                      <option value="all">All statuses</option>
-                      <option value="open">Open</option>
-                      <option value="acknowledged">Acknowledged</option>
-                      <option value="resolved">Resolved</option>
-                    </select>
-                  </label>
-                </>
-              )}
-            </div>
-            {columns[page] && (
-              <div className="ops-table">
-                <table>
-                  <thead>
-                    <tr>
-                      {columns[page]?.map((column) => (
-                        <th key={column}>{column}</th>
-                      ))}
-                    </tr>
-                  </thead>
-                  <tbody></tbody>
-                </table>
-              </div>
-            )}
-            <div className="ops-empty ops-empty--flat">
-              <span className="ops-empty__icon">◇</span>
-              <h2>{emptyMessages[page]}</h2>
-              {page === 'alerts' ? (
-                <p>
-                  Future events include domain rules, application policies, USB
-                  connections, device or agent status, authentication failures,
-                  and attendance conditions.
-                </p>
-              ) : page === 'apps-urls' ? (
-                <p>
-                  Domain-level monitoring is the default. Page content and full
-                  browsing URLs are not shown here.
-                </p>
-              ) : page === 'productivity' ? (
-                <p>
-                  Activity time alone is not an objective measure of employee
-                  performance.
-                </p>
-              ) : page === 'reports' ? (
-                <p>
-                  Reports will use authorized operational records and respect
-                  role permissions and retention settings.
-                </p>
-              ) : null}
-            </div>
-          </section>
-        </>
-      )}
+            <p>
+              Device:{' '}
+              {device
+                ? `${device.hostname} · ${device.device_uid}`
+                : context.deviceId
+                  ? 'Unavailable'
+                  : 'No device selected'}
+            </p>
+            {unavailableContext ? (
+              <p role="alert">
+                Selected context is unavailable. No monitoring data is shown.
+              </p>
+            ) : null}
+            {mismatch ? (
+              <p role="alert">
+                This device is not assigned to the selected employee. No
+                monitoring data is shown.
+              </p>
+            ) : null}
+          </>
+        ) : null}
+      </section>
+      {state === 'ready' && !mismatch && !unavailableContext ? (
+        <section className="ops-empty">
+          <span className="ops-empty__icon" aria-hidden="true">
+            ◇
+          </span>
+          <h2>
+            {page === 'live-view' &&
+            (inventoryCount === 0 || (employee && !employee.devices.length))
+              ? 'No enrolled device assigned'
+              : page === 'live-view' && device?.connection_status === 'offline'
+                ? 'Device offline'
+                : 'Feature unavailable'}
+          </h2>
+          <p>
+            {availability[page] ??
+              'This monitoring feature is not implemented.'}
+          </p>
+          {employee ? (
+            <a href={`#/employees/${encodeURIComponent(employee.id)}/overview`}>
+              Back to employee profile
+            </a>
+          ) : null}
+        </section>
+      ) : null}
     </div>
   );
 }

@@ -4,6 +4,7 @@ import App from './App';
 import { ToastProvider } from './components/Toast';
 import './styles.css';
 import './dark.css';
+import './components/operations.css';
 import './product.css';
 
 const root = document.getElementById('root');
