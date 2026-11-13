@@ -1,4 +1,7 @@
+import PasskeySecurity from './PasskeySecurity';
+import { useTabs } from '../lib/tabs';
 import SearchInput from './SearchInput';
+import AgentInventory from './AgentInventory';
 import {
   useEffect,
   useMemo,
@@ -11,22 +14,23 @@ import {
   api,
   apiErrorMessage,
   type AgentArtifact,
-  type AgentEnrollmentToken,
   type AdminRole,
   type ApiDepartment,
   type AuditRecord,
   type AdminUser,
   type UserActivity,
+  type UserDirectory,
 } from '../lib/api/client';
 import { pages, type PageId } from '../navigation';
-import { accountSection } from '../lib/routes';
+import { accountSection, employeeDetailHash } from '../lib/routes';
 import { formatIstTimestamp } from '../lib/date-time';
 import Skeleton from './Skeleton';
 import { useToast } from './Toast';
 import {
-  PASSWORD_REQUIREMENTS,
+  passwordRequirements,
   passwordConfirmationError,
   passwordPolicyErrors,
+  type PasswordPolicy,
 } from '../lib/password-policy';
 import './operations.css';
 
@@ -46,10 +50,14 @@ export default function AdministrationPage({
   page,
   currentUser,
   headingRef,
+  onProfileUpdated,
+  onSessionsRevoked,
 }: {
   page: PageId;
   currentUser: AdminUser | null;
   headingRef: Ref<HTMLHeadingElement>;
+  onProfileUpdated?: (user: AdminUser) => void;
+  onSessionsRevoked: (codes: string[]) => void;
 }) {
   const [users, setUsers] = useState<AdminUser[]>([]);
   const [roles, setRoles] = useState<AdminRole[]>([]);
@@ -61,13 +69,20 @@ export default function AdministrationPage({
   const [departmentIds, setDepartmentIds] = useState<string[]>([]);
   const [departmentAccessBusy, setDepartmentAccessBusy] = useState(false);
   const [artifacts, setArtifacts] = useState<AgentArtifact[]>([]);
-  const [enrollment, setEnrollment] = useState<AgentEnrollmentToken | null>(
-    null,
-  );
-  const [enrollmentBusy, setEnrollmentBusy] = useState(false);
+  const [artifactError, setArtifactError] = useState(false);
   const [dialog, setDialog] = useState<DialogState>(null);
   const [loading, setLoading] = useState(true);
   const [query, setQuery] = useState('');
+  const [userStatus, setUserStatus] = useState('all');
+  const [userRole, setUserRole] = useState('');
+  const [userPage, setUserPage] = useState(1);
+  const [userDirectory, setUserDirectory] = useState<UserDirectory | null>(
+    null,
+  );
+  const [usersLoading, setUsersLoading] = useState(false);
+  const [userRevision, setUserRevision] = useState(0);
+  const [userBusy, setUserBusy] = useState(false);
+  const userInFlight = useRef(false);
   const [auditAction, setAuditAction] = useState('all');
   const [auditUser, setAuditUser] = useState('all');
   const [auditResult, setAuditResult] = useState('all');
@@ -86,17 +101,44 @@ export default function AdministrationPage({
     next: '',
     confirm: '',
   });
+  const [profile, setProfile] = useState({
+    username: currentUser?.username ?? '',
+    display_name: currentUser?.display_name ?? '',
+  });
+  const [profilePassword, setProfilePassword] = useState('');
+  const [profileBusy, setProfileBusy] = useState(false);
+  const usernameChanged =
+    profile.username.trim().toLowerCase() !== currentUser?.username;
+  useEffect(() => {
+    setProfile({
+      username: currentUser?.username ?? '',
+      display_name: currentUser?.display_name ?? '',
+    });
+    setProfilePassword('');
+  }, [currentUser?.id, currentUser?.username, currentUser?.display_name]);
   const dialogRef = useRef<HTMLDialogElement>(null);
   const notify = useToast();
+  const [accountPasswordPolicy, setAccountPasswordPolicy] =
+    useState<PasswordPolicy | null>(null);
+  useEffect(() => {
+    if (page !== 'account') return;
+    let current = true;
+    setAccountPasswordPolicy(null);
+    api.passwordPolicy().then(
+      (policy) => current && setAccountPasswordPolicy(policy),
+      (requestError) => current && setError(apiErrorMessage(requestError)),
+    );
+    return () => {
+      current = false;
+    };
+  }, [page, currentUser?.id]);
   const detail = pages[page];
   const agentContext = new URLSearchParams(
     window.location.hash.split('?')[1] ?? '',
   );
   const agentEmployeeId = agentContext.get('employee');
   const agentDeviceId = agentContext.get('device');
-  const deviceContext = new URLSearchParams();
-  if (agentEmployeeId) deviceContext.set('employee', agentEmployeeId);
-  if (agentDeviceId) deviceContext.set('device', agentDeviceId);
+  const isRoot = currentUser?.is_super_admin === true;
   const can = (permission: string) =>
     Boolean(
       currentUser?.is_super_admin ||
@@ -104,25 +146,39 @@ export default function AdministrationPage({
     );
 
   useEffect(() => {
+    if (!isRoot)
+      setDialog((current) => (current?.kind === 'create' ? current : null));
+  }, [isRoot]);
+
+  useEffect(() => {
     let current = true;
     setLoading(true);
+    setArtifactError(false);
     const loader =
       page === 'user-management' ||
       page === 'roles-permissions' ||
       page === 'audit-logs'
         ? Promise.all([
-            can('users:view') ? api.adminUsers() : Promise.resolve([]),
+            page !== 'user-management' && can('users:view')
+              ? api.adminUsers()
+              : Promise.resolve([]),
             can('roles:view') ? api.adminRoles() : Promise.resolve([]),
             page === 'audit-logs' ? api.auditLogs() : Promise.resolve([]),
           ]).then(([userItems, roleItems, auditItems]) => {
             if (current) {
-              setUsers(userItems);
+              if (page !== 'user-management') setUsers(userItems);
               setRoles(roleItems);
               if (page === 'audit-logs') setAudit(auditItems);
             }
           })
         : page === 'agent-management'
-          ? api.agentArtifacts().then((items) => current && setArtifacts(items))
+          ? api
+              .agentArtifacts()
+              .then((items) => current && setArtifacts(items))
+              .catch((reason) => {
+                if (current) setArtifactError(true);
+                throw reason;
+              })
           : Promise.resolve();
     loader
       .catch(
@@ -132,12 +188,45 @@ export default function AdministrationPage({
     return () => {
       current = false;
     };
-  }, [page]);
+  }, [page, userRevision]);
 
   useEffect(() => {
     if (dialog && !dialogRef.current?.open) dialogRef.current?.showModal();
     if (!dialog && dialogRef.current?.open) dialogRef.current.close();
   }, [dialog]);
+
+  useEffect(() => {
+    if (page !== 'user-management') return;
+    let current = true;
+    setUsersLoading(true);
+    setError('');
+    const timer = window.setTimeout(() => {
+      api
+        .adminUserDirectory({
+          q: query,
+          status: userStatus,
+          roleId: userRole,
+          page: userPage,
+        })
+        .then((result) => {
+          if (!current) return;
+          if (!result.items.length && result.total && userPage > 1)
+            setUserPage(
+              Math.max(1, Math.ceil(result.total / result.page_size)),
+            );
+          else {
+            setUsers(result.items);
+            setUserDirectory(result);
+          }
+        })
+        .catch((reason) => current && setError(apiErrorMessage(reason)))
+        .finally(() => current && setUsersLoading(false));
+    }, 180);
+    return () => {
+      current = false;
+      window.clearTimeout(timer);
+    };
+  }, [page, query, userStatus, userRole, userPage, userRevision]);
 
   const visibleUsers = useMemo(
     () =>
@@ -204,31 +293,6 @@ export default function AdministrationPage({
     setDialog({ kind: 'create' });
   }
 
-  async function createEnrollmentToken() {
-    if (!can('agents:configure') || enrollmentBusy) return;
-    setEnrollmentBusy(true);
-    setError('');
-    try {
-      const token = await api.createAgentEnrollment();
-      setEnrollment(token);
-      notify('Enrollment token generated. Copy it now; it is shown once.');
-    } catch (requestError) {
-      setError(apiErrorMessage(requestError));
-    } finally {
-      setEnrollmentBusy(false);
-    }
-  }
-
-  async function copyEnrollmentToken() {
-    if (!enrollment?.enrollment_token) return;
-    try {
-      await navigator.clipboard.writeText(enrollment.enrollment_token);
-      notify('Enrollment token copied.');
-    } catch {
-      notify('Copy failed. Select and copy the token manually.', 'error');
-    }
-  }
-
   async function downloadArtifact(artifact: AgentArtifact) {
     try {
       const downloaded = await api.downloadAgentArtifact(artifact.id);
@@ -247,6 +311,7 @@ export default function AdministrationPage({
   }
 
   function openEdit(user: AdminUser) {
+    if (!isRoot) return;
     const role = roles.find((item) => user.roles.includes(item.name));
     setDraft({
       username: user.username,
@@ -284,7 +349,8 @@ export default function AdministrationPage({
 
   async function saveDepartmentAccess(event: FormEvent) {
     event.preventDefault();
-    if (dialog?.kind !== 'departments' || departmentAccessBusy) return;
+    if (!isRoot || dialog?.kind !== 'departments' || departmentAccessBusy)
+      return;
     setDepartmentAccessBusy(true);
     setError('');
     try {
@@ -300,11 +366,16 @@ export default function AdministrationPage({
 
   async function saveUser(event: FormEvent) {
     event.preventDefault();
-    if (!dialog || !['create', 'edit'].includes(dialog.kind)) return;
+    if (
+      userInFlight.current ||
+      !dialog ||
+      !['create', 'edit'].includes(dialog.kind)
+    )
+      return;
     if (
       dialog.kind === 'create'
         ? !can('users:create') || !can('users:administer')
-        : !can('users:edit')
+        : !isRoot
     )
       return;
     const username = draft.username.trim();
@@ -322,6 +393,12 @@ export default function AdministrationPage({
       return;
     }
     if (dialog.kind === 'create') {
+      if (!roles.find((role) => role.id === draft.role_id)?.password_policy) {
+        setError(
+          'Role password requirements are unavailable. Refresh users before creating an account.',
+        );
+        return;
+      }
       if (!/^[A-Za-z0-9._-]{3,80}$/.test(username)) {
         setError(
           'Username must be 3 to 80 characters and may use letters, numbers, dots, underscores, or hyphens.',
@@ -332,6 +409,8 @@ export default function AdministrationPage({
         username,
         email,
         displayName: draft.display_name,
+        policy: roles.find((role) => role.id === draft.role_id)
+          ?.password_policy,
       });
       if (policyErrors.length) {
         setError(policyErrors.join(' '));
@@ -346,6 +425,8 @@ export default function AdministrationPage({
         return;
       }
     }
+    userInFlight.current = true;
+    setUserBusy(true);
     try {
       const saved =
         dialog.kind === 'create'
@@ -362,7 +443,12 @@ export default function AdministrationPage({
               email: email || null,
               ...(can('users:administer') && can('roles:view')
                 ? {
-                    role_ids: [draft.role_id],
+                    ...(dialog.user.roles.includes(
+                      roles.find((item) => item.id === draft.role_id)?.name ??
+                        '',
+                    )
+                      ? {}
+                      : { role_ids: [draft.role_id] }),
                     two_factor_required: draft.two_factor_required,
                   }
                 : {}),
@@ -373,6 +459,7 @@ export default function AdministrationPage({
           : [...items, saved],
       );
       setDialog(null);
+      setUserRevision((value) => value + 1);
       notify(
         dialog.kind === 'create'
           ? 'Administrative user created.'
@@ -380,10 +467,14 @@ export default function AdministrationPage({
       );
     } catch (requestError) {
       setError(apiErrorMessage(requestError));
+    } finally {
+      userInFlight.current = false;
+      setUserBusy(false);
     }
   }
 
   async function toggleUser(user: AdminUser) {
+    if (userInFlight.current || !isRoot) return;
     const disabling = user.account_status !== 'disabled';
     if (
       disabling &&
@@ -392,6 +483,8 @@ export default function AdministrationPage({
       )
     )
       return;
+    userInFlight.current = true;
+    setUserBusy(true);
     try {
       const saved = await api.updateAdminUser(user.id, {
         is_active: !disabling,
@@ -399,21 +492,26 @@ export default function AdministrationPage({
       setUsers((items) =>
         items.map((item) => (item.id === saved.id ? saved : item)),
       );
+      setUserRevision((value) => value + 1);
       notify(
         disabling ? 'User disabled and sessions revoked.' : 'User enabled.',
       );
     } catch (requestError) {
       notify(apiErrorMessage(requestError), 'error');
+    } finally {
+      userInFlight.current = false;
+      setUserBusy(false);
     }
   }
 
   async function resetPassword(event: FormEvent) {
     event.preventDefault();
-    if (!dialog || dialog.kind !== 'reset') return;
+    if (!isRoot || !dialog || dialog.kind !== 'reset') return;
     const policyErrors = passwordPolicyErrors(draft.temporary_password, {
       username: dialog.user.username,
       email: dialog.user.email ?? '',
       displayName: dialog.user.display_name,
+      policy: dialog.user.password_policy,
     });
     if (policyErrors.length) {
       setError(policyErrors.join(' '));
@@ -433,7 +531,7 @@ export default function AdministrationPage({
         confirm_password: draft.confirm_password,
         force_change: true,
       });
-      setUsers(await api.adminUsers());
+      setUserRevision((value) => value + 1);
       setDialog(null);
       notify(
         'Temporary password set. The user must change it at next sign-in.',
@@ -457,6 +555,7 @@ export default function AdministrationPage({
 
   async function confirmAction() {
     if (
+      !isRoot ||
       !dialog ||
       (dialog.kind !== 'delete' &&
         dialog.kind !== 'reset2fa' &&
@@ -467,11 +566,11 @@ export default function AdministrationPage({
     try {
       if (dialog.kind === 'delete') {
         await api.deleteAdminUser(dialog.user.id);
-        setUsers((items) => items.filter((item) => item.id !== dialog.user.id));
+        setUserRevision((value) => value + 1);
         notify('Administrative user deleted.');
       } else if (dialog.kind === 'reset2fa') {
         await api.resetAdminTotp(dialog.user.id);
-        setUsers(await api.adminUsers());
+        setUserRevision((value) => value + 1);
         notify(
           dialog.user.two_factor_required
             ? 'Factor reset. Required MFA must be enrolled at next sign-in.'
@@ -479,15 +578,13 @@ export default function AdministrationPage({
         );
       } else if (dialog.kind === 'disable2fa') {
         await api.disableAdminTotp(dialog.user.id);
-        const saved = await api.adminUsers();
-        setUsers(saved);
+        setUserRevision((value) => value + 1);
         notify(
           'Factor disabled and sessions revoked. The administrator MFA requirement is unchanged.',
         );
       } else {
         await api.forceAdminPasswordChange(dialog.user.id);
-        const saved = await api.adminUsers();
-        setUsers(saved);
+        setUserRevision((value) => value + 1);
         notify('Password change required at next sign-in. Sessions revoked.');
       }
       setDialog(null);
@@ -496,8 +593,56 @@ export default function AdministrationPage({
     }
   }
 
+  async function profileChange(event: FormEvent) {
+    event.preventDefault();
+    if (profileBusy || !currentUser) return;
+    const username = profile.username.trim();
+    const displayName = profile.display_name.trim();
+    setError('');
+    if (!/^[A-Za-z0-9._-]{3,80}$/.test(username)) {
+      setError(
+        'Use 3–80 letters, numbers, periods, underscores or hyphens for your username.',
+      );
+      return;
+    }
+    if (displayName.length < 2 || displayName.length > 120) {
+      setError('Use 2–120 characters for your display name.');
+      return;
+    }
+    if (usernameChanged && !profilePassword) {
+      setError('Confirm your current password to change your username.');
+      return;
+    }
+    setProfileBusy(true);
+    try {
+      const result = await api.updateProfile({
+        username,
+        display_name: displayName,
+        ...(usernameChanged ? { current_password: profilePassword } : {}),
+      });
+      if (result.sessions_revoked) {
+        notify('Profile saved. Sign in again with your new username and MFA.');
+        window.location.hash = '#/login';
+      } else {
+        onProfileUpdated?.(result.user);
+        notify('Profile saved.');
+      }
+    } catch (requestError) {
+      setError(apiErrorMessage(requestError));
+    } finally {
+      setProfilePassword('');
+      setProfileBusy(false);
+    }
+  }
+
   async function passwordChange(event: FormEvent) {
     event.preventDefault();
+    if (!accountPasswordPolicy) {
+      setError(
+        'Password requirements could not be loaded. Reload this page before changing your password.',
+      );
+      return;
+    }
     if (!password.current) {
       setError('Enter your current password.');
       return;
@@ -506,6 +651,7 @@ export default function AdministrationPage({
       username: currentUser?.username,
       email: currentUser?.email ?? '',
       displayName: currentUser?.display_name,
+      policy: accountPasswordPolicy,
     });
     if (policyErrors.length) {
       setError(policyErrors.join(' '));
@@ -534,6 +680,15 @@ export default function AdministrationPage({
 
   const selectedAccountSection =
     page === 'account' ? accountSection(window.location.hash) : 'profile';
+  const accountTabs = useTabs(
+    selectedAccountSection,
+    (['profile', 'password', 'security'] as const).map((value) => ({ value })),
+    (section) => {
+      window.location.hash =
+        section === 'profile' ? '#/account' : `#/account?section=${section}`;
+    },
+    { restoreFocusKey: `account-sections:${currentUser?.id ?? ''}` },
+  );
 
   return (
     <div className="ops">
@@ -560,6 +715,13 @@ export default function AdministrationPage({
             </button>
           )}
       </div>
+      {page === 'user-management' && !isRoot && (
+        <p className="ops-access-note">
+          Editing accounts and security settings requires the root Super Admin.{' '}
+          <a href="#/account">Edit your own profile</a> in My Account. User
+          visibility and creation follow your existing permissions.
+        </p>
+      )}
       {error && !dialog && (
         <p className="ops-error" role="alert">
           {error}
@@ -575,12 +737,74 @@ export default function AdministrationPage({
             <SearchInput
               label="Search users"
               value={query}
-              onChange={(event) => setQuery(event.target.value)}
+              onChange={(event) => {
+                setQuery(event.target.value);
+                setUserPage(1);
+              }}
               placeholder="Name, username, email, role"
             />
           </div>
-          {visibleUsers.length ? (
-            <div className="ops-table">
+          <div className="ops-filters">
+            <label>
+              Status
+              <select
+                aria-label="User status filter"
+                value={userStatus}
+                onChange={(event) => {
+                  setUserStatus(event.target.value);
+                  setUserPage(1);
+                }}
+              >
+                {[
+                  'all',
+                  'active',
+                  'disabled',
+                  'locked',
+                  'password_change_required',
+                  '2fa_enrollment_required',
+                ].map((value) => (
+                  <option key={value} value={value}>
+                    {value.replaceAll('_', ' ')}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label>
+              Role
+              <select
+                aria-label="User role filter"
+                value={userRole}
+                onChange={(event) => {
+                  setUserRole(event.target.value);
+                  setUserPage(1);
+                }}
+              >
+                <option value="">All roles</option>
+                {roles
+                  .filter((role) => role.name !== 'Super Admin')
+                  .map((role) => (
+                    <option key={role.id} value={role.id}>
+                      {role.name}
+                    </option>
+                  ))}
+              </select>
+            </label>
+            <button
+              type="button"
+              onClick={() => setUserRevision((value) => value + 1)}
+            >
+              Refresh users
+            </button>
+          </div>
+          {usersLoading ? (
+            <p role="status">Loading users...</p>
+          ) : visibleUsers.length ? (
+            <div
+              className="ops-table users-table"
+              role="region"
+              aria-label="Users table"
+              tabIndex={0}
+            >
               <table>
                 <thead>
                   <tr>
@@ -620,88 +844,102 @@ export default function AdministrationPage({
                           : 'Never'}
                       </td>
                       <td>
-                        <div className="ops-actions">
-                          {can('users:edit') && (
-                            <button onClick={() => openEdit(user)}>
-                              View / Edit
-                            </button>
-                          )}
-                          {currentUser?.is_super_admin && (
-                            <button
-                              onClick={() => void openDepartmentAccess(user)}
-                            >
-                              Department Access
-                            </button>
-                          )}
-                          {currentUser?.is_super_admin && (
-                            <button onClick={() => void openActivity(user)}>
-                              View Activity
-                            </button>
-                          )}
-                          {can('users:administer') && (
-                            <button onClick={() => void toggleUser(user)}>
-                              {user.account_status === 'disabled'
-                                ? 'Enable'
-                                : 'Disable'}
-                            </button>
-                          )}
-                          {can('users:administer') && (
-                            <button
-                              onClick={() => {
-                                setDraft((value) => ({
-                                  ...value,
-                                  temporary_password: '',
-                                  confirm_password: '',
-                                }));
-                                setError('');
-                                setDialog({ kind: 'reset', user });
-                              }}
-                            >
-                              Reset Password
-                            </button>
-                          )}
-                          {can('users:administer') && (
-                            <button
-                              onClick={() => {
-                                setError('');
-                                setDialog({ kind: 'reset2fa', user });
-                              }}
-                            >
-                              Reset 2FA
-                            </button>
-                          )}
-                          {can('users:administer') && (
-                            <button
-                              onClick={() => {
-                                setError('');
-                                setDialog({ kind: 'forcepassword', user });
-                              }}
-                            >
-                              Force Password Change
-                            </button>
-                          )}
-                          {can('users:administer') && (
-                            <button
-                              onClick={() => {
-                                setError('');
-                                setDialog({ kind: 'disable2fa', user });
-                              }}
-                            >
-                              Disable factor
-                            </button>
-                          )}
-                          {can('users:delete') && (
-                            <button
-                              className="ops-danger"
-                              onClick={() => {
-                                setError('');
-                                setDialog({ kind: 'delete', user });
-                              }}
-                            >
-                              Delete
-                            </button>
-                          )}
-                        </div>
+                        {isRoot ? (
+                          <details className="ops-action-menu">
+                            <summary aria-label={`Manage ${user.display_name}`}>
+                              Manage user
+                            </summary>
+                            <div className="ops-actions">
+                              {isRoot && (
+                                <button onClick={() => openEdit(user)}>
+                                  View / Edit
+                                </button>
+                              )}
+                              {currentUser?.is_super_admin && (
+                                <button
+                                  onClick={() =>
+                                    void openDepartmentAccess(user)
+                                  }
+                                >
+                                  Department Access
+                                </button>
+                              )}
+                              {currentUser?.is_super_admin && (
+                                <button onClick={() => void openActivity(user)}>
+                                  View Activity
+                                </button>
+                              )}
+                              {isRoot && (
+                                <button
+                                  disabled={userBusy}
+                                  onClick={() => void toggleUser(user)}
+                                >
+                                  {user.account_status === 'disabled'
+                                    ? 'Enable'
+                                    : 'Disable'}
+                                </button>
+                              )}
+                              {isRoot && (
+                                <button
+                                  onClick={() => {
+                                    setDraft((value) => ({
+                                      ...value,
+                                      temporary_password: '',
+                                      confirm_password: '',
+                                    }));
+                                    setError('');
+                                    setDialog({ kind: 'reset', user });
+                                  }}
+                                >
+                                  Reset Password
+                                </button>
+                              )}
+                              {isRoot && (
+                                <button
+                                  onClick={() => {
+                                    setError('');
+                                    setDialog({ kind: 'reset2fa', user });
+                                  }}
+                                >
+                                  Reset 2FA
+                                </button>
+                              )}
+                              {isRoot && (
+                                <button
+                                  onClick={() => {
+                                    setError('');
+                                    setDialog({ kind: 'forcepassword', user });
+                                  }}
+                                >
+                                  Force Password Change
+                                </button>
+                              )}
+                              {isRoot && (
+                                <button
+                                  onClick={() => {
+                                    setError('');
+                                    setDialog({ kind: 'disable2fa', user });
+                                  }}
+                                >
+                                  Disable factor
+                                </button>
+                              )}
+                              {isRoot && (
+                                <button
+                                  className="ops-danger"
+                                  onClick={() => {
+                                    setError('');
+                                    setDialog({ kind: 'delete', user });
+                                  }}
+                                >
+                                  Delete
+                                </button>
+                              )}
+                            </div>
+                          </details>
+                        ) : (
+                          <span className="ops-hint">Read only</span>
+                        )}
                       </td>
                     </tr>
                   ))}
@@ -712,6 +950,31 @@ export default function AdministrationPage({
             <div className="ops-empty ops-empty--flat">
               <h2>No users match this search.</h2>
             </div>
+          )}
+          {userDirectory && (
+            <nav className="directory-pagination" aria-label="User pages">
+              <span>
+                {userDirectory.total} matching users - Page {userPage} of{' '}
+                {Math.max(
+                  1,
+                  Math.ceil(userDirectory.total / userDirectory.page_size),
+                )}
+              </span>
+              <button
+                disabled={userPage === 1}
+                onClick={() => setUserPage((value) => value - 1)}
+              >
+                Previous
+              </button>
+              <button
+                disabled={
+                  userPage * userDirectory.page_size >= userDirectory.total
+                }
+                onClick={() => setUserPage((value) => value + 1)}
+              >
+                Next
+              </button>
+            </nav>
           )}
         </section>
       ) : page === 'roles-permissions' ? (
@@ -840,159 +1103,171 @@ export default function AdministrationPage({
           )}
         </section>
       ) : page === 'agent-management' ? (
-        <section className="ops-panel product-form">
+        <section className="agent-workspace" aria-label="Agent administration">
           {(agentEmployeeId || agentDeviceId) && (
             <p className="ops-hint">
-              Device context selected.{' '}
-              <a href={`#/devices?${deviceContext.toString()}`}>
-                View matching enrolled devices
+              This older management link is read-only. Endpoint security actions
+              are managed from Employee 360.{' '}
+              <a
+                className="nav-action"
+                href={
+                  agentEmployeeId
+                    ? employeeDetailHash(
+                        agentEmployeeId,
+                        'agent',
+                        null,
+                        agentDeviceId,
+                      )
+                    : `#/devices?device=${encodeURIComponent(agentDeviceId ?? '')}`
+                }
+              >
+                Open Employee 360 security
               </a>
-              . Agent deployment and enrollment are organization-wide
-              operations.
             </p>
           )}
-          <h2>Windows Agent</h2>
-          <p>
-            Download the self-contained Windows Agent installer after a release
-            artifact has been built and published by an authorized release
-            process. Python, VS Code, Git, and the source repository are not
-            required on employee endpoints.
-          </p>
-          {artifacts.find(
-            (artifact) =>
-              artifact.platform === 'windows' &&
-              artifact.architecture === 'x64',
-          ) ? (
-            artifacts
-              .filter(
-                (artifact) =>
-                  artifact.platform === 'windows' &&
-                  artifact.architecture === 'x64',
-              )
-              .slice(0, 1)
-              .map((artifact) => (
-                <div className="ops-artifact" key={artifact.id}>
-                  <div>
-                    <span>Version</span>
-                    <strong>{artifact.version}</strong>
-                  </div>
-                  <div>
-                    <span>Architecture</span>
-                    <strong>{artifact.architecture}</strong>
-                  </div>
-                  <div>
-                    <span>Status</span>
-                    <strong>Available</strong>
-                  </div>
-                  <div>
-                    <span>SHA-256</span>
-                    <code>{artifact.sha256}</code>
-                  </div>
-                  <button
-                    className="ops-primary"
-                    type="button"
-                    onClick={() => downloadArtifact(artifact)}
-                  >
+          <section
+            className="ops-panel agent-security-boundary"
+            aria-labelledby="agent-protection-boundary"
+          >
+            <h2 id="agent-protection-boundary">Endpoint protection limits</h2>
+            <p>
+              Tamper protection is not enforced by the current MSI. Local
+              administrators can stop or remove the service outside the Agent
+              CLI workflow. Device-specific CLI authorization does not protect
+              Apps &amp; Features uninstall.
+            </p>
+          </section>
+          <div className="agent-administration-grid">
+            <section
+              className="ops-panel product-form"
+              aria-label="Windows Agent releases"
+            >
+              <h2>Windows Agent Releases</h2>
+              <p>
+                Published Windows packages appear here. Employee endpoints do
+                not need Python, Git or the source repository. Publication alone
+                does not verify signing or installation.
+              </p>
+              {loading ? (
+                <p role="status">Loading published releases…</p>
+              ) : artifactError ? (
+                <p>
+                  Release availability could not be verified. Refresh to retry.
+                </p>
+              ) : artifacts.some(
+                  (artifact) => artifact.platform === 'windows',
+                ) ? (
+                artifacts
+                  .filter((artifact) => artifact.platform === 'windows')
+                  .map((artifact) => (
+                    <div className="ops-artifact" key={artifact.id}>
+                      <div>
+                        <span>Version</span>
+                        <strong>{artifact.version}</strong>
+                      </div>
+                      <div>
+                        <span>Artifact</span>
+                        <strong>{artifact.filename}</strong>
+                        <small>
+                          Publication does not certify signing or service
+                          installation tests.
+                        </small>
+                      </div>
+                      <div>
+                        <span>Architecture</span>
+                        <strong>{artifact.architecture}</strong>
+                      </div>
+                      <div>
+                        <span>Status</span>
+                        <strong>Published</strong>
+                        <small>
+                          {artifact.published_at
+                            ? formatIstTimestamp(artifact.published_at)
+                            : 'Publication time not reported'}
+                        </small>
+                      </div>
+                      <div>
+                        <span>SHA-256</span>
+                        <code>{artifact.sha256}</code>
+                      </div>
+                      <button
+                        className="ops-primary"
+                        type="button"
+                        onClick={() => downloadArtifact(artifact)}
+                      >
+                        Download Windows Agent
+                      </button>
+                    </div>
+                  ))
+              ) : (
+                <div className="ops-empty ops-empty--flat">
+                  <h3>Windows Agent Build Not Published</h3>
+                  <p>
+                    No verified Windows installer artifact is available from the
+                    server manifest. This page enables downloads only after a
+                    real release artifact is published.
+                  </p>
+                  <button className="ops-primary" type="button" disabled>
                     Download Windows Agent
                   </button>
                 </div>
-              ))
-          ) : (
-            <div className="ops-empty ops-empty--flat">
-              <h2>Windows build not published yet.</h2>
-              <p>
-                No verified Windows installer artifact is available from the
-                server manifest. This page enables downloads only after a real
-                release artifact is published.
-              </p>
-              <button className="ops-primary" type="button" disabled>
-                Download Windows Agent
-              </button>
-            </div>
-          )}
-          <hr />
-          <h2>Agent enrollment</h2>
-          <p>
-            Generate a short-lived one-time token for an endpoint agent. The raw
-            token is shown once and is not stored by the browser.
-          </p>
-          <ol className="ops-list">
-            <li>Download and install the Windows Agent.</li>
-            <li>Generate a one-time enrollment token.</li>
-            <li>Enroll the Windows endpoint.</li>
-            <li>Start the LingaaSys360 Agent service.</li>
-            <li>The device appears as Unassigned.</li>
-            <li>Assign it to an employee from Devices.</li>
-          </ol>
-          <button
-            className="ops-primary"
-            type="button"
-            onClick={createEnrollmentToken}
-            disabled={enrollmentBusy || !can('agents:configure')}
-          >
-            {enrollmentBusy ? 'Generating…' : 'Generate Enrollment Token'}
-          </button>
-          {!can('agents:configure') && (
-            <p className="ops-hint">
-              Enrollment token generation requires agent configuration
-              permission.
+              )}
+            </section>
+          </div>
+          <details className="ops-panel agent-release-history">
+            <summary>
+              Release History <span className="ops-hint">Unavailable</span>
+            </summary>
+            <p>
+              Release history is unavailable. The catalog above does not report
+              withdrawal, rollout history, signing verification or supported
+              Windows-version certification.
             </p>
-          )}
-          {enrollment ? (
-            <div className="ops-token" role="status">
-              <h3>Copy this token now</h3>
-              <p>
-                {enrollment.warning} It expires at{' '}
-                {formatIstTimestamp(enrollment.expires_at)}.
-              </p>
-              <textarea
-                readOnly
-                value={enrollment.enrollment_token}
-                rows={4}
-                aria-label="One-time enrollment token"
-              />
-              <div className="ops-actions">
-                <button
-                  className="ops-primary"
-                  type="button"
-                  onClick={copyEnrollmentToken}
-                >
-                  Copy Token
-                </button>
-                <button type="button" onClick={() => setEnrollment(null)}>
-                  Dismiss Token
-                </button>
-              </div>
-            </div>
-          ) : null}
-          <hr />
-          <section aria-labelledby="agent-management-readiness">
-            <h2 id="agent-management-readiness">Management readiness</h2>
+          </details>
+          <AgentInventory
+            canRead={can('devices:view')}
+            employeeId={agentEmployeeId}
+          />
+          <details
+            className="ops-panel"
+            aria-labelledby="agent-management-readiness"
+          >
+            <summary id="agent-management-readiness">
+              Deployment capabilities & limitations
+            </summary>
+            <p>
+              Remote service control, automatic updates and monitoring
+              collectors are unavailable. Employee-bound enrollment and
+              endpoint-removal authorization are managed in Employee 360 and
+              require recent MFA.
+            </p>
             <p className="ops-hint">
               Device health, agent version, and last heartbeat are shown on
               Devices when reported by an enrolled agent. Assignment is reviewed
-              there after enrollment. The controls below require server-side
-              authorization and are not available yet.
+              there after enrollment. The standard MSI uninstall path currently
+              does not enforce endpoint-removal authorization.
             </p>
             <ul className="ops-list">
               <li>
-                Tamper protection policy and reported device status — planned.
+                Tamper protection and MSI/Apps & Features authorization — not
+                enforced; local administrators can remove the service outside
+                the Agent CLI workflow.
               </li>
               <li>
-                Device-specific maintenance or uninstall request with MFA,
-                expiry, single use, and audit — planned.
+                Employee-bound enrollment and endpoint-specific, short-lived
+                removal authorization are available in Employee 360.
               </li>
               <li>Agent update version and rollout status — planned.</li>
               <li>Device-scoped agent audit history — planned.</li>
             </ul>
-          </section>
+          </details>
         </section>
       ) : page === 'account' ? (
-        <section className="ops-panel product-form">
+        <section className="ops-panel product-form account-workspace">
           <h2>My Account</h2>
           <div
             className="ops-tabs"
-            role="tablist"
+            {...accountTabs.listProps}
             aria-label="My Account sections"
           >
             {(
@@ -1002,24 +1277,13 @@ export default function AdministrationPage({
                 ['security', 'Security / 2FA'],
               ] as const
             ).map(([section, label]) => (
-              <button
-                key={section}
-                type="button"
-                role="tab"
-                aria-selected={selectedAccountSection === section}
-                onClick={() => {
-                  window.location.hash =
-                    section === 'profile'
-                      ? '#/account'
-                      : `#/account?section=${section}`;
-                }}
-              >
+              <button key={section} {...accountTabs.getTabProps(section)}>
                 {label}
               </button>
             ))}
           </div>
           {selectedAccountSection === 'profile' && (
-            <div role="tabpanel" aria-label="Profile">
+            <div {...accountTabs.panelProps}>
               <h3>Profile</h3>
               <p>
                 <strong>{currentUser?.display_name}</strong>
@@ -1031,10 +1295,68 @@ export default function AdministrationPage({
                   ? 'Super Admin'
                   : currentUser?.roles.join(', ') || 'No role'}
               </p>
+              <form onSubmit={profileChange} noValidate>
+                <label>
+                  Edit Username
+                  <input
+                    autoComplete="username"
+                    value={profile.username}
+                    maxLength={80}
+                    onChange={(event) =>
+                      setProfile({ ...profile, username: event.target.value })
+                    }
+                  />
+                </label>
+                <label>
+                  Edit Display Name
+                  <input
+                    autoComplete="name"
+                    value={profile.display_name}
+                    maxLength={120}
+                    onChange={(event) =>
+                      setProfile({
+                        ...profile,
+                        display_name: event.target.value,
+                      })
+                    }
+                  />
+                </label>
+                {usernameChanged && (
+                  <>
+                    <p>
+                      Changing your username requires your current password and
+                      recent MFA sign-in. All sessions will be signed out after
+                      saving.
+                    </p>
+                    <label>
+                      Current Password
+                      <input
+                        type="password"
+                        autoComplete="current-password"
+                        value={profilePassword}
+                        onChange={(event) =>
+                          setProfilePassword(event.target.value)
+                        }
+                      />
+                    </label>
+                  </>
+                )}
+                {error && (
+                  <p className="ops-error" role="alert">
+                    {error}
+                  </p>
+                )}
+                <button
+                  className="ops-primary"
+                  disabled={profileBusy || !currentUser}
+                >
+                  {profileBusy ? 'Saving…' : 'Save Changes'}
+                </button>
+              </form>
             </div>
           )}
           {selectedAccountSection === 'password' && (
-            <div role="tabpanel" aria-label="Change Password">
+            <div {...accountTabs.panelProps}>
               <h3>Change Password</h3>
               <p>
                 A successful change revokes every active session, including this
@@ -1072,7 +1394,11 @@ export default function AdministrationPage({
                     }
                   />
                 </label>
-                <small>{PASSWORD_REQUIREMENTS}</small>
+                <small>
+                  {accountPasswordPolicy
+                    ? passwordRequirements(accountPasswordPolicy)
+                    : 'Loading password requirements…'}
+                </small>
                 <label>
                   Confirm New Password
                   <input
@@ -1089,22 +1415,39 @@ export default function AdministrationPage({
                     {error}
                   </p>
                 )}
-                <button className="ops-primary">Change Password</button>
+                <button
+                  className="ops-primary"
+                  disabled={!accountPasswordPolicy}
+                >
+                  Change Password
+                </button>
               </form>
             </div>
           )}
           {selectedAccountSection === 'security' && (
-            <div role="tabpanel" aria-label="Security / 2FA">
+            <div {...accountTabs.panelProps}>
               <h3>Security / 2FA</h3>
-              <p>
-                Authenticator:{' '}
-                {currentUser?.two_factor_method ?? 'Not configured'}
-              </p>
-              <p>
-                {currentUser?.two_factor_required
-                  ? 'Two-factor authentication is required for this account.'
-                  : 'Review your authenticator settings and recovery options.'}
-              </p>
+              <div className="account-security-overview">
+                <p>
+                  Current verification method:{' '}
+                  <strong>
+                    {currentUser?.two_factor_method === 'webauthn'
+                      ? 'Passkey / Security Key'
+                      : currentUser?.two_factor_method === 'totp'
+                        ? 'Authenticator App'
+                        : 'Not configured'}
+                  </strong>
+                </p>
+                <p>
+                  {currentUser?.two_factor_required
+                    ? 'Two-factor authentication is required for this account.'
+                    : 'Review your authenticator settings and recovery options.'}
+                </p>
+              </div>
+              <PasskeySecurity
+                method={currentUser?.two_factor_method}
+                onSessionsRevoked={onSessionsRevoked}
+              />
               <a href="#/settings?section=security">
                 Manage two-factor authentication →
               </a>
@@ -1115,11 +1458,17 @@ export default function AdministrationPage({
       <dialog
         ref={dialogRef}
         className="ops-dialog ops-dialog--wide"
+        aria-labelledby="administration-dialog-title"
+        aria-describedby={
+          dialog && !['create', 'edit', 'activity'].includes(dialog.kind)
+            ? 'administration-dialog-description'
+            : undefined
+        }
         onClose={() => setDialog(null)}
       >
         {dialog?.kind === 'create' || dialog?.kind === 'edit' ? (
           <form className="product-form" onSubmit={saveUser} noValidate>
-            <h2>
+            <h2 id="administration-dialog-title">
               {dialog.kind === 'create'
                 ? 'Create Administrative User'
                 : `Edit ${dialog.user.display_name}`}
@@ -1160,6 +1509,7 @@ export default function AdministrationPage({
               <label>
                 Role
                 <select
+                  aria-label="Role"
                   value={draft.role_id}
                   onChange={(event) =>
                     setDraft({ ...draft, role_id: event.target.value })
@@ -1174,6 +1524,12 @@ export default function AdministrationPage({
                       </option>
                     ))}
                 </select>
+                {dialog.kind === 'edit' && dialog.user.roles.length > 1 && (
+                  <small>
+                    Existing multiple roles are preserved unless you select a
+                    role this account does not already have.
+                  </small>
+                )}
               </label>
             )}
             {dialog.kind === 'create' && (
@@ -1192,9 +1548,12 @@ export default function AdministrationPage({
                     }
                   />
                   <small>
-                    {PASSWORD_REQUIREMENTS} Share it through an approved
-                    out-of-band process. The user must change it at first
-                    sign-in.
+                    {passwordRequirements(
+                      roles.find((role) => role.id === draft.role_id)
+                        ?.password_policy,
+                    )}{' '}
+                    Share it through an approved out-of-band process. The user
+                    must change it at first sign-in.
                   </small>
                 </label>
                 <label>
@@ -1234,16 +1593,24 @@ export default function AdministrationPage({
               </p>
             )}
             <div className="ops-actions">
-              <button type="button" onClick={() => setDialog(null)}>
+              <button
+                type="button"
+                disabled={userBusy}
+                onClick={() => setDialog(null)}
+              >
                 Cancel
               </button>
-              <button className="ops-primary">Save User</button>
+              <button className="ops-primary" disabled={userBusy}>
+                {userBusy ? 'Saving...' : 'Save User'}
+              </button>
             </div>
           </form>
         ) : dialog?.kind === 'departments' ? (
           <form className="product-form" onSubmit={saveDepartmentAccess}>
-            <h2>Department access for {dialog.user.display_name}</h2>
-            <p>
+            <h2 id="administration-dialog-title">
+              Department access for {dialog.user.display_name}
+            </h2>
+            <p id="administration-dialog-description">
               This user can access only the selected departments. Changes revoke
               their current sessions. Leave all unchecked to remove department
               access.
@@ -1301,7 +1668,9 @@ export default function AdministrationPage({
               tabIndex={-1}
               aria-hidden="true"
             />
-            <h2>Reset {dialog.user.display_name}’s password</h2>
+            <h2 id="administration-dialog-title">
+              Reset {dialog.user.display_name}’s password
+            </h2>
             <label>
               Temporary Password
               <input
@@ -1313,7 +1682,7 @@ export default function AdministrationPage({
                 }
               />
             </label>
-            <small>{PASSWORD_REQUIREMENTS}</small>
+            <small>{passwordRequirements(dialog.user.password_policy)}</small>
             <label>
               Confirm Password
               <input
@@ -1325,7 +1694,7 @@ export default function AdministrationPage({
                 }
               />
             </label>
-            <p>
+            <p id="administration-dialog-description">
               The user must change this password at the next sign-in. Existing
               sessions will be revoked.
             </p>
@@ -1343,7 +1712,9 @@ export default function AdministrationPage({
           </form>
         ) : dialog?.kind === 'activity' ? (
           <div className="product-form">
-            <h2>{dialog.user.display_name} account activity</h2>
+            <h2 id="administration-dialog-title">
+              {dialog.user.display_name} account activity
+            </h2>
             {error && (
               <p className="ops-error" role="alert">
                 {error}
@@ -1446,7 +1817,7 @@ export default function AdministrationPage({
           </div>
         ) : dialog ? (
           <div>
-            <h2>
+            <h2 id="administration-dialog-title">
               {dialog.kind === 'delete'
                 ? 'Delete account?'
                 : dialog.kind === 'reset2fa'
@@ -1455,7 +1826,7 @@ export default function AdministrationPage({
                     ? 'Disable enrolled factor?'
                     : 'Force password change?'}
             </h2>
-            <p>
+            <p id="administration-dialog-description">
               {dialog.kind === 'delete'
                 ? `Delete ${dialog.user.display_name} and revoke their sessions? Audit history is retained.`
                 : dialog.kind === 'reset2fa'

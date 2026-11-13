@@ -1,12 +1,8 @@
+import { useEffect, useRef, useState, type FormEvent, type Ref } from 'react';
 import {
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  type FormEvent,
-  type Ref,
-} from 'react';
-import { getOperationalDepartments } from '../data/operational';
+  getOperationalDepartments,
+  mapApiDepartment,
+} from '../data/operational';
 import { api, apiErrorMessage, type ApiPolicy } from '../lib/api/client';
 import Skeleton from './Skeleton';
 import { useToast } from './Toast';
@@ -76,23 +72,65 @@ export default function Policies({
   const dialogRef = useRef<HTMLDialogElement>(null);
   const deleteRef = useRef<HTMLDialogElement>(null);
   const notify = useToast();
-  const departments = getOperationalDepartments().filter(
-    (item) => item.status === 'Active',
+  const [departments, setDepartments] = useState(() =>
+    getOperationalDepartments().filter((item) => item.status === 'Active'),
   );
-
+  const [page, setPage] = useState(1);
+  const [directory, setDirectory] = useState<{
+    total: number;
+    page_size: number;
+  } | null>(null);
+  const [revision, setRevision] = useState(0);
+  const mutationInFlight = useRef(false);
   useEffect(() => {
     let current = true;
-    api
-      .policies()
-      .then((items) => current && setRecords(items))
-      .catch(
-        (requestError) => current && setError(apiErrorMessage(requestError)),
-      )
-      .finally(() => current && setLoading(false));
+    if (can('departments:view'))
+      api
+        .departments()
+        .then((items) => {
+          if (current)
+            setDepartments(
+              items
+                .filter((item) => item.status === 'active')
+                .map(mapApiDepartment),
+            );
+        })
+        .catch((reason) => current && setError(apiErrorMessage(reason)));
     return () => {
       current = false;
     };
   }, []);
+
+  useEffect(() => {
+    let current = true;
+    setLoading(true);
+    setError('');
+    const timer = window.setTimeout(() => {
+      api
+        .policyDirectory({
+          q: query,
+          status: statusFilter,
+          scope: scopeFilter,
+          page: String(page),
+          page_size: '20',
+        })
+        .then((result) => {
+          if (!current) return;
+          if (!result.items.length && page > 1)
+            setPage(Math.max(1, Math.ceil(result.total / result.page_size)));
+          else {
+            setRecords(result.items);
+            setDirectory(result);
+          }
+        })
+        .catch((reason) => current && setError(apiErrorMessage(reason)))
+        .finally(() => current && setLoading(false));
+    }, 180);
+    return () => {
+      current = false;
+      window.clearTimeout(timer);
+    };
+  }, [query, statusFilter, scopeFilter, page, revision]);
 
   useEffect(() => {
     if (draft && !dialogRef.current?.open) dialogRef.current?.showModal();
@@ -105,27 +143,7 @@ export default function Policies({
     if (!deleteTarget && deleteRef.current?.open) deleteRef.current.close();
   }, [deleteTarget]);
 
-  const visible = useMemo(
-    () =>
-      records.filter((item) => {
-        const matchesQuery = [
-          item.name,
-          item.target,
-          item.policy_type,
-          item.department_name,
-        ]
-          .join(' ')
-          .toLowerCase()
-          .includes(query.toLowerCase());
-        const matchesStatus =
-          statusFilter === 'all' ||
-          (statusFilter === 'enabled' ? item.is_active : !item.is_active);
-        const matchesScope =
-          scopeFilter === 'all' || item.scope_type === scopeFilter;
-        return matchesQuery && matchesStatus && matchesScope;
-      }),
-    [query, records, scopeFilter, statusFilter],
-  );
+  const visible = records;
 
   function payload(value: Draft) {
     return {
@@ -166,6 +184,8 @@ export default function Policies({
       setError('Choose an active department.');
       return;
     }
+    if (mutationInFlight.current) return;
+    mutationInFlight.current = true;
     setSaving(true);
     setError('');
     try {
@@ -178,18 +198,22 @@ export default function Policies({
           : [saved, ...items],
       );
       setDraft(null);
+      setRevision((value) => value + 1);
       notify(
         'Policy configuration saved and audited. Endpoint enforcement remains unavailable.',
       );
     } catch (requestError) {
       setError(apiErrorMessage(requestError));
     } finally {
+      mutationInFlight.current = false;
       setSaving(false);
     }
   }
 
   async function toggle(policy: ApiPolicy) {
-    if (!can('policies:edit')) return;
+    if (mutationInFlight.current || !can('policies:edit')) return;
+    mutationInFlight.current = true;
+    setSaving(true);
     try {
       const saved = await api.updatePolicy(policy.id, {
         ...policy,
@@ -198,23 +222,34 @@ export default function Policies({
       setRecords((items) =>
         items.map((item) => (item.id === saved.id ? saved : item)),
       );
+      setRevision((value) => value + 1);
       notify(saved.is_active ? 'Policy enabled.' : 'Policy disabled.');
     } catch (requestError) {
       notify(apiErrorMessage(requestError), 'error');
+    } finally {
+      mutationInFlight.current = false;
+      setSaving(false);
     }
   }
 
   async function remove() {
-    if (!deleteTarget || !can('policies:delete')) return;
+    if (mutationInFlight.current || !deleteTarget || !can('policies:delete'))
+      return;
+    mutationInFlight.current = true;
+    setSaving(true);
     try {
       await api.deletePolicy(deleteTarget.id);
       setRecords((items) =>
         items.filter((item) => item.id !== deleteTarget.id),
       );
       setDeleteTarget(null);
+      setRevision((value) => value + 1);
       notify('Policy deleted and the action was audited.');
     } catch (requestError) {
       notify(apiErrorMessage(requestError), 'error');
+    } finally {
+      mutationInFlight.current = false;
+      setSaving(false);
     }
   }
 
@@ -258,7 +293,10 @@ export default function Policies({
             <input
               type="search"
               value={query}
-              onChange={(event) => setQuery(event.target.value)}
+              onChange={(event) => {
+                setQuery(event.target.value);
+                setPage(1);
+              }}
               placeholder="Name, target, type, department"
             />
           </label>
@@ -266,7 +304,10 @@ export default function Policies({
             Status
             <select
               value={statusFilter}
-              onChange={(event) => setStatusFilter(event.target.value)}
+              onChange={(event) => {
+                setStatusFilter(event.target.value);
+                setPage(1);
+              }}
             >
               <option value="all">All statuses</option>
               <option value="enabled">Enabled</option>
@@ -277,7 +318,10 @@ export default function Policies({
             Scope
             <select
               value={scopeFilter}
-              onChange={(event) => setScopeFilter(event.target.value)}
+              onChange={(event) => {
+                setScopeFilter(event.target.value);
+                setPage(1);
+              }}
             >
               <option value="all">All scopes</option>
               <option value="organization">Organization</option>
@@ -335,7 +379,7 @@ export default function Policies({
                       <div className="ops-actions">
                         <button
                           type="button"
-                          disabled={!can('policies:edit')}
+                          disabled={saving || !can('policies:edit')}
                           onClick={() => {
                             if (!can('policies:edit')) return;
                             setDraft(toDraft(item));
@@ -346,7 +390,7 @@ export default function Policies({
                         </button>
                         <button
                           type="button"
-                          disabled={!can('policies:edit')}
+                          disabled={saving || !can('policies:edit')}
                           onClick={() => void toggle(item)}
                         >
                           {item.is_active ? 'Disable' : 'Enable'}
@@ -354,7 +398,7 @@ export default function Policies({
                         <button
                           type="button"
                           className="ops-danger"
-                          disabled={!can('policies:delete')}
+                          disabled={saving || !can('policies:delete')}
                           onClick={() => setDeleteTarget(item)}
                         >
                           Delete
@@ -380,11 +424,39 @@ export default function Policies({
           </div>
         )}
       </section>
+      {directory && (
+        <nav className="directory-pagination" aria-label="Policy pages">
+          <span>
+            {directory.total} matching policies - Page {page} of{' '}
+            {Math.max(1, Math.ceil(directory.total / directory.page_size))}
+          </span>
+          <button
+            disabled={loading || page === 1}
+            onClick={() => setPage((value) => value - 1)}
+          >
+            Previous
+          </button>
+          <button
+            disabled={loading || page * directory.page_size >= directory.total}
+            onClick={() => setPage((value) => value + 1)}
+          >
+            Next
+          </button>
+          <button
+            disabled={loading}
+            onClick={() => setRevision((value) => value + 1)}
+          >
+            Refresh policies
+          </button>
+        </nav>
+      )}
       <dialog
         ref={dialogRef}
         className="ops-dialog ops-dialog--wide"
         aria-label="Policy editor"
-        onClose={() => setDraft(null)}
+        onClose={() => {
+          if (!dialogRef.current?.open) setDraft(null);
+        }}
       >
         {draft && (
           <form onSubmit={save} noValidate>
@@ -406,6 +478,7 @@ export default function Policies({
             <label>
               Description
               <textarea
+                aria-label="Description"
                 value={draft.description}
                 onChange={(event) =>
                   setDraft({ ...draft, description: event.target.value })
@@ -418,6 +491,7 @@ export default function Policies({
               <label>
                 Policy Type
                 <select
+                  aria-label="Policy Type"
                   value={draft.policy_type}
                   onChange={(event) =>
                     setDraft({
@@ -436,6 +510,7 @@ export default function Policies({
               <label>
                 Action
                 <select
+                  aria-label="Policy Action"
                   value={draft.action}
                   onChange={(event) =>
                     setDraft({
@@ -472,6 +547,7 @@ export default function Policies({
             <label>
               Scope
               <select
+                aria-label="Policy Scope"
                 value={draft.scope_type}
                 onChange={(event) =>
                   setDraft({
@@ -493,6 +569,7 @@ export default function Policies({
               <label>
                 Department
                 <select
+                  aria-label="Policy Department"
                   value={draft.department_id}
                   onChange={(event) =>
                     setDraft({ ...draft, department_id: event.target.value })
@@ -515,7 +592,7 @@ export default function Policies({
                   setDraft({ ...draft, alert_enabled: event.target.checked })
                 }
               />
-              Create an alert when triggered
+              Enable alert configuration
             </label>
             <label className="ops-check">
               <input
@@ -528,8 +605,13 @@ export default function Policies({
                   })
                 }
               />
-              Send configured notification
+              Save notification preference (dispatch unavailable)
             </label>
+            <p className="ops-hint">
+              Device-status alerts require an explicit heartbeat evaluation in
+              Alerts. Other evaluation, endpoint blocking and notification
+              dispatch are unavailable.
+            </p>
             <label className="ops-check">
               <input
                 type="checkbox"
@@ -577,7 +659,7 @@ export default function Policies({
               <button onClick={() => setDeleteTarget(null)}>Cancel</button>
               <button
                 className="ops-danger"
-                disabled={!can('policies:delete')}
+                disabled={saving || !can('policies:delete')}
                 onClick={() => void remove()}
               >
                 Delete Policy

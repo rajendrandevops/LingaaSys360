@@ -15,6 +15,7 @@ export type OperationalDepartment = {
   manager: string;
   status: 'Active' | 'Inactive';
   employeeCount?: number;
+  deviceCount?: number;
 };
 export type ObservedUserSession = {
   username: string;
@@ -32,6 +33,7 @@ export type DeviceAssignment = {
   category: string;
   displayName: string;
   departmentId: string;
+  departmentName?: string;
 };
 export type ManagedDevice = {
   id: string;
@@ -67,6 +69,7 @@ export type OperationalEmployee = {
   name: string;
   displayName: string | null;
   departmentId: string;
+  status: string;
   devices: ManagedDevice[];
 };
 export type DomainPolicy = {
@@ -115,6 +118,7 @@ export function getOperationalEmployees(): OperationalEmployee[] {
       ecNumber: employee.ec_number ?? null,
       category: employee.category ?? 'Employee',
       departmentId: employee.department_id,
+      status: employee.status ?? 'active',
       devices: [],
     });
   }
@@ -135,6 +139,7 @@ export function getOperationalEmployees(): OperationalEmployee[] {
             ? null
             : assigned.displayName,
         departmentId: assigned.departmentId,
+        status: 'active',
         devices: [device],
       });
   }
@@ -144,11 +149,48 @@ export function setOperationalEmployees(next: ApiEmployee[]) {
   employees = next;
 }
 export function addOperationalEmployee(employee: ApiEmployee) {
-  employees = [...employees, employee];
-  departments = departments.map((department) =>
-    department.id === employee.department_id
-      ? { ...department, employeeCount: (department.employeeCount ?? 0) + 1 }
-      : department,
+  cacheOperationalEmployee(employee, true);
+}
+export function cacheOperationalEmployee(
+  employee: ApiEmployee,
+  created = false,
+) {
+  const previous = employees.find((item) => item.id === employee.id);
+  employees = [
+    ...employees.filter((item) => item.id !== employee.id),
+    employee,
+  ];
+  departments = departments.map((department) => ({
+    ...department,
+    employeeCount:
+      department.employeeCount === undefined || (!previous && !created)
+        ? department.employeeCount
+        : Math.max(
+            0,
+            department.employeeCount +
+              (department.id === employee.department_id &&
+              previous?.department_id !== employee.department_id
+                ? 1
+                : 0) -
+              (previous?.department_id === department.id &&
+              previous.department_id !== employee.department_id
+                ? 1
+                : 0),
+          ),
+  }));
+  devices = devices.map((device) =>
+    device.assignment?.employeeId === employee.id
+      ? {
+          ...device,
+          assignment: {
+            ...device.assignment,
+            employeeCode: employee.employee_code,
+            displayName: employee.display_name ?? employee.employee_code,
+            category: employee.category,
+            ecNumber: employee.ec_number,
+          },
+        }
+      : device,
   );
 }
 
@@ -157,9 +199,7 @@ export async function updateOperationalEmployee(
   updates: Partial<Omit<ApiEmployee, 'id'>>,
 ): Promise<ApiEmployee> {
   const saved = await api.updateEmployee(employeeId, updates);
-  employees = employees.map((employee) =>
-    employee.id === saved.id ? saved : employee,
-  );
+  cacheOperationalEmployee(saved);
   return saved;
 }
 
@@ -182,11 +222,12 @@ export function mapApiDepartment(item: ApiDepartment): OperationalDepartment {
     manager: item.manager_name,
     status: item.status === 'active' ? 'Active' : 'Inactive',
     employeeCount: item.employee_count,
+    deviceCount: item.device_count,
   };
 }
 
 function formatTimestamp(value: string | null) {
-  return formatIstTimestamp(value, '');
+  return value ? formatIstTimestamp(value, 'Timestamp unavailable') : '';
 }
 
 export function mapApiDevice(item: ApiDevice): ManagedDevice {
@@ -235,6 +276,7 @@ export function mapApiDevice(item: ApiDevice): ManagedDevice {
             category: item.employee_category ?? 'Employee',
             displayName: item.employee_name ?? item.employee_code,
             departmentId: item.department_id,
+            departmentName: item.department_name ?? undefined,
           }
         : null,
     observedSessions: [],

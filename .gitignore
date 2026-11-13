@@ -5,6 +5,7 @@ coverage/
 .agent-build-venv/
 apps/api/.venv-test/
 .local-backups/
+.local-recovery/
 __pycache__/
 .pytest_cache/
 .ruff_cache/

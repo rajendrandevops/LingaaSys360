@@ -1,22 +1,43 @@
 import { useEffect, useState } from 'react';
 import SearchInput from './SearchInput';
+import { api, apiErrorMessage, hasAccessToken } from '../lib/api/client';
+import { employeeDetailHash } from '../lib/routes';
 import {
-  api,
-  apiErrorMessage,
-  hasAccessToken,
-  type SearchResult,
-} from '../lib/api/client';
+  endpointWorkspaceHash,
+  isLoopbackSearch,
+} from '../lib/workspace-navigation';
+
+type WorkspaceResult = {
+  id: string;
+  kind: string;
+  title: string;
+  subtitle: string;
+  href: string;
+};
 
 export default function GlobalSearch({
   compact = false,
+  can,
 }: {
   compact?: boolean;
+  can: (permission: string) => boolean;
 }) {
   const [query, setQuery] = useState('');
   const [open, setOpen] = useState(false);
-  const [results, setResults] = useState<SearchResult[]>([]);
+  const [results, setResults] = useState<WorkspaceResult[]>([]);
   const [state, setState] = useState<'idle' | 'loading' | 'error'>('idle');
   const [message, setMessage] = useState('');
+  useEffect(() => {
+    const close = () => {
+      setOpen(false);
+      setQuery('');
+    };
+    window.addEventListener('hashchange', close);
+    return () => window.removeEventListener('hashchange', close);
+  }, []);
+  const permissions = ['employees:view', 'devices:view', 'departments:view']
+    .map(can)
+    .join(',');
 
   useEffect(() => {
     const needle = query.trim();
@@ -26,14 +47,74 @@ export default function GlobalSearch({
       return;
     }
     let current = true;
+    setResults([]);
+    setState('loading');
+    setMessage('');
     const timer = window.setTimeout(async () => {
-      setState('loading');
       try {
-        const records = await api.search(needle);
+        const [employeesAllowed, devicesAllowed, departmentsAllowed] =
+          permissions.split(',').map((value) => value === 'true');
+        const sources: Promise<{ items: WorkspaceResult[]; total: number }>[] =
+          [];
+        if (employeesAllowed)
+          sources.push(
+            api.employeeDirectory({ q: needle }).then((result) => ({
+              total: result.total,
+              items: result.items.map((item) => ({
+                id: item.id,
+                kind: 'Employee',
+                title: item.display_name || item.employee_code,
+                subtitle: `${item.employee_code}${item.ec_number ? ` · EC ${item.ec_number}` : ''} · ${item.department_name}`,
+                href: employeeDetailHash(item.id, null, item.department_id),
+              })),
+            })),
+          );
+        if (devicesAllowed)
+          sources.push(
+            api.deviceDirectory({ q: needle }).then((result) => ({
+              total: result.total,
+              items: result.items.map((item) => ({
+                id: item.id,
+                kind: 'Device',
+                title: item.hostname || item.device_uid,
+                subtitle: `${item.device_uid} · ${item.employee_id ? `Assigned · ${item.employee_name || item.employee_code}` : 'Unassigned'}`,
+                href: endpointWorkspaceHash(item, employeesAllowed),
+              })),
+            })),
+          );
+        if (departmentsAllowed)
+          sources.push(
+            api.departmentDirectory({ q: needle }).then((result) => ({
+              total: result.total,
+              items: result.items.map((item) => ({
+                id: item.id,
+                kind: 'Department',
+                title: item.name,
+                subtitle: item.code || item.status,
+                href: `#/departments?department=${encodeURIComponent(item.id)}&section=employees`,
+              })),
+            })),
+          );
+        const settled = await Promise.allSettled(sources);
         if (!current) return;
+        const records = settled.flatMap((item) =>
+          item.status === 'fulfilled' ? item.value.items : [],
+        );
+        const failed = settled.find((item) => item.status === 'rejected');
+        const limited = settled.some(
+          (item) =>
+            item.status === 'fulfilled' &&
+            item.value.total > item.value.items.length,
+        );
         setResults(records);
-        setState('idle');
-        setMessage('');
+        setState(failed && !records.length ? 'error' : 'idle');
+        setMessage(
+          failed?.status === 'rejected'
+            ? `Some search sources are unavailable. ${apiErrorMessage(failed.reason)}`
+            : limited
+              ? 'Showing the first 20 matches per directory. Refine your search for more results.'
+              : '',
+        );
       } catch (error) {
         if (!current) return;
         setResults([]);
@@ -45,12 +126,16 @@ export default function GlobalSearch({
       current = false;
       window.clearTimeout(timer);
     };
-  }, [query]);
+  }, [query, permissions]);
 
   const needle = query.trim();
   return (
     <div
       className={`global-search${compact ? ' global-search--compact' : ''}`}
+      onBlur={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget as Node | null))
+          setOpen(false);
+      }}
       onKeyDown={(event) => {
         if (event.key === 'Escape') {
           setOpen(false);
@@ -67,6 +152,7 @@ export default function GlobalSearch({
         }
         id={compact ? 'top-search' : 'dashboard-search'}
         autoComplete="off"
+        maxLength={120}
         value={query}
         onChange={(event) => {
           setQuery(event.target.value);
@@ -99,7 +185,7 @@ export default function GlobalSearch({
             results.map((result) => (
               <a
                 key={`${result.kind}-${result.id}`}
-                href={`#${result.href}`}
+                href={result.href}
                 onClick={() => {
                   setOpen(false);
                   setQuery('');
@@ -107,13 +193,25 @@ export default function GlobalSearch({
               >
                 <strong>{result.title}</strong>
                 <span>
-                  {result.kind === 'employee' ? 'Employee' : 'Device'} ·{' '}
-                  {result.subtitle}
+                  {result.kind} · {result.subtitle}
                 </span>
               </a>
             ))
           ) : (
-            <p>No matching persisted employee or device found.</p>
+            <p>No matching authorized records found.</p>
+          )}
+          {message && state !== 'error' && <p>{message}</p>}
+          {isLoopbackSearch(needle) && (
+            <p>
+              Loopback addresses identify the local host, not a unique endpoint.
+              Select a verified device identity.
+            </p>
+          )}
+          {results.length > 1 && (
+            <p>
+              Multiple matches — select the intended record. IP addresses may be
+              shared.
+            </p>
           )}
         </div>
       )}

@@ -7,20 +7,66 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 API = ROOT / "apps/api"
 SUPPORTED_REVISION = "9a4e2c7d1b60"
+OPTIONAL_MONITORING_REVISION = "4b7e91a0c2d3"
+OPTIONAL_WEBAUTHN_REVISION = "c7f31a9b2e60"
+REQUIRED_AGENT_AUTHORIZATION_REVISION = "e6b4a92f7c31"
+SUPPORTED_REPOSITORY_HEADS = {
+    (SUPPORTED_REVISION,),
+    (OPTIONAL_MONITORING_REVISION,),
+    (OPTIONAL_WEBAUTHN_REVISION,),
+    (REQUIRED_AGENT_AUTHORIZATION_REVISION,),
+}
 
 
 class RevisionCheckError(RuntimeError):
     """Fixed, safe diagnostics; connection exceptions must never be printed."""
 
 
-def check_revisions(current, heads, ancestors):
-    if tuple(heads) != (SUPPORTED_REVISION,):
+def check_revisions(
+    current, heads, ancestors, *, monitoring_enabled=False, webauthn_enabled=False
+):
+    heads = tuple(heads)
+    current = tuple(current)
+    if heads not in SUPPORTED_REPOSITORY_HEADS:
         raise RevisionCheckError(
             "Repository migrations differ from the supported schema. Review the application "
             "and migration together before starting development services."
         )
-    if tuple(current) == (SUPPORTED_REVISION,):
+    if heads == (REQUIRED_AGENT_AUTHORIZATION_REVISION,):
+        if current == heads:
+            return
+        if len(current) == 1 and current[0] in ancestors:
+            state = "behind the supported revision"
+        elif not current:
+            state = "missing its migration revision"
+        else:
+            state = "ahead of, unknown to, or divergent from the supported revision"
+        raise RevisionCheckError(
+            f"Database schema is {state}. Supported revision: "
+            f"{REQUIRED_AGENT_AUTHORIZATION_REVISION}. Startup has been refused. "
+            "Obtain migration approval and follow docs/local-database-recovery.md; "
+            "no migration was executed."
+        )
+    if tuple(current) == (OPTIONAL_WEBAUTHN_REVISION,) and tuple(heads) == (
+        OPTIONAL_WEBAUTHN_REVISION,
+    ):
         return
+    if webauthn_enabled:
+        raise RevisionCheckError(
+            "WebAuthn requires separately approved optional schema; no migration was executed."
+        )
+    if tuple(current) == (OPTIONAL_MONITORING_REVISION,) and tuple(heads) in {
+        (OPTIONAL_MONITORING_REVISION,),
+        (OPTIONAL_WEBAUTHN_REVISION,),
+    }:
+        return
+    if tuple(current) == (SUPPORTED_REVISION,) and not monitoring_enabled:
+        return
+    if tuple(current) == (SUPPORTED_REVISION,) and monitoring_enabled:
+        raise RevisionCheckError(
+            f"Monitoring foundation requires approved schema {OPTIONAL_MONITORING_REVISION}. "
+            "Startup has been refused; no migration was executed."
+        )
     if len(current) == 1 and current[0] in ancestors:
         state = "behind the supported revision"
     elif not current:
@@ -77,12 +123,19 @@ def inspect_revision(database_url, connect):
             "current_setting('transaction_read_only')"
         ).fetchone()
         if identity != ("lingaasys360", arguments["user"], "5432", "on"):
-            raise RevisionCheckError("Database connection identity check failed; startup refused.")
+            raise RevisionCheckError(
+                "Database connection identity check failed; startup refused."
+            )
         exists = conn.execute(
             "SELECT to_regclass('public.alembic_version') IS NOT NULL"
         ).fetchone()[0]
         revisions = (
-            tuple(row[0] for row in conn.execute("SELECT version_num FROM public.alembic_version"))
+            tuple(
+                row[0]
+                for row in conn.execute(
+                    "SELECT version_num FROM public.alembic_version"
+                )
+            )
             if exists
             else ()
         )
@@ -105,7 +158,9 @@ def repository_revisions():
     config = Config()
     config.set_main_option("script_location", str(API / "migrations"))
     scripts = ScriptDirectory.from_config(config)
-    return scripts.get_heads(), {revision.revision for revision in scripts.walk_revisions()}
+    return scripts.get_heads(), {
+        revision.revision for revision in scripts.walk_revisions()
+    }
 
 
 def main():
@@ -118,10 +173,19 @@ def main():
 
         heads, ancestors = repository_revisions()
         # Fail repository mismatch before any database connection.
-        if tuple(heads) != (SUPPORTED_REVISION,):
+        if tuple(heads) not in SUPPORTED_REPOSITORY_HEADS:
             check_revisions((), heads, ancestors)
         current = inspect_revision(load_database_url(), psycopg.connect)
-        check_revisions(current, heads, ancestors)
+        from app.core.config import Settings
+
+        settings = Settings(_env_file=API / ".env")
+        check_revisions(
+            current,
+            heads,
+            ancestors,
+            monitoring_enabled=settings.monitoring_foundation_enabled,
+            webauthn_enabled=settings.webauthn_enabled,
+        )
     except RevisionCheckError as exc:
         print(str(exc), file=sys.stderr)
         return 2
@@ -133,7 +197,11 @@ def main():
             file=sys.stderr,
         )
         return 2
-    print(f"Local database revision {SUPPORTED_REVISION}: compatible (read-only check).")
+    print(f"Local database revision {current[0]}: compatible (read-only check).")
+    if current == (SUPPORTED_REVISION,) and heads == [OPTIONAL_MONITORING_REVISION]:
+        print(
+            "Monitoring foundation remains disabled; optional migration requires separate approval."
+        )
     return 0
 
 

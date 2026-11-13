@@ -10,6 +10,7 @@ from app.core.config import get_settings
 from app.core.database import get_db
 from app.core.security import hash_token
 from app.domains.auth.service import (
+    absolute_session_deadline,
     session_satisfies_policy,
     session_timeout_minutes,
     user_permissions,
@@ -80,6 +81,10 @@ def get_current_session(
         )
         <= now
         or session.verification_attempt_count >= 5
+        or (
+            absolute_session_deadline(user, session) is not None
+            and absolute_session_deadline(user, session) <= now
+        )
         or not session_satisfies_policy(db, user, session)
     ):
         raise HTTPException(

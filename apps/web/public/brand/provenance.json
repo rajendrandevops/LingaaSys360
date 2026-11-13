@@ -1,0 +1,20 @@
+[
+  {
+    "source": "lingaasys360-original.png",
+    "target": "lingaasys360-logo.png",
+    "sourceBytes": 1452727,
+    "outputBytes": 936788,
+    "sourceSha256": "4c32d334e4a95dd5832a758182b05cf4da15199ae78b20d12f810cada9da3b66",
+    "scanlineSha256": "f4c33ead085f5965f1ca52b92cecbbb2d06a38a3bb6ae65011b836789bac5bd4",
+    "pixelDataUnchanged": true
+  },
+  {
+    "source": "lingaasys360-ui-reference.png",
+    "target": "lingaasys360-reference.png",
+    "sourceBytes": 1539413,
+    "outputBytes": 1327899,
+    "sourceSha256": "cc40e0602ff3c675fa69ada284c354146410e888cd99711e9a99d3027bd148a7",
+    "scanlineSha256": "061c2862d8aa26854c866a50a59552ab5fb4577a2c4f057bb4281e927a268de6",
+    "pixelDataUnchanged": true
+  }
+]

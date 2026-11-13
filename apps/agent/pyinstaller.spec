@@ -15,13 +15,18 @@ AGENT_VERSION = re.search(r'__version__ = "([^"]+)"', VERSION_TEXT).group(1)
 block_cipher = None
 
 a = Analysis(
-    [str(AGENT_SRC / "lingaasys_agent" / "__main__.py")],
+    [str(ROOT / "apps" / "agent" / "entrypoint.py")],
     pathex=[str(AGENT_SRC)],
     binaries=[],
     datas=[],
     hiddenimports=[
         "lingaasys_agent.windows.service",
         "lingaasys_agent.windows.win32_service",
+        "servicemanager",
+        "win32service",
+        "win32event",
+        "win32serviceutil",
+        "psutil",
     ],
     hookspath=[],
     hooksconfig={},

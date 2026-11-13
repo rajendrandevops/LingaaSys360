@@ -14,7 +14,9 @@ import {
   restoredRoute,
 } from './lib/routes';
 import { watchSession } from './lib/session';
+import type { MonitoringPageId } from './lib/api/monitoring';
 
+const GovernancePage = lazy(() => import('./components/GovernancePage'));
 const Dashboard = lazy(() => import('./components/Dashboard'));
 const Departments = lazy(() => import('./components/Departments'));
 const Devices = lazy(() => import('./components/Devices'));
@@ -27,11 +29,8 @@ const AdministrationPage = lazy(
   () => import('./components/AdministrationPage'),
 );
 const EmployeeDetail = lazy(() => import('./components/EmployeeDetail'));
-import { BrandMark, Icon } from './components/ui';
-import {
-  clearOperationalData,
-  hydrateOperationalData,
-} from './data/operational';
+import { BrandLogo, Icon } from './components/ui';
+import { clearOperationalData } from './data/operational';
 import {
   api,
   addAuthExpiredListener,
@@ -65,7 +64,6 @@ const pagePermissions: Partial<Record<PageId, string>> = {
  * `usb_events:*` catalog keys, which are retained for future policy work. */
 const superAdminOnlyPages: ReadonlySet<PageId> = new Set<PageId>([
   'usb-events',
-  'audit-logs',
 ]);
 function canViewPage(page: PageId, user: AdminUser | null) {
   if (!user) return false;
@@ -101,6 +99,35 @@ function authFromHash(): 'login' | 'verify' | null {
   return route === 'login' || route === 'verify' ? route : null;
 }
 export default function App() {
+  useEffect(() => {
+    // Keep route-heading announcements without a mouse-induced focus rectangle.
+    // Interactive controls and keyboard navigation retain their focus indicators.
+    const pointer = () => {
+      document.documentElement.dataset.navigationInput = 'pointer';
+    };
+    const keyboard = (event: KeyboardEvent) => {
+      if (
+        [
+          'Tab',
+          'Enter',
+          ' ',
+          'ArrowUp',
+          'ArrowDown',
+          'ArrowLeft',
+          'ArrowRight',
+        ].includes(event.key)
+      )
+        document.documentElement.dataset.navigationInput = 'keyboard';
+    };
+    pointer();
+    document.addEventListener('pointerdown', pointer, true);
+    document.addEventListener('keydown', keyboard, true);
+    return () => {
+      document.removeEventListener('pointerdown', pointer, true);
+      document.removeEventListener('keydown', keyboard, true);
+      delete document.documentElement.dataset.navigationInput;
+    };
+  }, []);
   const [page, setPage] = useState(routeFromHash);
   const [auth, setAuth] = useState(authFromHash);
   const [routeKey, setRouteKey] = useState(window.location.hash);
@@ -109,11 +136,14 @@ export default function App() {
     useState(employeeTabFromHash);
   const [mobileOpen, setMobileOpen] = useState(false);
   const [pinned, setPinned] = useState(
-    () => window.localStorage.getItem('lingaasys-sidebar-pinned') === 'true',
+    () => window.localStorage.getItem('lingaasys-sidebar-pinned') !== 'false',
   );
   const [expanded, setExpanded] = useState(false);
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
   const [currentUser, setCurrentUser] = useState<AdminUser | null>(null);
+  const [revokedRecoveryCodes, setRevokedRecoveryCodes] = useState<
+    string[] | null
+  >(null);
   const [theme, setTheme] = useState<'light' | 'dark'>(() =>
     window.localStorage.getItem('lingaasys-theme') === 'dark'
       ? 'dark'
@@ -204,17 +234,9 @@ export default function App() {
       };
     }
     setServiceState('loading');
-    setServiceMessage('Loading persisted records');
+    setServiceMessage('Checking session');
     api
       .me()
-      .then(async (profile) => {
-        if (!current) return profile;
-        await hydrateOperationalData(
-          profile.permissions,
-          profile.is_super_admin,
-        );
-        return profile;
-      })
       .then((profile) => {
         if (!current) return;
         setCurrentUser(profile);
@@ -236,6 +258,8 @@ export default function App() {
             (requestError as { code?: string }).code === 'signed_out'
               ? 'Signed out'
               : '',
+            (requestError as { code?: string }).code !== 'signed_out',
+            'deep-link',
           );
           return;
         }
@@ -303,8 +327,12 @@ export default function App() {
     if (!pinned)
       collapseTimer.current = window.setTimeout(() => setExpanded(false), 300);
   }
-  function redirectToLogin(message = 'Sign in required', preserveRoute = true) {
-    if (preserveRoute) rememberRoute(window.location.hash);
+  function redirectToLogin(
+    message = 'Sign in required',
+    preserveRoute = true,
+    reason: 'deep-link' | 'expired' = 'expired',
+  ) {
+    if (preserveRoute) rememberRoute(window.location.hash, reason);
     else clearReturnRoute();
     clearAccessToken();
     clearOperationalData();
@@ -331,6 +359,59 @@ export default function App() {
       redirectToLogin(message, false);
     }
   }
+  function showRevokedRecoveryCodes(codes: string[]) {
+    setRevokedRecoveryCodes(codes);
+    redirectToLogin('Authentication method updated. Sign in again.', false);
+  }
+  if (revokedRecoveryCodes)
+    return (
+      <main className="auth-page">
+        <section
+          className="auth-card"
+          aria-label="Authentication update receipt"
+          style={{ maxWidth: 470 }}
+        >
+          <div className="auth-brand">
+            <BrandLogo src={logo} organizationName={organizationName} />
+          </div>
+          <h1>Save your new recovery codes privately</h1>
+          <p>
+            Your authentication method was updated and your sessions were
+            revoked. Save these one-time codes before signing in again.
+            Reloading or closing this page discards this receipt.
+          </p>
+          <button
+            type="button"
+            className="ops-primary"
+            onClick={() => {
+              const url = URL.createObjectURL(
+                new Blob([revokedRecoveryCodes.join('\n')], {
+                  type: 'text/plain',
+                }),
+              );
+              const link = document.createElement('a');
+              link.href = url;
+              link.download = 'lingaasys360-recovery-codes.txt';
+              link.click();
+              window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+            }}
+          >
+            Download recovery codes
+          </button>
+          <button
+            type="button"
+            className="auth-secondary"
+            onClick={() => {
+              setRevokedRecoveryCodes(null);
+              clearReturnRoute();
+              window.location.hash = '#/login';
+            }}
+          >
+            I saved my codes — sign in again
+          </button>
+        </section>
+      </main>
+    );
   if (auth)
     return (
       <AuthPreview
@@ -402,20 +483,12 @@ export default function App() {
         <div
           className={`sidebar__brand${logo ? ' sidebar__brand--uploaded' : ''}`}
         >
-          {logo ? (
-            <img
-              className="brand-uploaded"
-              src={logo}
-              alt="LingaaSys360 logo"
-            />
-          ) : (
-            <>
-              <BrandMark />
-              <span className="brand-name">
-                LingaaSys<span>360</span>
-              </span>
-            </>
-          )}
+          <div className="sidebar__logo-full">
+            <BrandLogo src={logo} organizationName={organizationName} />
+          </div>
+          <div className="sidebar__logo-symbol">
+            <BrandLogo symbol src={logo} organizationName={organizationName} />
+          </div>
         </div>
         <div className="sidebar-pin-wrap">
           <button
@@ -436,7 +509,7 @@ export default function App() {
               }
             }}
           >
-            {pinned ? '●' : '○'}
+            <Icon name="pin" size={18} />
             <span>{pinned ? 'Pinned' : 'Pin navigation'}</span>
           </button>
         </div>
@@ -538,8 +611,18 @@ export default function App() {
           </div>
           <div className="topbar__trailing">
             {(currentUser?.is_super_admin ||
-              currentUser?.permissions.includes('devices:view')) && (
-              <GlobalSearch compact />
+              ['devices:view', 'employees:view', 'departments:view'].some(
+                (permission) => currentUser?.permissions.includes(permission),
+              )) && (
+              <GlobalSearch
+                compact
+                can={(permission) =>
+                  Boolean(
+                    currentUser?.is_super_admin ||
+                    currentUser?.permissions.includes(permission),
+                  )
+                }
+              />
             )}
             <button
               className="icon-button theme-toggle"
@@ -547,7 +630,7 @@ export default function App() {
               onClick={() => setTheme(theme === 'light' ? 'dark' : 'light')}
               aria-label={`Switch to ${theme === 'light' ? 'dark' : 'light'} mode`}
             >
-              {theme === 'light' ? '☾' : '☀'}
+              <Icon name={theme === 'light' ? 'moon' : 'sun'} size={20} />
             </button>
           </div>
         </header>
@@ -591,10 +674,6 @@ export default function App() {
                 <Dashboard
                   key={integrationRevision}
                   headingRef={headingRef}
-                  canSearch={
-                    currentUser.is_super_admin ||
-                    currentUser.permissions.includes('devices:view')
-                  }
                   canNavigate={(destination) =>
                     canViewPage(destination, currentUser)
                   }
@@ -638,8 +717,29 @@ export default function App() {
                 <Productivity
                   key={integrationRevision}
                   headingRef={headingRef}
+                  currentUser={currentUser}
                   can={(permission) => canPerform(currentUser, permission)}
                   isSuperAdmin={currentUser.is_super_admin}
+                />
+              ) : [
+                  'roles-permissions',
+                  'audit-logs',
+                  'alerts',
+                  'reports',
+                ].includes(page) ? (
+                <GovernancePage
+                  key={page}
+                  section={
+                    page === 'roles-permissions'
+                      ? 'roles'
+                      : page === 'audit-logs'
+                        ? 'audit'
+                        : page === 'alerts'
+                          ? 'alerts'
+                          : 'reports'
+                  }
+                  currentUser={currentUser}
+                  headingRef={headingRef}
                 />
               ) : page === 'policies' ? (
                 <Policies
@@ -651,11 +751,10 @@ export default function App() {
                 <Settings
                   headingRef={headingRef}
                   currentUser={currentUser}
-                  logo={logo}
-                  onLogoChange={setLogo}
                   onOrganizationNameChange={setOrganizationName}
                   theme={theme}
                   onThemeChange={setTheme}
+                  onSessionsRevoked={showRevokedRecoveryCodes}
                 />
               ) : [
                   'user-management',
@@ -669,12 +768,15 @@ export default function App() {
                   page={page}
                   currentUser={currentUser}
                   headingRef={headingRef}
+                  onProfileUpdated={setCurrentUser}
+                  onSessionsRevoked={showRevokedRecoveryCodes}
                 />
               ) : (
                 <MonitoringPage
                   key={routeKey}
-                  page={page}
+                  page={page as MonitoringPageId}
                   headingRef={headingRef}
+                  currentUser={currentUser}
                 />
               )}
             </Suspense>

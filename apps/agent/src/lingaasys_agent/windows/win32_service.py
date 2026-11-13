@@ -40,3 +40,6 @@ class LingaaSys360AgentService(win32serviceutil.ServiceFramework):  # type: igno
         servicemanager.LogInfoMsg(f"{SERVICE_NAME} starting")
         run_service_runtime(stop_event=self.stop_event)
         servicemanager.LogInfoMsg(f"{SERVICE_NAME} stopped")
+
+    def SvcShutdown(self):
+        self.SvcStop()

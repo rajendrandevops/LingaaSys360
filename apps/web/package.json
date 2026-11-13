@@ -4,6 +4,8 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
+    "test:monitoring": "node --test tests/monitoring.test.mjs",
+    "test:monitoring:browser": "..\\..\\.venv\\Scripts\\python.exe tests/verify_phase4c_browser.py",
     "dev": "vite --host 127.0.0.1",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "lint": "eslint .",

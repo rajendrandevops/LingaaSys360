@@ -1,13 +1,19 @@
 import uuid
 from datetime import UTC, datetime
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
-from sqlalchemy import func, select, update
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.orm import Session
 
-from app.core.audit import record_audit
+from app.core.audit import record_audit, redact_metadata
 from app.core.database import get_db
-from app.core.security import hash_password, password_policy_errors
+from app.core.security import (
+    effective_password_policy,
+    hash_password,
+    password_policy_errors,
+    roles_are_privileged,
+    user_password_policy,
+)
 from app.domains.admin.schemas import (
     PasswordReset,
     RoleWrite,
@@ -15,7 +21,8 @@ from app.domains.admin.schemas import (
     UserDepartmentAccess,
     UserUpdate,
 )
-from app.domains.auth.dependencies import request_ip, require_permissions
+from app.domains.auth.dependencies import request_ip, require_permissions, require_super_admin
+from app.domains.auth.freshness import require_recent_mfa_for_mutation
 from app.domains.auth.recovery import reset_user_two_factor
 from app.domains.auth.service import (
     BASE_PERMISSIONS,
@@ -38,7 +45,11 @@ from app.models.entities import (
     UserDepartmentAssignment,
 )
 
-router = APIRouter(prefix="/admin", tags=["administration"])
+router = APIRouter(
+    prefix="/admin",
+    tags=["administration"],
+    dependencies=[Depends(require_recent_mfa_for_mutation)],
+)
 
 DEFAULT_ROLES = {
     "Super Admin": None,
@@ -186,10 +197,23 @@ def guard_final_super_admin(db: Session, target: User, *, removing_access: bool)
         )
 
 
-def roles_by_ids(db: Session, ids: list[uuid.UUID]) -> list[Role]:
+def validate_role_grant(actor: User, permissions) -> None:
+    if not actor.is_super_admin and not {item.key for item in permissions}.issubset(
+        user_permissions(actor)
+    ):
+        raise HTTPException(403, "You cannot grant permissions beyond your own authority")
+
+
+def roles_by_ids(db: Session, ids: list[uuid.UUID], actor: User | None = None) -> list[Role]:
+    if not ids:
+        raise HTTPException(422, "Choose at least one existing role")
     roles = db.scalars(select(Role).where(Role.id.in_(ids))).all()
     if len(roles) != len(set(ids)):
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Choose existing roles")
+    if actor is not None:
+        validate_role_grant(
+            actor, [permission for role in roles for permission in role.permissions]
+        )
     return roles
 
 
@@ -198,7 +222,6 @@ def list_permissions(
     db: Session = Depends(get_db),
     _: User = Depends(require_permissions("roles:view")),
 ):
-    ensure_default_roles(db)
     return {
         "data": [
             {"key": item.key, "description": item.description}
@@ -212,7 +235,6 @@ def list_roles(
     db: Session = Depends(get_db),
     _: User = Depends(require_permissions("roles:view")),
 ):
-    ensure_default_roles(db)
     return {
         "data": [
             {
@@ -221,6 +243,9 @@ def list_roles(
                 "description": item.description,
                 "permission_keys": sorted(permission.key for permission in item.permissions),
                 "user_count": len(item.users),
+                "password_policy": effective_password_policy(
+                    privileged=roles_are_privileged([item])
+                ),
             }
             for item in db.scalars(select(Role).order_by(Role.name)).unique().all()
         ]
@@ -232,7 +257,7 @@ def create_role(
     payload: RoleWrite,
     request: Request,
     db: Session = Depends(get_db),
-    actor: User = Depends(require_permissions("roles:create")),
+    actor: User = Depends(require_super_admin),
 ):
     if db.scalar(select(Role).where(func.lower(Role.name) == payload.name.strip().lower())):
         raise HTTPException(status.HTTP_409_CONFLICT, "Role name already exists")
@@ -241,6 +266,9 @@ def create_role(
     ).all()
     if len(permissions) != len(set(payload.permission_keys)):
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "Choose existing permissions")
+    validate_role_grant(actor, permissions)
+    if payload.name.strip().casefold() in {name.casefold() for name in DEFAULT_ROLES}:
+        raise HTTPException(409, "Built-in role names are reserved")
     role = Role(
         name=payload.name.strip(), description=payload.description.strip(), permissions=permissions
     )
@@ -263,6 +291,83 @@ def create_role(
             "description": role.description,
             "permission_keys": sorted(item.key for item in role.permissions),
             "user_count": 0,
+        }
+    }
+
+
+@router.get("/users/directory")
+def user_directory(
+    q: str = Query(default="", max_length=120),
+    status_filter: str = Query(
+        default="all",
+        alias="status",
+        pattern="^(all|active|disabled|locked|password_change_required|2fa_enrollment_required)$",
+    ),
+    role_id: uuid.UUID | None = None,
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
+    db: Session = Depends(get_db),
+    actor: User = Depends(require_permissions("users:view")),
+):
+    from app.domains.devices.directory import literal_pattern
+
+    now = datetime.now(UTC)
+    filters = [User.deleted_at.is_(None), User.is_super_admin.is_(False)]
+    locked = and_(User.is_active.is_(True), User.locked_until > now)
+    unlocked = or_(User.locked_until.is_(None), User.locked_until <= now)
+    statuses = {
+        "disabled": User.is_active.is_(False),
+        "locked": locked,
+        "password_change_required": and_(
+            User.is_active.is_(True), unlocked, User.password_change_required.is_(True)
+        ),
+        "2fa_enrollment_required": and_(
+            User.is_active.is_(True),
+            unlocked,
+            User.password_change_required.is_(False),
+            User.two_factor_required.is_(True),
+            User.two_factor_method.is_(None),
+        ),
+        "active": and_(
+            User.is_active.is_(True),
+            unlocked,
+            User.password_change_required.is_(False),
+            or_(User.two_factor_required.is_(False), User.two_factor_method.is_not(None)),
+        ),
+    }
+    if status_filter != "all":
+        filters.append(statuses[status_filter])
+    if role_id:
+        filters.append(User.roles.any(Role.id == role_id))
+    if q.strip():
+        pattern = literal_pattern(q)
+        filters.append(
+            or_(
+                *(
+                    column.ilike(pattern, escape="\\")
+                    for column in (User.username, User.display_name, User.email)
+                ),
+                User.roles.any(Role.name.ilike(pattern, escape="\\")),
+            )
+        )
+    total = db.scalar(select(func.count()).select_from(User).where(*filters)) or 0
+    rows = (
+        db.scalars(
+            select(User)
+            .where(*filters)
+            .order_by(func.lower(User.display_name), User.id)
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+        )
+        .unique()
+        .all()
+    )
+    return {
+        "data": {
+            "items": [user_summary(db, item) for item in rows],
+            "total": total,
+            "page": page,
+            "page_size": page_size,
         }
     }
 
@@ -300,18 +405,19 @@ def create_user(
         duplicate = duplicate | (func.lower(User.email) == email)
     if db.scalar(select(User).where(duplicate)):
         raise HTTPException(status.HTTP_409_CONFLICT, "Username or email already exists")
+    assigned_roles = roles_by_ids(db, payload.role_ids, actor)
     errors = password_policy_errors(
         payload.temporary_password,
         username=username,
         email=email or "",
         display_name=payload.display_name,
+        policy=effective_password_policy(privileged=roles_are_privileged(assigned_roles)),
     )
     if errors:
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_ENTITY,
             {"code": "weak_password", "message": ". ".join(errors)},
         )
-    assigned_roles = roles_by_ids(db, payload.role_ids)
     grants_super_admin = any(role.name == "Super Admin" for role in assigned_roles)
     if grants_super_admin:
         raise HTTPException(
@@ -352,7 +458,9 @@ def user_departments(
     actor: User = Depends(require_permissions("users:administer")),
 ):
     if not actor.is_super_admin:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "Only Super Admin can manage department access")
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN, "Only Super Admin can manage department access"
+        )
     require_managed_user(db, user_id)
     ids = db.scalars(
         select(UserDepartmentAssignment.department_id)
@@ -371,7 +479,9 @@ def set_user_departments(
     actor: User = Depends(require_permissions("users:administer")),
 ):
     if not actor.is_super_admin:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "Only Super Admin can manage department access")
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN, "Only Super Admin can manage department access"
+        )
     target = require_managed_user(db, user_id)
     if target.is_super_admin:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Root account scope cannot be changed")
@@ -424,7 +534,7 @@ def update_user(
     payload: UserUpdate,
     request: Request,
     db: Session = Depends(get_db),
-    actor: User = Depends(require_permissions("users:edit")),
+    actor: User = Depends(require_super_admin),
 ):
     target = require_managed_user(db, user_id)
     values = payload.model_dump(exclude_unset=True)
@@ -452,7 +562,8 @@ def update_user(
                 target.two_factor_required = True
                 revoke_user_sessions_and_challenges(db, target)
     if "role_ids" in values:
-        assigned_roles = roles_by_ids(db, values.pop("role_ids"))
+        previous_password_policy = user_password_policy(target)
+        assigned_roles = roles_by_ids(db, values.pop("role_ids"), actor)
         grants_super_admin = any(role.name == "Super Admin" for role in assigned_roles)
         if grants_super_admin:
             raise HTTPException(
@@ -461,6 +572,14 @@ def update_user(
             )
         target.is_super_admin = False
         target.roles = assigned_roles
+        next_password_policy = user_password_policy(target)
+        if next_password_policy["min_length"] > previous_password_policy["min_length"] or (
+            next_password_policy["require_categories"]
+            and not previous_password_policy["require_categories"]
+        ):
+            # Hashes cannot reveal whether an earlier ordinary password qualifies.
+            # The existing required-change flow runs before privileged access.
+            target.password_change_required = True
     for key in ("is_active", "two_factor_required", "password_never_expires"):
         if key in values:
             setattr(target, key, values[key])
@@ -504,7 +623,7 @@ def reset_password(
     payload: PasswordReset,
     request: Request,
     db: Session = Depends(get_db),
-    actor: User = Depends(require_permissions("users:administer")),
+    actor: User = Depends(require_super_admin),
 ):
     target = require_managed_user(db, user_id)
     errors = password_policy_errors(
@@ -512,6 +631,7 @@ def reset_password(
         username=target.username,
         email=target.email or "",
         display_name=target.display_name,
+        policy=user_password_policy(target),
     )
     if errors:
         raise HTTPException(
@@ -553,7 +673,7 @@ def reset_two_factor(
     user_id: uuid.UUID,
     request: Request,
     db: Session = Depends(get_db),
-    actor: User = Depends(require_permissions("users:administer")),
+    actor: User = Depends(require_super_admin),
 ):
     target = require_managed_user(db, user_id)
     reset_user_two_factor(
@@ -571,7 +691,7 @@ def force_password_change(
     user_id: uuid.UUID,
     request: Request,
     db: Session = Depends(get_db),
-    actor: User = Depends(require_permissions("users:administer")),
+    actor: User = Depends(require_super_admin),
 ):
     target = require_managed_user(db, user_id)
     target.password_change_required = True
@@ -604,7 +724,7 @@ def disable_two_factor(
     user_id: uuid.UUID,
     request: Request,
     db: Session = Depends(get_db),
-    actor: User = Depends(require_permissions("users:administer")),
+    actor: User = Depends(require_super_admin),
 ):
     target = require_managed_user(db, user_id)
     enrollment = db.scalar(select(TotpEnrollment).where(TotpEnrollment.user_id == target.id))
@@ -643,7 +763,7 @@ def delete_user(
     user_id: uuid.UUID,
     request: Request,
     db: Session = Depends(get_db),
-    actor: User = Depends(require_permissions("users:delete")),
+    actor: User = Depends(require_super_admin),
 ):
     target = require_managed_user(db, user_id)
     if target.id == actor.id:
@@ -769,7 +889,7 @@ def user_activity(
                     "target_id": item.target_id,
                     "occurred_at": item.occurred_at,
                     "source_ip": item.source_ip,
-                    "metadata": item.metadata_json,
+                    "metadata": redact_metadata(item.metadata_json),
                 }
                 for item in events
             ],
@@ -808,7 +928,7 @@ def list_audit(
                 "target_id": item.target_id,
                 "occurred_at": item.occurred_at,
                 "source_ip": item.source_ip,
-                "metadata": item.metadata_json,
+                "metadata": redact_metadata(item.metadata_json),
             }
             for item in events
         ]

@@ -6,7 +6,7 @@ import pytest
 from sqlalchemy import select
 
 from app.core.config import get_settings
-from app.domains.auth import dependencies, router, service
+from app.domains.auth import dependencies, freshness, router, service
 from app.domains.settings import router as settings_router
 from app.models.entities import AuthSession, SystemSetting, User
 
@@ -14,13 +14,15 @@ BROWSER = {"Origin": "http://127.0.0.1:5173", "X-LingaaSys-Request": "browser"}
 
 
 def browser_login(client):
+    from auth_helpers import finish_fixture_mfa
+
     result = client.post(
         "/api/v1/auth/login",
         headers=BROWSER,
         json={"username": "admin", "password": "CorrectHorse!2345"},
     )
     assert result.status_code == 200
-    return result
+    return finish_fixture_mfa(client, result, BROWSER)
 
 
 @pytest.fixture
@@ -32,7 +34,7 @@ def clock(monkeypatch):
         def now(cls, tz=None):
             return instant[0] if tz else instant[0].replace(tzinfo=None)
 
-    for module in (dependencies, router, service, settings_router):
+    for module in (dependencies, freshness, router, service, settings_router):
         monkeypatch.setattr(module, "datetime", Clock)
     return instant
 
@@ -100,10 +102,19 @@ def test_pending_mfa_never_receives_application_cookie(authenticated):
         user = db.scalar(select(User).where(User.username == "admin"))
         user.two_factor_required = True
         db.commit()
-    result = browser_login(client)
-    assert result.json()["data"]["authentication_state"] == "two_factor_enrollment_required"
+    result = client.post(
+        "/api/v1/auth/login",
+        headers=BROWSER,
+        json={
+            "username": "admin",
+            "password": "CorrectHorse!2345",
+        },
+    )
+    assert result.json()["data"]["authentication_state"] == "second_factor_required"
     assert "set-cookie" not in result.headers
-    assert client.get("/api/v1/auth/me", headers=headers).status_code == 401
+    pending_headers = {"Authorization": "Bearer " + result.json()["data"]["pending_token"]}
+    assert client.get("/api/v1/auth/me", headers=pending_headers).status_code == 401
+    assert client.get("/api/v1/auth/me", headers=headers).status_code == 200
 
 
 def set_timeout(sessions, minutes):
@@ -123,6 +134,12 @@ def test_polling_and_reload_do_not_extend_five_minute_deadline(authenticated, cl
     initial = clock[0]
     for seconds in (60, 120, 240, 299):
         clock[0] = initial + timedelta(seconds=seconds)
+        for path in (
+            "/api/v1/devices/directory",
+            "/api/v1/admin/users/directory",
+            "/api/v1/monitoring/summary",
+        ):
+            assert client.get(path, headers=headers).status_code == 200
         assert client.get("/api/v1/auth/me", headers=headers).status_code == 200
         result = client.get("/api/v1/auth/session", headers=headers).json()["data"]
         assert result["timeout_seconds"] == 300
@@ -174,6 +191,14 @@ def test_policy_save_atomically_renews_saving_session_with_new_timeout(authentic
     set_timeout(sessions, 15)
     client.post("/api/v1/auth/activity", headers=headers)
     clock[0] += timedelta(minutes=6)
+    denied = client.put(
+        "/api/v1/settings/security",
+        headers=headers,
+        json={"session_timeout_minutes": 5, "password_expiry_days": 90},
+    )
+    assert denied.status_code == 403
+    login = browser_login(client)
+    headers = {"Authorization": "Bearer " + login.json()["data"]["access_token"]}
     result = client.put(
         "/api/v1/settings/security",
         headers=headers,

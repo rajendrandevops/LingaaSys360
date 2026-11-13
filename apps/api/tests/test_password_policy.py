@@ -5,11 +5,11 @@ import pytest
 from app.core.security import hash_password, password_policy_errors, verify_password
 from app.models.entities import User
 
-SHORT_PASSWORD = "Aa1!xy"
+SHORT_PASSWORD = "Aa1!x"
 VALID_16 = "Aa1!" + "x" * 12
 
 
-@pytest.mark.parametrize("length", [14, 16, 32, 64, 256, 4096])
+@pytest.mark.parametrize("length", [14, 16, 32, 64, 128])
 def test_valid_lengths_hash_without_truncation(length):
     password = "Aa1!" + "x" * (length - 4)
     assert password_policy_errors(password) == []
@@ -56,6 +56,14 @@ def test_password_text_is_not_trimmed_or_normalized():
     assert not verify_password(VALID_16, encoded)
 
 
+def test_legacy_long_hash_verification_remains_untruncated():
+    password = "Aa1!" + "x" * 4092
+    assert password_policy_errors(password) == ["Use at most 128 characters."]
+    encoded = hash_password(password)
+    assert verify_password(password, encoded)
+    assert not verify_password(password[:128], encoded)
+
+
 def test_common_and_account_specific_passwords_are_rejected():
     assert "commonly used" in " ".join(password_policy_errors("Password123456!"))
     assert "username" in " ".join(
@@ -86,7 +94,7 @@ def test_bootstrap_rejects_context_specific_password(api):
     assert password not in response.text
 
 
-@pytest.mark.parametrize("length", [5, 6, 13, 14, 16, 32, 64, 256])
+@pytest.mark.parametrize("length", [5, 6, 13, 14, 16, 32, 64, 128, 129, 256])
 def test_bootstrap_enforces_policy_without_echoing_password(api, length):
     client, _ = api
     password = "Aa1!" + "x" * max(0, length - 4)
@@ -99,9 +107,9 @@ def test_bootstrap_enforces_policy_without_echoing_password(api, length):
             "confirm_password": password,
         },
     )
-    assert response.status_code == (422 if length < 14 else 201)
+    assert response.status_code == (201 if 14 <= length <= 128 else 422)
     assert password not in response.text
-    if length >= 14:
+    if 14 <= length <= 128:
         login = client.post(
             "/api/v1/auth/login",
             json={"username": "policyowner", "password": password},
@@ -267,7 +275,7 @@ def test_admin_create_reset_and_required_change_use_new_policy(authenticated):
         },
     )
     assert changed.status_code == 200
-    reset_password = "Zz9@" + "q" * 252
+    reset_password = "Zz9@" + "q" * 124
     mismatch = client.post(
         f"/api/v1/admin/users/{user_id}/reset-password",
         headers=headers,

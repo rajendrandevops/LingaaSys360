@@ -177,7 +177,7 @@ def test_safe_service_logs_redact_credentials_and_tokens(tmp_path):
     for handler in logger.handlers:
         handler.flush()
     text = (tmp_path / "agent.log").read_text(encoding="utf-8")
-    assert "secret-value" in text  # marker redaction is conservative; callers must not log secrets.
+    assert "secret-value" not in text
     assert "LingaaSys360-Agent secret-value" not in text
     assert "enrollment_token" not in text
     assert "agent_credential" not in text

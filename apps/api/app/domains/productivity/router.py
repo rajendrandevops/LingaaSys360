@@ -8,11 +8,16 @@ from app.core.audit import record_audit
 from app.core.database import get_db
 from app.domains.auth.department_scope import require_department_scope
 from app.domains.auth.dependencies import request_ip, require_permissions
+from app.domains.auth.freshness import require_recent_mfa_for_mutation
 from app.domains.productivity import service
 from app.domains.productivity.schemas import RuleUpsert
 from app.models.entities import Department, ProductivityCategory, ProductivityRule, User
 
-router = APIRouter(prefix="/productivity", tags=["productivity"])
+router = APIRouter(
+    prefix="/productivity",
+    tags=["productivity"],
+    dependencies=[Depends(require_recent_mfa_for_mutation)],
+)
 
 
 def serialize_category(category: ProductivityCategory) -> dict:
@@ -50,7 +55,7 @@ def categories(
     db: Session = Depends(get_db),
     _: User = Depends(require_permissions("productivity:view")),
 ):
-    records = service.ensure_categories(db)
+    records = db.scalars(select(ProductivityCategory).order_by(ProductivityCategory.label)).all()
     return {"data": [serialize_category(item) for item in records]}
 
 
@@ -60,7 +65,6 @@ def rules(
     db: Session = Depends(get_db),
     user: User = Depends(require_permissions("productivity:view")),
 ):
-    service.ensure_categories(db)
     statement = select(ProductivityRule).order_by(ProductivityRule.created_at)
     if department_id is None:
         statement = statement.where(ProductivityRule.department_id.is_(None))
@@ -150,7 +154,6 @@ def resolve(
 ):
     if department_id is not None:
         require_department_scope(db, user, department_id)
-    service.ensure_categories(db)
     classification, source, rule = service.resolve_rule(
         db,
         category_id=category_id,

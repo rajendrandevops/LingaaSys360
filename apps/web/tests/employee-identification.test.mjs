@@ -28,6 +28,56 @@ function load(relative, mocks = {}) {
 }
 const dateTime = load('../src/lib/date-time.ts');
 
+test('one employee PATCH refreshes names and department counts without changing device identity', async () => {
+  let calls = 0;
+  const original = {
+    id: 'employee',
+    employee_code: 'E-01',
+    display_name: 'Before',
+    ec_number: 'EC-01',
+    department_id: 'north',
+    category: 'Employee',
+    status: 'active',
+  };
+  const data = load('../src/data/operational.ts', {
+    '../lib/api/client': {
+      api: {
+        updateEmployee: async (id, payload) => {
+          calls += 1;
+          assert.equal(id, original.id);
+          return { ...original, ...payload };
+        },
+      },
+    },
+  });
+  data.setOperationalDepartments([
+    { id: 'north', employeeCount: 1 },
+    { id: 'south', employeeCount: 0 },
+  ]);
+  data.setOperationalEmployees([original]);
+  data.setManagedDevices([
+    {
+      id: 'device',
+      deviceUid: 'unchanged-agent',
+      assignment: {
+        employeeId: 'employee',
+        departmentId: 'north',
+        employeeCode: 'E-01',
+        displayName: 'Before',
+      },
+    },
+  ]);
+  await data.updateOperationalEmployee('employee', { display_name: 'After' });
+  assert.equal(calls, 1);
+  assert.equal(data.getManagedDevices()[0].assignment.displayName, 'After');
+  assert.equal(data.getManagedDevices()[0].deviceUid, 'unchanged-agent');
+  assert.equal(data.getOperationalDepartments()[0].employeeCount, 1);
+  data.setManagedDevices([]);
+  await data.updateOperationalEmployee('employee', { department_id: 'south' });
+  assert.equal(data.getOperationalDepartments()[0].employeeCount, 0);
+  assert.equal(data.getOperationalDepartments()[1].employeeCount, 1);
+});
+
 test('nameless employee keeps UUID assignment, EC number and category in UI data', () => {
   const data = load('../src/data/operational.ts', {
     '../lib/api/client': { api: {} },
@@ -105,6 +155,31 @@ test('device connectivity mapping distinguishes missing and stale heartbeat stat
   );
 });
 
+test('received heartbeat with an unqualified timestamp is not mislabeled never received', () => {
+  const data = load('../src/data/operational.ts', {
+    '../lib/api/client': { api: {} },
+  });
+  const base = {
+    id: 'device-1',
+    device_uid: 'installation-1',
+    hostname: 'PC-1',
+    enrollment_status: 'unassigned',
+    connection_status: 'online',
+    first_seen_at: '2026-10-22T00:00:00Z',
+  };
+  assert.equal(data.mapApiDevice({ ...base, last_seen_at: null }).lastSeen, '');
+  assert.equal(
+    data.mapApiDevice({ ...base, last_seen_at: '2026-10-22T00:00:00' })
+      .lastSeen,
+    'Timestamp unavailable',
+  );
+  assert.match(
+    data.mapApiDevice({ ...base, last_seen_at: '2026-10-22T00:00:00Z' })
+      .lastSeen,
+    /IST$/,
+  );
+});
+
 async function employeeForms(hash) {
   const source = readFileSync(
     new URL('../src/components/Employees.tsx', import.meta.url),
@@ -172,12 +247,29 @@ async function employeeForms(hash) {
     exports,
     window: {
       location,
+      setTimeout: (callback) => {
+        callback();
+        return 0;
+      },
+      clearTimeout() {},
       addEventListener() {},
       removeEventListener() {},
     },
     URLSearchParams,
     require: (name) => {
       if (name.endsWith('.css')) return {};
+      if (name === '../lib/tabs')
+        return {
+          useTabs: (selected) => ({
+            listProps: { role: 'tablist' },
+            getTabProps: (value) => ({
+              role: 'tab',
+              'aria-selected': selected === value,
+            }),
+            panelProps: { role: 'tabpanel' },
+          }),
+        };
+
       if (name === 'react') return react;
       if (name === 'react/jsx-runtime')
         return { jsx, jsxs: jsx, Fragment: 'fragment' };
@@ -187,13 +279,27 @@ async function employeeForms(hash) {
           getOperationalDepartments: () => departments,
           getOperationalEmployees: () => [existing],
           addOperationalEmployee() {},
-          updateOperationalEmployee: (_id, value) => updates.push(value),
+          updateOperationalEmployee: async (_id, value) => {
+            updates.push(value);
+            requests.push({ method: 'PATCH', payload: value });
+            return { ...value, id: existing.id, ec_number: existing.ecNumber };
+          },
+          mapApiDepartment: (value) => value,
+          setOperationalDepartments() {},
           mapApiDevice: (value) => value,
           setManagedDevices() {},
         };
       if (name === '../lib/api/client')
         return {
           api: {
+            departments: async () => departments,
+            employeeDirectory: async () => ({
+              items: [],
+              total: 0,
+              page: 1,
+              page_size: 20,
+              counts: { total: 0, active: 0, inactive: 0 },
+            }),
             employeeCategories: async () => ['Employee'],
             createEmployee: async (payload) => {
               requests.push({ method: 'POST', payload });
@@ -298,5 +404,5 @@ test('global Edit Employee omits EC while retaining the returned stored value', 
   assert.equal(fixture.requests.length, 1);
   assert.equal(fixture.requests[0].payload.employee_code, 'TEST-001');
   assert.equal(Object.hasOwn(fixture.requests[0].payload, 'ec_number'), false);
-  assert.equal(fixture.updates[0].ec_number, 'EC-OLD');
+  assert.equal(Object.hasOwn(fixture.updates[0], 'ec_number'), false);
 });

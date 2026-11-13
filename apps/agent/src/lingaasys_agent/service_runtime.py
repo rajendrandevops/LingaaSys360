@@ -61,15 +61,27 @@ class AgentServiceRuntime:
         return self.stop_event.is_set()
 
     def run_once(self) -> bool:
+        if self.stop_event.is_set():
+            return False
         if self.state_store is not None:
-            self.state = self.state_store.load()
+            try:
+                self.state = self.state_store.load()
+            except (OSError, ValueError):
+                self.logger("Agent local state unreadable; administrator attention required")
+                self.wait_or_stop(self.config.max_backoff_seconds)
+                return False
         if not self.state.enrolled:
             self.logger(
                 "Agent service is not enrolled; waiting for administrator enrollment"
             )
             self.wait_or_stop(self.config.max_backoff_seconds)
             return False
-        credential = self.credential_store.load_device_credential()
+        try:
+            credential = self.credential_store.load_device_credential()
+        except (OSError, ValueError):
+            self.logger("Agent credential protection unavailable; administrator attention required")
+            self.wait_or_stop(self.config.max_backoff_seconds)
+            return False
         if not credential:
             self.logger(
                 "Agent credential unavailable; administrator attention required"
@@ -90,6 +102,7 @@ class AgentServiceRuntime:
                 service_status="running",
             )
             self.backoff = 1.0
+            self.logger("Heartbeat accepted")
             return True
         except AuthenticationRejected:
             self.logger("Agent credential rejected; administrator attention required")
@@ -102,10 +115,15 @@ class AgentServiceRuntime:
             )
             self.wait_or_stop(self.config.max_backoff_seconds)
             return False
+        except (OSError, ValueError):
+            self.logger("Agent credential or configuration unavailable; administrator attention required")
+            self.wait_or_stop(self.config.max_backoff_seconds)
+            return False
         except TransportError as exc:
             self.logger(str(exc))
             self.wait_or_stop(
                 retry_delay(self.backoff, self.config.max_backoff_seconds, self.jitter)
+                if exc.retryable else self.config.max_backoff_seconds
             )
             if exc.retryable:
                 self.backoff = min(self.config.max_backoff_seconds, self.backoff * 2)

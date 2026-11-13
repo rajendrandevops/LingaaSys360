@@ -1,6 +1,6 @@
 import uuid
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 class PolicyWrite(BaseModel):
@@ -15,6 +15,11 @@ class PolicyWrite(BaseModel):
     notification_enabled: bool = False
     is_active: bool = True
 
+    @field_validator("name", "description", "target", mode="before")
+    @classmethod
+    def normalize(cls, value):
+        return value.strip() if isinstance(value, str) else value
+
     @model_validator(mode="after")
     def validate_scope(self):
         if self.scope_type == "department" and not self.department_id:
@@ -23,4 +28,6 @@ class PolicyWrite(BaseModel):
             raise ValueError("Department must be empty for organization scope")
         if self.policy_type in {"domain", "application"} and not self.target:
             raise ValueError("Target is required for this policy type")
+        if self.policy_type == "device_status" and self.target not in (None, "", "offline"):
+            raise ValueError("Device status evaluation supports only offline heartbeat checks")
         return self

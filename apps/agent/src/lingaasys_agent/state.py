@@ -51,3 +51,7 @@ class StateStore:
         except OSError:
             pass
         tmp.replace(self.path)
+
+    def clear_enrollment(self) -> None:
+        """Remove local identity after the server authorized endpoint removal."""
+        self.path.unlink(missing_ok=True)

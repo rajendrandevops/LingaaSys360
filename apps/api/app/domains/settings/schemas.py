@@ -1,10 +1,26 @@
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, EmailStr, Field, field_validator
 
 
 class OrganizationUpdate(BaseModel):
     name: str = Field(min_length=2, max_length=160)
     contact_email: EmailStr | None = None
     timezone: str = Field(default="Asia/Kolkata", min_length=3, max_length=80)
+
+    @field_validator("name", mode="before")
+    @classmethod
+    def trim_name(cls, value):
+        return value.strip() if isinstance(value, str) else value
+
+    @field_validator("timezone")
+    @classmethod
+    def valid_timezone(cls, value):
+        from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+        try:
+            ZoneInfo(value)
+        except (ZoneInfoNotFoundError, ValueError):
+            raise ValueError("Choose an IANA timezone") from None
+        return value
 
 
 class EmailTestRequest(BaseModel):

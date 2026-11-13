@@ -7,6 +7,7 @@ import importlib.util
 import io
 import sys
 import unittest
+from itertools import pairwise
 from pathlib import Path
 
 from alembic.config import Config
@@ -21,9 +22,20 @@ MIGRATION = API / "migrations/versions/e53a7f4b2c19_employee_identification.py"
 
 
 class EmployeeSchemaContractTests(unittest.TestCase):
-    def test_employee_migration_precedes_approved_department_head(self):
+    def test_employee_migration_precedes_department_in_single_connected_history(self):
         scripts = ScriptDirectory.from_config(Config(str(API / "alembic.ini")))
-        self.assertEqual(scripts.get_heads(), ["9a4e2c7d1b60"])
+        # New additive migrations may follow department scope. Check ancestry,
+        # one connected linear graph and the original identity contract.
+        self.assertEqual(len(scripts.get_heads()), 1)
+        self.assertEqual(len(scripts.get_bases()), 1)
+        history = list(scripts.walk_revisions())
+        ids = [item.revision for item in history]
+        self.assertEqual(ids[0], scripts.get_current_head())
+        for child, parent in pairwise(history):
+            self.assertEqual(child.down_revision, parent.revision)
+            self.assertIsNone(child.dependencies)
+        self.assertIsNone(history[-1].down_revision)
+        self.assertLess(ids.index("9a4e2c7d1b60"), ids.index("e53a7f4b2c19"))
         revision = scripts.get_revision("e53a7f4b2c19")
         self.assertEqual(revision.down_revision, "c82b4e916fa0")
         self.assertIsNone(revision.dependencies)

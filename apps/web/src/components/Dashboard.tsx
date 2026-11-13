@@ -1,45 +1,60 @@
+import { pollRead } from '../lib/read-polling';
 import { useEffect, useState, type Ref } from 'react';
+import { api, ApiError, apiErrorMessage } from '../lib/api/client';
 import {
-  getManagedDevices,
-  getOperationalDepartments,
-} from '../data/operational';
-import { api, apiErrorMessage } from '../lib/api/client';
+  dashboardDeviceShare,
+  dashboardRangeError,
+  validateDashboardSummary,
+} from '../lib/dashboard-summary';
 import type { PageId } from '../navigation';
-import GlobalSearch from './GlobalSearch';
 import Skeleton from './Skeleton';
+import { Icon } from './ui';
 type Summary = Awaited<ReturnType<typeof api.monitoringSummary>>;
 type SummaryState =
   | { status: 'loading' }
   | { status: 'error'; message: string }
   | { status: 'ready'; summary: Summary };
 import './operations.css';
+import './dashboard.css';
 export default function Dashboard({
   headingRef,
-  canSearch,
   canNavigate,
 }: {
   headingRef: Ref<HTMLHeadingElement>;
-  canSearch: boolean;
   canNavigate: (page: PageId) => boolean;
 }) {
-  const devices = getManagedDevices();
-  const departments = getOperationalDepartments();
   const [state, setState] = useState<SummaryState>({ status: 'loading' });
   const [attempt, setAttempt] = useState(0);
-  useEffect(() => {
-    let current = true;
-    api
-      .monitoringSummary()
-      .then((summary) => current && setState({ status: 'ready', summary }))
-      .catch(
-        (error) =>
-          current &&
-          setState({ status: 'error', message: apiErrorMessage(error) }),
-      );
-    return () => {
-      current = false;
-    };
-  }, [attempt]);
+  const [dateFrom, setDateFrom] = useState('');
+  const [dateTo, setDateTo] = useState('');
+  const [appliedRange, setAppliedRange] = useState({ from: '', through: '' });
+  const [refreshing, setRefreshing] = useState(false);
+  const rangeError = dashboardRangeError(dateFrom, dateTo);
+  useEffect(
+    () =>
+      pollRead({
+        load: (signal) =>
+          api.monitoringSummary(
+            appliedRange.from,
+            appliedRange.through,
+            signal,
+          ),
+        onStart: () => setRefreshing(true),
+        onValue: (value) =>
+          setState({
+            status: 'ready',
+            summary: validateDashboardSummary(value),
+          }),
+        onError: (error) => {
+          setState({ status: 'error', message: apiErrorMessage(error) });
+          return !(
+            error instanceof ApiError && [401, 403, 429].includes(error.status)
+          );
+        },
+        onSettled: () => setRefreshing(false),
+      }),
+    [attempt, appliedRange.from, appliedRange.through],
+  );
   const summary = state.status === 'ready' ? state.summary : null;
   const counters = [
     [
@@ -47,68 +62,147 @@ export default function Dashboard({
       summary?.managed_devices,
       '#/devices',
       'devices',
-      'View devices',
+      'Open devices',
+      'devices',
+      'orange',
     ],
     [
       'Online',
       summary?.online_devices,
       '#/devices?status=online',
       'devices',
-      'View online devices',
+      'Online devices',
+      'online',
+      'teal',
     ],
     [
       'Offline',
       summary?.offline_devices,
       '#/devices?status=offline',
       'devices',
-      'View offline devices',
+      'Offline devices',
+      'offline',
+      'rose',
     ],
     [
-      'Stale',
-      summary?.stale_devices,
-      '#/devices?status=stale',
-      'devices',
-      'View stale devices',
+      'Employees',
+      canNavigate('employees') ? summary?.employees : null,
+      '#/employees',
+      'employees',
+      'Employees',
+      'people',
+      'blue',
     ],
     [
-      'Never connected',
-      summary?.never_connected_devices,
-      '#/devices?status=never%20connected',
-      'devices',
-      'View devices without a heartbeat',
-    ],
-    [
-      'Unassigned',
-      canNavigate('devices')
-        ? devices.filter((d) => d.enrollmentStatus === 'Unassigned').length
-        : null,
-      '#/devices?status=unassigned',
-      'devices',
-      'View unassigned devices',
+      'Departments',
+      canNavigate('departments') ? summary?.departments : null,
+      '#/departments',
+      'departments',
+      'Departments',
+      'departments',
+      'violet',
     ],
     [
       'Open Alerts',
       summary?.open_alerts,
       '#/alerts?status=open',
       'alerts',
-      'View open alerts',
+      'Open alerts',
+      'alerts',
+      'orange',
     ],
   ] as const;
   return (
     <div className="ops dashboard-command">
-      <div className="ops__heading">
+      <div className="ops__heading dashboard-heading">
         <div>
-          <p className="page__eyebrow">OVERVIEW / COMMAND CENTER</p>
           <h1 ref={headingRef} tabIndex={-1}>
             Dashboard
           </h1>
           <p className="page__description">
-            Managed-device records and monitoring readiness. Connectivity is
-            derived from server-received heartbeats.
+            Authorized devices, people and recorded alerts.
           </p>
         </div>
+        <form
+          className="dashboard-toolbar"
+          onSubmit={(event) => {
+            event.preventDefault();
+            if (rangeError || refreshing) return;
+            setState({ status: 'loading' });
+            setAppliedRange({ from: dateFrom, through: dateTo });
+            setAttempt((value) => value + 1);
+          }}
+        >
+          <div className="ops-filters dashboard-dates">
+            <label>
+              From
+              <input
+                type="date"
+                aria-describedby="dashboard-date-scope dashboard-date-error"
+                aria-invalid={Boolean(rangeError)}
+                max={dateTo || undefined}
+                value={dateFrom}
+                onChange={(event) => setDateFrom(event.target.value)}
+              />
+            </label>
+            <label>
+              To
+              <input
+                type="date"
+                aria-describedby="dashboard-date-scope dashboard-date-error"
+                aria-invalid={Boolean(rangeError)}
+                min={dateFrom || undefined}
+                value={dateTo}
+                onChange={(event) => setDateTo(event.target.value)}
+              />
+            </label>
+            <button
+              className="ops-primary"
+              type="submit"
+              disabled={refreshing || Boolean(rangeError)}
+            >
+              Apply
+            </button>
+          </div>
+          <p
+            id="dashboard-date-error"
+            className="dashboard-date-error"
+            aria-live="polite"
+          >
+            {rangeError}
+          </p>
+        </form>
       </div>
-      {canSearch && <GlobalSearch />}
+      <div className="dashboard-context">
+        <p className="ops-hint" id="dashboard-date-scope">
+          {appliedRange.from || appliedRange.through
+            ? `${appliedRange.from || 'Beginning'} – ${appliedRange.through || 'Today'}`
+            : 'All recorded dates'}{' '}
+          · UTC · Alerts &amp; usage only. Device counts are current.
+        </p>
+        {summary && (
+          <p className="dashboard-updated">
+            <span aria-hidden="true" className="dashboard-update-dot" />
+            Summary updated{' '}
+            <time
+              dateTime={summary.as_of}
+              title={new Date(summary.as_of).toLocaleString()}
+            >
+              {new Date(summary.as_of).toLocaleString([], {
+                month: 'short',
+                day: 'numeric',
+                hour: '2-digit',
+                minute: '2-digit',
+                timeZoneName: 'short',
+              })}
+            </time>
+            {refreshing && <span role="status"> · Refreshing…</span>}
+            <span className="sr-only">
+              Auto-refresh every 30 seconds while visible.
+            </span>
+          </p>
+        )}
+      </div>
       {state.status === 'loading' && (
         <section className="ops-panel" role="status" aria-busy="true">
           <p>Loading dashboard summary…</p>
@@ -134,90 +228,161 @@ export default function Dashboard({
       )}
       {summary && (
         <div className="ops-metrics ops-metrics--dashboard">
-          {counters.map(([label, value, href, destination, action]) => {
-            const content = (
-              <>
-                <span>{label}</span>
-                <strong>{value ?? 'Restricted'}</strong>
-                {canNavigate(destination) && <small>{action} →</small>}
-              </>
-            );
-            return canNavigate(destination) ? (
-              <a key={label} href={href}>
-                {content}
-              </a>
-            ) : (
-              <div key={label}>{content}</div>
-            );
-          })}
+          {counters.map(
+            ([label, value, href, destination, action, icon, tone]) => {
+              const content = (
+                <>
+                  <span className="dashboard-kpi__icon">
+                    <Icon name={icon} size={26} />
+                  </span>
+                  <span className="dashboard-kpi__copy">
+                    <span className="dashboard-kpi__label">{label}</span>
+                    <strong
+                      className={
+                        value === null ? 'dashboard-kpi__restricted' : undefined
+                      }
+                    >
+                      {value === null ? 'Restricted' : value?.toLocaleString()}
+                    </strong>
+                    <small>
+                      {label === 'Online' || label === 'Offline'
+                        ? dashboardDeviceShare(
+                            value as number,
+                            summary.managed_devices,
+                          )
+                        : label === 'Open Alerts'
+                          ? 'Stored open alerts in the selected UTC range'
+                          : 'In your authorized scope'}
+                    </small>
+                  </span>
+                </>
+              );
+              return canNavigate(destination) ? (
+                <a
+                  key={label}
+                  className={`dashboard-kpi dashboard-kpi--${tone}`}
+                  href={href}
+                  aria-label={`${action}: ${value ?? 'Restricted'}`}
+                >
+                  {content}
+                  <span className="dashboard-card-arrow" aria-hidden="true">
+                    <Icon name="chevron" size={18} />
+                  </span>
+                </a>
+              ) : (
+                <div
+                  key={label}
+                  className={`ops-metric-card dashboard-kpi dashboard-kpi--${tone}`}
+                >
+                  {content}
+                </div>
+              );
+            },
+          )}
         </div>
       )}
-      <div className="ops-grid">
-        <section className="ops-panel">
-          <h2>Active &amp; Idle Activity</h2>
-          <p>
-            Unavailable. Active and idle activity is not yet collected by the
-            agent.
-          </p>
-        </section>
+      <div className="ops-grid dashboard-signals">
         {summary && (
-          <section className="ops-panel dashboard-status-visual">
-            <h2>Device Status</h2>
-            <p>
-              {summary?.managed_devices
-                ? `${summary.online_devices} online, ${summary.stale_devices} stale, ${summary.offline_devices} offline, and ${summary.never_connected_devices} never connected.`
-                : 'No enrolled devices.'}
-            </p>
-            {canNavigate('devices') && <a href="#/devices">Open devices →</a>}
-          </section>
-        )}
-        {summary && (
-          <section className="ops-panel">
-            <h2>Alert Records</h2>
-            <p>
-              {summary?.open_alerts
-                ? String(summary?.open_alerts) + ' open alert records.'
-                : 'No open alert records in the summary.'}
-            </p>
-            <p>Alert collection and review are not yet available.</p>
-            {canNavigate('alerts') && (
-              <a href="#/alerts">Review alert readiness →</a>
+          <section className="ops-panel dashboard-connectivity">
+            <div className="dashboard-panel-heading">
+              <h2>Device connectivity</h2>
+              <Icon name="devices" />
+            </div>
+            {summary.managed_devices > 0 ? (
+              <>
+                <div className="dashboard-connectivity-total">
+                  <strong>{summary.online_devices}</strong>
+                  <span>of {summary.managed_devices} online</span>
+                </div>
+                <div
+                  className="dashboard-connectivity-bar"
+                  role="img"
+                  aria-label={`${summary.online_devices} online and ${summary.offline_devices} offline, including ${summary.stale_devices} stale and ${summary.never_connected_devices} never connected`}
+                >
+                  <span
+                    style={{
+                      width: `${Math.min(100, Math.max(0, (summary.online_devices / summary.managed_devices) * 100))}%`,
+                    }}
+                  />
+                </div>
+                <div className="dashboard-legend">
+                  <span>
+                    Online <strong>{summary.online_devices}</strong>
+                  </span>
+                  <span>
+                    Offline <strong>{summary.offline_devices}</strong>
+                  </span>
+                </div>
+                <p className="ops-hint">
+                  Based on the latest received heartbeat. Offline includes stale
+                  and never-connected devices.
+                </p>
+                <div className="dashboard-subcounts dashboard-device-details">
+                  <span>
+                    Assigned{' '}
+                    <strong>
+                      {canNavigate('devices')
+                        ? summary.assigned_devices
+                        : 'Restricted'}
+                    </strong>
+                  </span>
+                  <span>
+                    Stale <strong>{summary.stale_devices}</strong>
+                  </span>
+                  <span>
+                    Never connected{' '}
+                    <strong>{summary.never_connected_devices}</strong>
+                  </span>
+                  <span>
+                    Unassigned{' '}
+                    <strong>
+                      {canNavigate('devices')
+                        ? summary.unassigned_devices
+                        : 'Restricted'}
+                    </strong>
+                  </span>
+                </div>
+              </>
+            ) : (
+              <p className="dashboard-unavailable">
+                No managed devices in your authorized scope.
+              </p>
             )}
+            <p className="ops-hint">
+              Unknown connectivity is not reported separately. The update time
+              above is not a device heartbeat.
+            </p>
+            <details className="dashboard-summary-help">
+              <summary>Summary data limits</summary>
+              <p className="ops-hint">
+                Agent health and individual heartbeat times are not included in
+                this summary.
+              </p>
+            </details>
           </section>
         )}
-        <section className="ops-panel">
-          <h2>Department Overview</h2>
-          <p>
-            {!canNavigate('departments')
-              ? 'Department details are restricted for this role.'
-              : departments.length
-                ? `${departments.length} departments in the current session snapshot.`
-                : 'No departments created.'}
-          </p>
-          {canNavigate('departments') && (
-            <a href="#/departments">Manage departments →</a>
+        <section className="ops-panel dashboard-activity">
+          <div className="dashboard-panel-heading">
+            <h2>Activity overview</h2>
+            <span className="dashboard-availability">
+              Collection unavailable
+            </span>
+          </div>
+          <div className="dashboard-unavailable">
+            <Icon name="activity" size={36} />
+            <h3>No live activity feed</h3>
+            <p>Active and idle activity collection is not available yet.</p>
+          </div>
+          {summary?.telemetry_available && (
+            <p className="ops-hint">
+              {summary.usage_observations} stored usage observations. These do
+              not establish live collection.
+            </p>
           )}
-        </section>
-        <section className="ops-panel">
-          <h2>Agent Health</h2>
-          <p>
-            Detailed agent health is not yet available. Enrollment and heartbeat
-            connectivity do not establish device health.
-          </p>
-          {canNavigate('agent-management') && (
-            <a href="#/agent-management">Open agent management →</a>
-          )}
-        </section>
-        <section className="ops-panel">
-          <h2>Recent Activity</h2>
-          <p>
-            Monitoring collection is not yet implemented.{' '}
-            {summary?.telemetry_available
-              ? `${summary.usage_observations} stored usage observations are reported by the API; these do not establish live collection.`
-              : 'No live activity feed is available.'}
-          </p>
           {canNavigate('activity') && (
-            <a href="#/activity">Review activity readiness →</a>
+            <a className="nav-action" href="#/activity">
+              Browse stored activity →
+            </a>
           )}
         </section>
       </div>

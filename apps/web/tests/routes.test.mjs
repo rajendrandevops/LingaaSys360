@@ -230,6 +230,47 @@ test('account section routes remain distinct through refresh and direct links', 
   assert.equal(accountSection('#/account?section=unknown'), 'profile');
 });
 
+test('only fresh explicit navigation intent can override Dashboard after login', () => {
+  const common = ts.transpileModule(source, {
+    compilerOptions: { module: ts.ModuleKind.CommonJS },
+  }).outputText;
+  const values = new Map();
+  const exports = {};
+  let now = 1000000;
+  runInNewContext(common, {
+    exports,
+    Date: { now: () => now },
+    window: {
+      sessionStorage: {
+        getItem: (key) => values.get(key),
+        setItem: (key, value) => values.set(key, value),
+        removeItem: (key) => values.delete(key),
+      },
+    },
+  });
+  values.set('lingaasys-return-route', '#/reports');
+  assert.equal(exports.restoredRoute(), '#/dashboard');
+  exports.rememberRoute('#/reports', 'deep-link');
+  assert.equal(
+    exports.restoredRoute(() => true),
+    '#/reports',
+  );
+  assert.equal(exports.restoredRoute(), '#/dashboard');
+  exports.rememberRoute('#/devices', 'expired');
+  assert.equal(
+    exports.restoredRoute(() => false),
+    '#/dashboard',
+  );
+  exports.rememberRoute('#/devices', 'expired');
+  now += 16 * 60 * 1000;
+  assert.equal(exports.restoredRoute(), '#/dashboard');
+  exports.rememberRoute('#/reports', 'expired');
+  exports.clearReturnRoute();
+  assert.equal(exports.restoredRoute(), '#/dashboard');
+  values.set('lingaasys-return-intent', 'broken-json');
+  assert.equal(exports.restoredRoute(), '#/dashboard');
+});
+
 test('independent employees and department counts hydrate from persisted API records', async () => {
   const source = readFileSync(
     new URL('../src/data/operational.ts', import.meta.url),

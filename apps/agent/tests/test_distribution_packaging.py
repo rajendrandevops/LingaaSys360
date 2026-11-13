@@ -39,7 +39,7 @@ def test_package_config_excludes_sensitive_inputs():
 
 def test_windows_build_script_refuses_unsupported_host_and_uses_isolated_env():
     script = read("apps/agent/scripts/build_windows.ps1")
-    assert '$IsWindows -ne $true' in script
+    assert '[PlatformID]::Win32NT' in script
     assert "python -m venv" in script
     assert "Python 3.12 is required" in script
     assert "pyinstaller.spec" in script
@@ -47,7 +47,7 @@ def test_windows_build_script_refuses_unsupported_host_and_uses_isolated_env():
 
 def test_installer_config_references_programfiles_and_programdata():
     wxs = read("apps/agent/packaging/windows/LingaaSys360Agent.wxs")
-    assert "ProgramFilesFolder" in wxs
+    assert "ProgramFiles64Folder" in wxs
     assert "CommonAppDataFolder" in wxs
     assert "LingaaSys360Agent" in wxs
     assert "LocalService" in wxs

@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
+import { Blob } from 'node:buffer';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import test from 'node:test';
-import { URL } from 'node:url';
+import { URL, URLSearchParams } from 'node:url';
 import { runInNewContext } from 'node:vm';
 import ts from 'typescript';
 
@@ -13,6 +14,7 @@ function load(source, globals = {}) {
     compilerOptions: {
       module: ts.ModuleKind.CommonJS,
       target: ts.ScriptTarget.ES2022,
+      jsx: ts.JsxEmit.ReactJSX,
     },
   });
   const exports = {};
@@ -29,6 +31,9 @@ const passwordPolicy = load(
     new URL('../src/lib/password-policy.ts', import.meta.url),
     'utf8',
   ),
+);
+const apiErrorHelpers = load(
+  readFileSync(new URL('../src/lib/api/errors.ts', import.meta.url), 'utf8'),
 );
 
 test('verification accepts TOTP or correctly shaped recovery codes only', () => {
@@ -56,19 +61,26 @@ function client(globals = {}) {
   ).replaceAll('import.meta.env', '({ DEV: false })');
   const client = load(source, {
     require: (name) => {
-      assert.equal(name, '../authentication');
-      return {
-        challengeExpired: (deadline) => challengeExpired(deadline, now),
-      };
+      if (name === '../authentication')
+        return {
+          challengeExpired: (deadline) => challengeExpired(deadline, now),
+        };
+      if (name === './errors') return apiErrorHelpers;
+      assert.fail(`Unexpected API client dependency: ${name}`);
     },
     Date: class extends Date {
       static now() {
         return now;
       }
     },
+    AbortController: globalThis.AbortController,
+    DOMException: globalThis.DOMException,
+    setTimeout: globalThis.setTimeout,
+    clearTimeout: globalThis.clearTimeout,
     Headers: globalThis.Headers,
     FormData: globalThis.FormData,
     URL,
+    URLSearchParams,
     fetch: async (url, init) => {
       requests.push({ url, init });
       const reply = replies.shift();
@@ -82,6 +94,7 @@ function client(globals = {}) {
         status: reply.status ?? 200,
         ok: (reply.status ?? 200) < 400,
         json: async () => reply.body,
+        blob: async () => reply.blob,
       };
     },
     ...globals,
@@ -102,6 +115,65 @@ const pending = {
   method: 'totp',
   expires_in_seconds: 60,
 };
+
+test('PDF export posts only report filters and preserves protected blob transport', async () => {
+  const c = client();
+  const blob = new Blob(['isolated transport fixture'], {
+    type: 'application/pdf',
+  });
+  c.replies.push({ blob });
+  const result = await c.api.exportPdfReport({
+    kind: 'assignments',
+    q: 'North & West',
+    date_from: '2026-01-01',
+    date_to: '2026-01-31',
+    page: '4',
+    page_size: '20',
+    department_id: 'ignored',
+  });
+  assert.equal(result.blob, blob);
+  assert.equal(result.filename, 'lingaasys360-assignments.pdf');
+  const { url, init } = c.requests[0];
+  assert.equal(url, '/api/v1/governance/reports/pdf');
+  assert.equal(init.method, 'POST');
+  assert.equal(init.credentials, 'include');
+  assert.equal(init.cache, 'no-store');
+  assert.equal(init.headers.get('X-LingaaSys-Request'), 'browser');
+  assert.deepEqual(JSON.parse(init.body), {
+    kind: 'assignments',
+    q: 'North & West',
+    date_from: '2026-01-01',
+    date_to: '2026-01-31',
+  });
+});
+
+test('PDF export rejects unsupported types and unexpected response content', async () => {
+  const c = client();
+  await assert.rejects(
+    c.api.exportPdfReport({ kind: '../../secret' }),
+    /does not support/,
+  );
+  assert.equal(c.requests.length, 0);
+  c.replies.push({ blob: new Blob(['<html>'], { type: 'text/html' }) });
+  await assert.rejects(c.api.exportPdfReport({}), /did not return a PDF/);
+});
+
+test('PDF errors preserve authentication and validation error messages', async () => {
+  for (const status of [401, 403, 404, 409, 422, 503]) {
+    const c = client();
+    c.replies.push({
+      status,
+      body: {
+        error: { code: 'fixture_error', message: 'Fixture export refused' },
+      },
+    });
+    await assert.rejects(c.api.exportPdfReport({ kind: 'alerts' }), (error) => {
+      assert.equal(error.status, status);
+      assert.equal(error.message, 'Fixture export refused');
+      return true;
+    });
+  }
+});
 
 test('pending tokens remain in memory and never become bearer authorization', async () => {
   const c = client();
@@ -143,6 +215,70 @@ test('successful MFA clears the pending token and permits authenticated APIs', a
   assert.equal(c.hasAccessToken(), true);
   await c.api.me();
   assert.equal(c.requests[2].init.headers.has('Authorization'), false);
+});
+
+test('MFA password continuation remains pending until the required password changes', async () => {
+  const c = client();
+  c.replies.push(
+    { body: { data: pending } },
+    {
+      body: {
+        data: {
+          ...pending,
+          authentication_state: 'password_change_required',
+          pending_token: 'isolated-verified-password-continuation',
+          recovery_codes: ['ISOLATED-TEST-CODE'],
+        },
+      },
+    },
+    {
+      body: {
+        data: {
+          ...pending,
+          authentication_state: 'authenticated',
+          pending_token: null,
+          access_token: 'isolated-post-change-session',
+        },
+      },
+    },
+  );
+  await c.api.login({ username: 'isolated', password: 'synthetic' });
+  const verified = await c.api.verifyChallengeTotp('123456');
+  assert.equal(verified.recovery_codes.length, 1);
+  assert.equal(c.pendingAuthentication().state, 'password_change_required');
+  assert.equal(c.hasAccessToken(), false);
+  await c.api.pendingPasswordChange(
+    'synthetic-new-password',
+    'synthetic-new-password',
+  );
+  assert.equal(
+    JSON.parse(c.requests[2].init.body).pending_token,
+    'isolated-verified-password-continuation',
+  );
+  assert.equal(c.requests[2].init.headers.has('Authorization'), false);
+  assert.equal(c.pendingAuthentication().token, null);
+  assert.equal(c.hasAccessToken(), true);
+});
+
+test('profile username change uses the cookie API and clears authentication after revocation', async () => {
+  const c = client();
+  c.replies.push({ body: { data: { username: 'isolated' } } });
+  await c.api.me();
+  c.replies.push({
+    body: {
+      data: { user: { username: 'new-isolated' }, sessions_revoked: true },
+    },
+  });
+  await c.api.updateProfile({
+    username: 'new-isolated',
+    display_name: 'Fixture Name',
+    current_password: 'fixture-only-password',
+  });
+  assert.equal(c.requests[1].url, '/api/v1/auth/profile');
+  assert.equal(c.requests[1].init.method, 'PATCH');
+  assert.equal(c.requests[1].init.credentials, 'include');
+  assert.equal(c.requests[1].init.headers.has('Authorization'), false);
+  assert.equal(c.hasAccessToken(), false);
 });
 
 test('locked challenges clear pending authentication without sending more setup requests', async () => {
@@ -193,6 +329,13 @@ function renderAuth(state, token = 'synthetic-pending-token') {
     window: { location: { hash: '#/verify' } },
     require: (name) => {
       if (name.endsWith('.css')) return {};
+      if (name === '../lib/webauthn')
+        return {
+          browserCeremony: () => {
+            throw new Error('Unexpected ceremony in TOTP-only fixture');
+          },
+        };
+      if (name === './PasskeySecurity') return { default: () => null };
       if (name === '../lib/routes')
         return { restoredRoute: () => '#/dashboard' };
       if (name === '../lib/authentication') return { validVerificationCode };
@@ -204,7 +347,9 @@ function renderAuth(state, token = 'synthetic-pending-token') {
           clearAccessToken: () => {},
         };
       if (name === './ui')
-        return { BrandMark: () => createElement('span', null, 'Brand') };
+        return {
+          BrandLogo: () => createElement('span', null, 'LingaaSys360'),
+        };
       if (['react', 'react/jsx-runtime', 'qrcode'].includes(name))
         return require(name);
       throw new Error(`Unexpected test import: ${name}`);
@@ -215,26 +360,100 @@ function renderAuth(state, token = 'synthetic-pending-token') {
   );
 }
 
+test('recovery failures use concise assistance instead of exposing internal details', () => {
+  const source = readFileSync(
+    new URL('../src/components/AuthPreview.tsx', import.meta.url),
+    'utf8',
+  );
+  const presentation = load(source, {
+    require: (name) => {
+      if (name.endsWith('.css')) return {};
+      if (name === '../lib/webauthn')
+        return {
+          browserCeremony: () => {
+            throw new Error('Unexpected ceremony in TOTP-only fixture');
+          },
+        };
+      if (name === './PasskeySecurity') return { default: () => null };
+      if (name === '../lib/api/client')
+        return { apiErrorMessage: (error) => error.message };
+      return {};
+    },
+  });
+  assert.equal(
+    presentation.authErrorMessage({
+      code: 'mfa_recovery_required',
+      message: 'Root administrators must use internal recovery procedures.',
+    }),
+    'Unable to verify your account. Contact your IT administrator.',
+  );
+  assert.equal(
+    presentation.authErrorMessage({
+      code: 'verification_invalid',
+      message: 'The verification code is incorrect.',
+    }),
+    'The verification code is incorrect.',
+  );
+});
+
 test('required enrollment renders setup controls and recovery guidance without secrets', () => {
   const html = renderAuth('two_factor_enrollment_required');
-  assert.match(html, /Secure your account/);
+  assert.match(html, /Set up your authenticator/);
   assert.match(html, /Restart setup/);
   assert.match(html, /Cancel and sign out/);
-  assert.match(html, /Required MFA cannot be skipped/);
+  assert.match(
+    html,
+    /Having trouble verifying\? Contact your IT administrator\./,
+  );
+  assert.doesNotMatch(
+    html,
+    /Root administrators|documented local|Required MFA cannot be skipped/,
+  );
   assert.doesNotMatch(html, /synthetic-pending-token|otpauth:\/\//);
 });
 
-test('required password change presents the shared policy without a fixed maximum', () => {
+test('required password change presents the shared policy without native input truncation', () => {
   const html = renderAuth('password_change_required');
   assert.ok(html.includes(passwordPolicy.PASSWORD_REQUIREMENTS));
   assert.equal(html.includes('maxLength='), false);
   assert.equal(html.includes('minLength='), false);
 });
 
+test('password policy is fetched again instead of reusing stale role metadata', async () => {
+  const c = client();
+  c.replies.push({
+    body: {
+      data: { min_length: 14, max_length: 128, require_categories: true },
+    },
+  });
+  assert.equal((await c.api.passwordPolicy()).min_length, 14);
+  c.replies.push({
+    body: {
+      data: { min_length: 6, max_length: 128, require_categories: false },
+    },
+  });
+  assert.equal((await c.api.passwordPolicy()).min_length, 6);
+  assert.equal(c.requests.length, 2);
+  assert.ok(
+    c.requests.every((item) => item.url.endsWith('/auth/password-policy')),
+  );
+});
+
 test('second factor screen offers recovery-code login', () => {
   const html = renderAuth('second_factor_required');
   assert.match(html, /Use a recovery code/);
   assert.match(html, /Verify and continue/);
+  assert.match(html, /Verify your identity/);
+  assert.match(
+    html,
+    /Enter the six-digit verification code from your authenticator app\./,
+  );
+  assert.match(html, /Sign in with another account/);
+  assert.match(html, /aria-describedby="auth-verification-description"/);
+  assert.doesNotMatch(
+    html,
+    /Root administrators|documented local|Required MFA cannot be skipped/,
+  );
   assert.doesNotMatch(html, /Restart setup/);
 });
 
@@ -337,4 +556,130 @@ test('offline logout cannot silently restore a still-valid server cookie', async
   });
   await c.api.login({ username: 'isolated', password: 'synthetic' });
   assert.equal(storage.has('lingaasys-signed-out'), false);
+});
+
+test('paged directories encode filters and current summary dates without mutation requests', async () => {
+  const c = client();
+  c.replies.push(
+    ...Array.from({ length: 3 }, () => ({
+      body: { data: { items: [], total: 0 } },
+    })),
+  );
+  await c.api.deviceDirectory({
+    q: 'Name & IP',
+    departmentId: 'department',
+    employeeId: 'employee',
+    view: 'Offline',
+    page: 3,
+  });
+  await c.api.adminUserDirectory({
+    q: 'Person & Role',
+    roleId: 'role',
+    status: 'disabled',
+    page: 2,
+  });
+  await c.api.monitoringSummary('2026-10-01', '2026-10-15');
+  const devices = new URL(c.requests[0].url, 'http://fixture');
+  assert.equal(devices.pathname, '/api/v1/devices/directory');
+  assert.equal(devices.searchParams.get('q'), 'Name & IP');
+  assert.equal(devices.searchParams.get('view'), 'Offline');
+  assert.equal(devices.searchParams.get('page'), '3');
+  assert.equal(devices.searchParams.get('page_size'), '20');
+  const users = new URL(c.requests[1].url, 'http://fixture');
+  assert.equal(users.searchParams.get('status'), 'disabled');
+  assert.equal(users.searchParams.get('role_id'), 'role');
+  const summary = new URL(c.requests[2].url, 'http://fixture');
+  assert.equal(summary.searchParams.get('date_from'), '2026-10-01');
+  assert.equal(summary.searchParams.get('date_to'), '2026-10-15');
+  assert.ok(
+    c.requests.every(
+      ({ init }) => !init.body && (!init.method || init.method === 'GET'),
+    ),
+  );
+});
+
+test('replacement enrollment and revocation use explicit protected mutation contracts', async () => {
+  const c = client();
+  c.replies.push({ body: { data: {} } }, { status: 204 });
+  await c.api.createAgentEnrollment('fixture-device');
+  await c.api.revokeAgentCredential('fixture-device');
+  assert.equal(c.requests[0].init.method, 'POST');
+  assert.equal(
+    JSON.parse(c.requests[0].init.body).replacement_device_id,
+    'fixture-device',
+  );
+  assert.match(
+    c.requests[1].url,
+    /devices\/fixture-device\/agent-credential\/revoke$/,
+  );
+  assert.equal(c.requests[1].init.method, 'POST');
+});
+
+test('governance reads retain encoded filters and exports use authenticated no-store requests', async () => {
+  const c = client();
+  c.replies.push(
+    { body: { data: { items: [], total: 0 } } },
+    { body: { data: { csv: 'id\r\n', filename: 'fixture.csv' } } },
+    { body: { data: { items: [], total: 0 } } },
+  );
+  await c.api.governanceDirectory('audit', {
+    q: 'role & actor',
+    page: '2',
+    date_from: '2026-10-01',
+    action: 'role.updated',
+  });
+  const report = await c.api.exportReport({
+    kind: 'alerts',
+    q: 'name & scope',
+    page: '2',
+  });
+  await c.api.policyDirectory({
+    q: 'department & target',
+    status: 'disabled',
+    scope: 'department',
+  });
+  const audit = new URL(c.requests[0].url, 'http://fixture');
+  assert.equal(audit.pathname, '/api/v1/governance/audit');
+  assert.equal(audit.searchParams.get('q'), 'role & actor');
+  assert.equal(audit.searchParams.get('page'), '2');
+  assert.equal(audit.searchParams.get('action'), 'role.updated');
+  assert.equal(
+    new URL(c.requests[1].url, 'http://fixture').searchParams.get('format'),
+    'csv_data',
+  );
+  assert.equal(
+    new URL(c.requests[2].url, 'http://fixture').searchParams.get('scope'),
+    'department',
+  );
+  assert.equal(report.filename, 'fixture.csv');
+  assert.ok(
+    c.requests.every(
+      ({ init }) => init.credentials === 'include' && init.cache === 'no-store',
+    ),
+  );
+});
+
+test('role and alert changes use explicit mutation methods and payloads', async () => {
+  const c = client();
+  c.replies.push(...Array.from({ length: 4 }, () => ({ body: { data: {} } })), {
+    status: 204,
+  });
+  const payload = {
+    name: 'Fixture Role',
+    description: 'Fixture only',
+    permission_keys: ['dashboard:view'],
+  };
+  await c.api.writeRole(undefined, payload);
+  await c.api.writeRole('fixture-role', payload);
+  await c.api.transitionAlert('fixture-alert', 'acknowledged');
+  await c.api.evaluateAlerts();
+  await c.api.deleteRole('fixture-role');
+  assert.deepEqual(
+    c.requests.map(({ init }) => init.method),
+    ['POST', 'PUT', 'PATCH', 'POST', 'DELETE'],
+  );
+  assert.deepEqual(JSON.parse(c.requests[2].init.body), {
+    status: 'acknowledged',
+  });
+  assert.equal(JSON.parse(c.requests[0].init.body).name, 'Fixture Role');
 });

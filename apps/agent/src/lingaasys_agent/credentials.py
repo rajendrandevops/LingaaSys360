@@ -16,6 +16,9 @@ class CredentialStore(ABC):
     @abstractmethod
     def load_device_credential(self) -> str | None: ...
 
+    def clear_device_credential(self) -> None:
+        raise NotImplementedError("Credential removal is not supported by this store")
+
 
 class FileCredentialStore(CredentialStore):
     """Development/test fallback store. Use Windows DPAPI on Windows hosts."""
@@ -39,6 +42,9 @@ class FileCredentialStore(CredentialStore):
             return None
         return self.path.read_text(encoding="utf-8")
 
+    def clear_device_credential(self) -> None:
+        self.path.unlink(missing_ok=True)
+
 
 class DATA_BLOB(ctypes.Structure):
     _fields_ = [("cbData", wintypes.DWORD), ("pbData", ctypes.POINTER(ctypes.c_char))]
@@ -48,6 +54,7 @@ class WindowsDpapiCredentialStore(CredentialStore):
     # Machine scope lets an administrator enroll the device and LocalService
     # use the credential later. Restrictive ProgramData ACLs remain mandatory.
     MACHINE_SCOPE = 0x4
+    UI_FORBIDDEN = 0x1
 
     def __init__(self, state_dir: Path):
         self.state_dir = state_dir
@@ -67,7 +74,7 @@ class WindowsDpapiCredentialStore(CredentialStore):
             None,
             None,
             None,
-            self.MACHINE_SCOPE,
+            self.MACHINE_SCOPE | self.UI_FORBIDDEN,
             ctypes.byref(out_blob),
         ):
             raise OSError("Windows DPAPI credential protection failed")
@@ -78,11 +85,11 @@ class WindowsDpapiCredentialStore(CredentialStore):
             ctypes.windll.kernel32.LocalFree(out_blob.pbData)
 
     def _unprotect(self, value: bytes) -> str:
-        data = base64.b64decode(value)
+        data = base64.b64decode(value, validate=True)
         in_blob = self._blob_from_bytes(data)
         out_blob = DATA_BLOB()
         if not ctypes.windll.crypt32.CryptUnprotectData(
-            ctypes.byref(in_blob), None, None, None, None, 0, ctypes.byref(out_blob)
+            ctypes.byref(in_blob), None, None, None, None, self.UI_FORBIDDEN, ctypes.byref(out_blob)
         ):
             raise OSError("Windows DPAPI credential reveal failed")
         try:
@@ -100,7 +107,14 @@ class WindowsDpapiCredentialStore(CredentialStore):
     def load_device_credential(self) -> str | None:
         if not self.path.exists():
             return None
-        return self._unprotect(self.path.read_bytes())
+        with self.path.open("rb") as source:
+            protected = source.read(16_385)
+        if len(protected) > 16_384:
+            raise ValueError("Device credential file exceeds its resource limit")
+        return self._unprotect(protected)
+
+    def clear_device_credential(self) -> None:
+        self.path.unlink(missing_ok=True)
 
 
 def default_credential_store(state_dir: Path) -> CredentialStore:

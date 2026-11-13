@@ -224,6 +224,15 @@ def test_policy_and_productivity_scope_is_enforced(authenticated):
         json={"department_ids": [north["id"]]},
     ).status_code == 200
     _, editor = fixture_login(client, "policy-editor")
+    from urllib.parse import parse_qs, urlparse
+
+    from app.domains.auth.service import _totp_code
+
+    setup = client.post("/api/v1/auth/totp/start", headers=editor)
+    secret = parse_qs(urlparse(setup.json()["data"]["otpauth_uri"]).query)["secret"][0]
+    assert client.post("/api/v1/auth/totp/verify", headers=editor, json={
+        "code": _totp_code(secret, int(__import__("time").time()) // 30),
+    }).status_code == 200
 
     def policy_payload(name, department_id):
         return {

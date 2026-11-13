@@ -30,6 +30,8 @@ def reset_user_two_factor(
     It intentionally does not modify password, official email, roles, or SMTP settings.
     """
     user = lock_user(db, user.id)
+    if user.is_super_admin:
+        user.two_factor_required = True
     now = datetime.now(UTC)
     enrollment = db.query(TotpEnrollment).filter(TotpEnrollment.user_id == user.id).one_or_none()
     if enrollment:
@@ -40,6 +42,10 @@ def reset_user_two_factor(
         enrollment.pending_expires_at = None
         enrollment.pending_attempt_count = 0
     db.query(RecoveryCode).filter(RecoveryCode.user_id == user.id).delete()
+    if user.two_factor_method == "webauthn":
+        from app.domains.auth.webauthn_service import revoke_credentials
+
+        revoke_credentials(db, user, source_ip)
     user.two_factor_method = None
     invalidate_security(db, user)
     db.execute(

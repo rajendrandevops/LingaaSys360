@@ -147,6 +147,8 @@ def update_employee(
     category: str | None = None,
     department_id: uuid.UUID | None = None,
     status: str | None = None,
+    display_name_set: bool = False,
+    ec_number_set: bool = False,
 ) -> Employee:
     """Persist updated employee attributes without modifying identity.
 
@@ -184,9 +186,9 @@ def update_employee(
 
     if employee_code is not None:
         employee.employee_code = employee_code
-    if display_name is not None:
+    if display_name is not None or display_name_set:
         employee.display_name = display_name
-    if ec_number is not None:
+    if ec_number is not None or ec_number_set:
         employee.ec_number = ec_number
     if category is not None:
         employee.category = category

@@ -118,6 +118,25 @@ test('login following a cleared manual return route opens Dashboard', async () =
       window,
       require: (name) => {
         if (name.endsWith('.css')) return {};
+        if (name === '../lib/tabs')
+          return {
+            useTabs: (selected) => ({
+              listProps: { role: 'tablist' },
+              getTabProps: (value) => ({
+                role: 'tab',
+                'aria-selected': selected === value,
+              }),
+              panelProps: { role: 'tabpanel' },
+            }),
+          };
+
+        if (name === '../lib/webauthn')
+          return {
+            browserCeremony: () => {
+              throw new Error('Unexpected ceremony in TOTP-only fixture');
+            },
+          };
+        if (name === './PasskeySecurity') return { default: () => null };
         if (name === 'react') return react;
         if (name === 'react/jsx-runtime')
           return { jsx, jsxs: jsx, Fragment: 'fragment' };
@@ -127,6 +146,7 @@ test('login following a cleared manual return route opens Dashboard', async () =
         if (name === '../lib/password-policy')
           return {
             PASSWORD_REQUIREMENTS: '',
+            passwordRequirements: () => '',
             passwordPolicyErrors: () => [],
             passwordConfirmationError: () => null,
           };
@@ -165,6 +185,112 @@ test('login following a cleared manual return route opens Dashboard', async () =
   assert.equal(meCalls, 1);
 });
 
+test('saving recovery codes continues required password recovery without requesting a session', async () => {
+  const location = { hash: '#/verify' };
+  const states = [];
+  let cursor = 0;
+  let meCalls = 0;
+  const react = {
+    useState(initial) {
+      const index = cursor++;
+      if (!(index in states))
+        states[index] = Array.isArray(initial)
+          ? ['ISOLATED-TEST-CODE']
+          : initial;
+      return [
+        states[index],
+        (value) => {
+          states[index] = value;
+        },
+      ];
+    },
+    useEffect() {},
+  };
+  const auth = load(
+    '../src/components/AuthPreview.tsx',
+    {
+      window: { location },
+      require: (name) => {
+        if (name.endsWith('.css')) return {};
+        if (name === '../lib/tabs')
+          return {
+            useTabs: (selected) => ({
+              listProps: { role: 'tablist' },
+              getTabProps: (value) => ({
+                role: 'tab',
+                'aria-selected': selected === value,
+              }),
+              panelProps: { role: 'tabpanel' },
+            }),
+          };
+
+        if (name === '../lib/webauthn')
+          return {
+            browserCeremony: () => {
+              throw new Error('Unexpected ceremony in TOTP-only fixture');
+            },
+          };
+        if (name === './PasskeySecurity') return { default: () => null };
+        if (name === 'react') return react;
+        if (name === 'react/jsx-runtime')
+          return { jsx, jsxs: jsx, Fragment: 'fragment' };
+        if (name === '../lib/routes')
+          return { restoredRoute: () => '#/dashboard' };
+        if (name === '../lib/authentication')
+          return { validVerificationCode: () => true };
+        if (name === '../lib/password-policy')
+          return { PASSWORD_REQUIREMENTS: '', passwordRequirements: () => '' };
+        if (name === '../lib/api/client')
+          return {
+            api: {
+              me: async () => {
+                meCalls++;
+                throw new Error('No session yet');
+              },
+            },
+            pendingAuthentication: () => ({
+              state: 'password_change_required',
+              token: 'isolated-continuation',
+            }),
+            clearAccessToken() {},
+            apiErrorMessage: (error) => error.message,
+          };
+        if (name === './ui') return { BrandMark: () => null };
+        if (name === 'qrcode') return {};
+        throw new Error(`Unexpected import: ${name}`);
+      },
+    },
+    true,
+  );
+  const render = () => {
+    cursor = 0;
+    return auth.default({
+      screen: 'verify',
+      logo: null,
+      canRestoreRoute: () => true,
+    });
+  };
+  const saved = find(
+    render(),
+    (node) =>
+      node.type === 'button' &&
+      node.props.children === 'I have saved these codes',
+  );
+  assert.ok(saved);
+  saved.props.onClick();
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(meCalls, 0);
+  assert.equal(location.hash, '#/verify');
+  assert.ok(
+    find(
+      render(),
+      (node) =>
+        node.type === 'h1' && node.props.children === 'Create a new password',
+    ),
+  );
+});
+
 test('My Account routes show one section and keep password and MFA controls reachable', () => {
   const routes = load('../src/lib/routes.ts', { URLSearchParams });
   const user = {
@@ -180,7 +306,7 @@ test('My Account routes show one section and keep password and MFA controls reac
     account: { label: 'Account', description: 'Account settings' },
   };
   for (const [hash, expectedPanel, hasPasswordForm, hasMfaLink] of [
-    ['#/account', 'Profile', false, false],
+    ['#/account', 'Profile', true, false],
     ['#/account?section=password', 'Change Password', true, false],
     ['#/account?section=security', 'Security / 2FA', false, true],
   ]) {
@@ -188,7 +314,8 @@ test('My Account routes show one section and keep password and MFA controls reac
     const react = {
       useState(initial) {
         const index = stateIndex++;
-        return [index === 11 ? false : initial, () => {}];
+        // AdministrationPage loading state follows the artifact error state.
+        return [index === 10 ? false : initial, () => {}];
       },
       useRef: () => ({ current: null }),
       useEffect() {},
@@ -201,6 +328,25 @@ test('My Account routes show one section and keep password and MFA controls reac
         window: { location: { hash } },
         require: (name) => {
           if (name.endsWith('.css')) return {};
+          if (name === '../lib/tabs')
+            return {
+              useTabs: (selected) => ({
+                listProps: { role: 'tablist' },
+                getTabProps: (value) => ({
+                  role: 'tab',
+                  'aria-selected': selected === value,
+                }),
+                panelProps: { role: 'tabpanel' },
+              }),
+            };
+
+          if (name === '../lib/webauthn')
+            return {
+              browserCeremony: () => {
+                throw new Error('Unexpected ceremony in TOTP-only fixture');
+              },
+            };
+          if (name === './PasskeySecurity') return { default: () => null };
           if (name === 'react') return react;
           if (name === 'react/jsx-runtime')
             return { jsx, jsxs: jsx, Fragment: 'fragment' };
@@ -213,9 +359,11 @@ test('My Account routes show one section and keep password and MFA controls reac
           if (name === '../lib/password-policy')
             return {
               PASSWORD_REQUIREMENTS: '',
+              passwordRequirements: () => '',
               passwordPolicyErrors: () => [],
               passwordConfirmationError: () => null,
             };
+          if (name === './AgentInventory') return { default: () => null };
           if (name === './Toast') return { useToast: () => () => {} };
           if (name === './Skeleton') return { default: () => null };
           if (name === './SearchInput') return { default: () => null };
@@ -229,12 +377,12 @@ test('My Account routes show one section and keep password and MFA controls reac
       currentUser: user,
       headingRef: null,
     });
+    const panel = find(tree, (node) => node.props?.role === 'tabpanel');
+    assert.ok(panel);
     assert.ok(
       find(
-        tree,
-        (node) =>
-          node.props?.role === 'tabpanel' &&
-          node.props?.['aria-label'] === expectedPanel,
+        panel,
+        (node) => node.type === 'h3' && node.props.children === expectedPanel,
       ),
     );
     assert.equal(
@@ -256,3 +404,149 @@ test('My Account routes show one section and keep password and MFA controls reac
     );
   }
 });
+
+for (const scenario of ['display', 'username', 'rejected']) {
+  test(`self-service profile ${scenario} submits securely and updates the account state`, async () => {
+    const user = {
+      id: 'fixture-id',
+      username: 'fixture',
+      display_name: 'Fixture Name',
+      is_super_admin: true,
+      permissions: [],
+      roles: ['Super Admin'],
+      two_factor_required: true,
+    };
+    const states = [];
+    let cursor = 0;
+    const calls = [];
+    let updated = null;
+    const location = { hash: '#/account' };
+    const react = {
+      useState(initial) {
+        const index = cursor++;
+        if (!(index in states)) states[index] = index === 10 ? false : initial;
+        return [
+          states[index],
+          (value) => {
+            states[index] = value;
+          },
+        ];
+      },
+      useEffect() {},
+      useRef: () => ({ current: null }),
+      useMemo: (factory) => factory(),
+    };
+    const page = load(
+      '../src/components/AdministrationPage.tsx',
+      {
+        URLSearchParams,
+        window: { location },
+        require: (name) => {
+          if (name.endsWith('.css')) return {};
+          if (name === '../lib/tabs')
+            return {
+              useTabs: (selected) => ({
+                listProps: { role: 'tablist' },
+                getTabProps: (value) => ({
+                  role: 'tab',
+                  'aria-selected': selected === value,
+                }),
+                panelProps: { role: 'tabpanel' },
+              }),
+            };
+
+          if (name === '../lib/webauthn')
+            return {
+              browserCeremony: () => {
+                throw new Error('Unexpected ceremony in TOTP-only fixture');
+              },
+            };
+          if (name === './PasskeySecurity') return { default: () => null };
+          if (name === 'react') return react;
+          if (name === 'react/jsx-runtime')
+            return { jsx, jsxs: jsx, Fragment: 'fragment' };
+          if (name === '../navigation')
+            return { pages: { account: { label: 'Account' } } };
+          if (name === '../lib/routes')
+            return { accountSection: () => 'profile' };
+          if (name === '../lib/api/client')
+            return {
+              api: {
+                updateProfile: async (payload) => {
+                  calls.push(payload);
+                  if (scenario === 'rejected')
+                    throw new Error('Fresh MFA required');
+                  return {
+                    user: {
+                      ...user,
+                      username: payload.username,
+                      display_name: payload.display_name,
+                    },
+                    sessions_revoked: scenario === 'username',
+                  };
+                },
+              },
+              apiErrorMessage: (error) => error.message,
+            };
+          if (name === '../lib/date-time')
+            return { formatIstTimestamp: () => '' };
+          if (name === '../lib/password-policy')
+            return {
+              PASSWORD_REQUIREMENTS: '',
+              passwordRequirements: () => '',
+            };
+          if (name === './AgentInventory') return { default: () => null };
+          if (name === './Toast') return { useToast: () => () => {} };
+          if (name === './Skeleton' || name === './SearchInput')
+            return { default: () => null };
+          throw new Error(`Unexpected import: ${name}`);
+        },
+      },
+      true,
+    );
+    const render = () => {
+      cursor = 0;
+      return page.default({
+        page: 'account',
+        currentUser: user,
+        headingRef: null,
+        onProfileUpdated: (value) => {
+          updated = value;
+        },
+      });
+    };
+    const input = (autocomplete) =>
+      find(
+        render(),
+        (node) =>
+          node.type === 'input' && node.props.autoComplete === autocomplete,
+      );
+    input('name').props.onChange({ target: { value: 'Super Admin' } });
+    if (scenario !== 'display') {
+      input('username').props.onChange({ target: { value: 'admin' } });
+      input('current-password').props.onChange({
+        target: { value: 'fixture-private-password' },
+      });
+    } else assert.equal(input('current-password'), null);
+    const form = find(
+      render(),
+      (node) => node.type === 'form' && node.props.onSubmit,
+    );
+    await form.props.onSubmit({ preventDefault() {} });
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].display_name, 'Super Admin');
+    if (scenario === 'display') {
+      assert.equal('current_password' in calls[0], false);
+      assert.equal(updated.display_name, 'Super Admin');
+      assert.equal(location.hash, '#/account');
+    } else {
+      assert.equal(calls[0].current_password, 'fixture-private-password');
+      assert.equal(input('current-password').props.value, '');
+      assert.equal(updated, null);
+      assert.equal(
+        location.hash,
+        scenario === 'username' ? '#/login' : '#/account',
+      );
+    }
+  });
+}

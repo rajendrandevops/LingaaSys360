@@ -1,10 +1,10 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
-  <Package Name="LingaaSys360 Agent" Manufacturer="LingaaSys360" Version="!(bind.Property.ProductVersion)" UpgradeCode="11111111-2222-4333-8444-555555555555" Scope="perMachine">
+  <Package Name="LingaaSys360 Agent" Manufacturer="LingaaSys360" Version="$(var.AgentVersion)" UpgradeCode="11111111-2222-4333-8444-555555555555" Scope="perMachine">
     <MajorUpgrade DowngradeErrorMessage="A newer LingaaSys360 Agent is already installed." />
     <MediaTemplate EmbedCab="yes" />
 
-    <StandardDirectory Id="ProgramFilesFolder">
+    <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="LingaaSys360">
         <Directory Id="AGENTINSTALLFOLDER" Name="Agent">
           <Component Id="AgentExecutable" Guid="*">
@@ -33,14 +33,28 @@
     <StandardDirectory Id="CommonAppDataFolder">
       <Directory Id="PROGRAMDATA_VENDOR" Name="LingaaSys360">
         <Directory Id="PROGRAMDATA_AGENT" Name="Agent">
-          <Directory Id="PROGRAMDATA_AGENT_STATE" Name="state" />
-          <Directory Id="PROGRAMDATA_AGENT_LOGS" Name="logs" />
+          <Directory Id="PROGRAMDATA_AGENT_STATE" Name="state">
+            <Component Id="AgentStateDirectory" Guid="*" Permanent="yes">
+              <CreateFolder>
+                <PermissionEx Id="AgentStateAcl" Sddl="D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;LS)" />
+              </CreateFolder>
+            </Component>
+          </Directory>
+          <Directory Id="PROGRAMDATA_AGENT_LOGS" Name="logs">
+            <Component Id="AgentLogDirectory" Guid="*" Permanent="yes">
+              <CreateFolder>
+                <PermissionEx Id="AgentLogAcl" Sddl="D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;LS)" />
+              </CreateFolder>
+            </Component>
+          </Directory>
         </Directory>
       </Directory>
     </StandardDirectory>
 
     <Feature Id="Main" Title="LingaaSys360 Agent" Level="1">
       <ComponentRef Id="AgentExecutable" />
+      <ComponentRef Id="AgentStateDirectory" />
+      <ComponentRef Id="AgentLogDirectory" />
     </Feature>
   </Package>
 </Wix>

@@ -11,6 +11,8 @@
   "scripts": {
     "dev": "npm run dev --workspace @lingaasys360/web",
     "dev:fullstack": "bash scripts/dev.sh",
+    "dev:windows": ".venv\\Scripts\\python.exe scripts/dev_windows.py",
+    "db:check:windows": ".venv\\Scripts\\python.exe -B scripts/check_db_revision.py",
     "db:check": ".venv/bin/python -B scripts/check_db_revision.py",
     "db:setup": "bash scripts/setup-local-postgres.sh",
     "typecheck": "npm run typecheck --workspace @lingaasys360/web",
@@ -19,7 +21,9 @@
     "format:check": "prettier --check .",
     "build": "npm run build --workspace @lingaasys360/web",
     "test": "npm run test:ui",
-    "test:ui": "node apps/web/tests/authentication.test.mjs && node apps/web/tests/settings.test.mjs && node apps/web/tests/routes.test.mjs && node apps/web/tests/departments.test.mjs && node apps/web/tests/session.test.mjs && node apps/web/tests/password-policy.test.mjs && node apps/web/tests/activity-timeline.test.mjs && node apps/web/tests/employee-profile.test.mjs && node apps/web/tests/employee-identification.test.mjs && node apps/web/tests/device-dashboard.test.mjs && node apps/web/tests/date-time.test.mjs && node apps/web/tests/account-ux.test.mjs",
+    "test:ui": "node apps/web/scripts/run-unit-tests.mjs",
+    "test:python": "python -B scripts/run_tests.py",
+    "check:baseline": "npm run typecheck && npm run lint && npm run test:ui && npm run test:python",
     "check": "npm run typecheck && npm run lint && npm run format:check && npm run test:ui && npm run build"
   },
   "devDependencies": {

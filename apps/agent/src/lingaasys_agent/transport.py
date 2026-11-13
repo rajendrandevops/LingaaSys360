@@ -89,7 +89,7 @@ class UrlLibTransport:
         )
         try:
             with self._opener.open(request, timeout=self.timeout_seconds) as response:
-                return HttpResponse(response.status, self._read_json(response.read()))
+                return HttpResponse(response.status, self._read_json(response.read(65_537)))
         except urllib.error.HTTPError as exc:
             if 300 <= exc.code <= 399:
                 raise TransportError(
@@ -101,7 +101,7 @@ class UrlLibTransport:
                 raise TransportError(
                     "Agent endpoint or device was not found", retryable=False
                 ) from None
-            if 500 <= exc.code <= 599:
+            if exc.code == 429 or 500 <= exc.code <= 599:
                 raise TransportError(
                     "Server temporary failure", retryable=True
                 ) from None
@@ -124,6 +124,8 @@ class UrlLibTransport:
             ) from None
 
     def _read_json(self, data: bytes) -> dict[str, Any]:
+        if len(data) > 65_536:
+            raise TransportError("Agent response exceeded its resource limit", retryable=False)
         try:
             decoded = json.loads(data.decode("utf-8") or "{}")
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:

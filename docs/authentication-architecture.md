@@ -37,15 +37,23 @@ requires authorized administrator recovery; it never becomes password-only login
 Administrative user actions are permission checked in FastAPI. The server
 protects the final active Super Admin, revokes sessions on disable/reset, and
 supports required password change, required 2FA, role assignment, 2FA reset,
-and account deletion. Newly set passwords require at least 14 Unicode code
-points, an uppercase ASCII letter (A–Z), a lowercase ASCII letter (a–z), an
+and account deletion. By default, newly set privileged passwords require at least 14 Unicode
+code points, an uppercase ASCII letter (A–Z), a lowercase ASCII letter (a–z), an
 ASCII digit (0–9), and printable ASCII punctuation. The punctuation rule is
 U+0021–002F, U+003A–0040, U+005B–0060, or U+007B–007E; spaces, emoji,
-and non-ASCII symbols do not meet it. Common passwords and passwords containing
+and non-ASCII symbols do not meet that privileged category requirement. Ordinary
+development/test accounts use a six-character minimum with no category requirement;
+production-mode accounts retain the stronger rules. An explicitly opted-in,
+guarded Windows loopback development target also permits the ordinary test policy
+for Super Admin; the exact host/database/role/environment/origin safeguards are
+documented in [Password policy refinement](password-policy-refinement.md).
+Both policies accept at most 128 Unicode
+code points when setting a new password. Whitespace-only passwords, common passwords and passwords containing
 the username, email name, display name, or organization name are rejected.
 Comparison ignores case and separators; the password itself is never changed.
-There is no application-defined maximum password length. Passwords are never
-trimmed, normalized, or truncated.
+Passwords are never trimmed, normalized, or truncated. Role and environment rules,
+configuration, limitations and verification are documented in
+[Password policy refinement](password-policy-refinement.md).
 Existing hashes remain valid for login; this policy applies when setting a new
 password through bootstrap, account creation, change or administrator reset.
 No automatic reset is required. Infrastructure request-size limits are separate

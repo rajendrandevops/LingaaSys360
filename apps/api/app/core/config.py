@@ -7,10 +7,23 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", env_prefix="LINGAASYS_", extra="ignore")
     environment: str = "development"
+    development_password_min_length: int = Field(default=6, ge=6, le=128)
+    privileged_password_min_length: int = Field(default=14, ge=14, le=128)
+    windows_local_test_password_policy: bool = False
     database_url: str = "postgresql+psycopg://127.0.0.1:5432/lingaasys360"
     allowed_origins: list[str] = Field(
         default_factory=lambda: ["http://127.0.0.1:5173", "http://localhost:5173"]
     )
+    windows_local_absolute_sessions: bool = False
+    monitoring_foundation_enabled: bool = False
+    monitoring_import_enabled: bool = False
+    webauthn_enabled: bool = False
+    webauthn_rp_id: str = "localhost"
+    webauthn_origin: str = "https://localhost:5173"
+    monitoring_retention_days: int = Field(default=90, ge=1, le=365)
+    screenshot_retention_days: int = Field(default=7, ge=1, le=30)
+    absolute_session_hours: int = Field(default=8, ge=1, le=24)
+    privileged_absolute_session_hours: int = Field(default=4, ge=1, le=8)
     session_ttl_minutes: int = Field(default=15, ge=5, le=1440)
     secret_encryption_key: str | None = None
     pending_auth_ttl_minutes: int = Field(default=5, ge=2, le=15)

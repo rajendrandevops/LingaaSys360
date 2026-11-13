@@ -11,15 +11,15 @@ class DepartmentBase(BaseModel):
     manager_name: str = Field(default="", max_length=120)
     status: str = Field(default="active", pattern=r"^(active|inactive)$")
 
-    @field_validator("name", "description", "manager_name")
+    @field_validator("name", "description", "manager_name", mode="before")
     @classmethod
     def strip_text(cls, value: str) -> str:
-        return value.strip()
+        return value.strip() if isinstance(value, str) else value
 
-    @field_validator("code")
+    @field_validator("code", mode="before")
     @classmethod
     def normalize_code(cls, value: str | None) -> str | None:
-        return value.strip().upper() if value else None
+        return value.strip().upper() or None if isinstance(value, str) else value
 
 
 class DepartmentCreate(DepartmentBase):
@@ -32,6 +32,20 @@ class DepartmentUpdate(BaseModel):
     description: str | None = Field(default=None, max_length=500)
     manager_name: str | None = Field(default=None, max_length=120)
     status: str | None = Field(default=None, pattern=r"^(active|inactive)$")
+
+    @field_validator("name", "description", "manager_name", "status", mode="before")
+    @classmethod
+    def normalize_text(cls, value):
+        if value is None:
+            raise ValueError(
+                "Use an empty string only for optional text; required values cannot be null"
+            )
+        return value.strip() if isinstance(value, str) else value
+
+    @field_validator("code", mode="before")
+    @classmethod
+    def normalize_code(cls, value):
+        return value.strip().upper() or None if isinstance(value, str) else value
 
 
 class DepartmentRead(DepartmentBase):

@@ -2,13 +2,22 @@ from collections import defaultdict, deque
 from datetime import UTC, datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.audit import record_audit
 from app.core.config import get_settings
 from app.core.database import get_db
-from app.core.security import hash_password, password_policy_errors, verify_password
+from app.core.security import (
+    effective_password_policy,
+    hash_password,
+    password_policy_errors,
+    user_password_policy,
+    verify_password,
+)
 from app.domains.auth.dependencies import get_current_session, get_current_user, request_ip
+from app.domains.auth.freshness import require_recent_account_security
+from app.domains.auth.profile import update_own_profile
 from app.domains.auth.schemas import (
     BootstrapRequest,
     ChallengeTokenRequest,
@@ -17,9 +26,11 @@ from app.domains.auth.schemas import (
     LoginRequest,
     PasswordChangeRequest,
     PendingPasswordChangeRequest,
+    ProfileUpdateRequest,
     TotpVerifyRequest,
 )
 from app.domains.auth.service import (
+    absolute_session_deadline,
     authenticate,
     authentication_action,
     bootstrap_admin,
@@ -28,6 +39,7 @@ from app.domains.auth.service import (
     create_pending_authentication,
     create_session,
     disable_totp_enrollment,
+    password_change_needed,
     password_expiry_for,
     require_pending_authentication,
     session_expiry_for,
@@ -129,7 +141,7 @@ def next_authentication_step(db: Session, user: User, request: Request, response
             db,
             user,
             required_action=action,
-            method="totp",
+            method=user.two_factor_method if action == "second_factor" else "totp",
             source_ip=request_ip(request),
             user_agent=request.headers.get("user-agent"),
         )
@@ -139,14 +151,33 @@ def next_authentication_step(db: Session, user: User, request: Request, response
             state="second_factor_required"
             if action == "second_factor"
             else "two_factor_enrollment_required",
-            method="totp",
+            method=user.two_factor_method if action == "second_factor" else "totp",
         )
     return session_response(db, user, request, response)
 
 
+def verified_mfa_step(db: Session, user: User, request: Request, response: Response) -> dict:
+    if user.is_super_admin and password_change_needed(user):
+        token, _ = create_pending_authentication(
+            db,
+            user,
+            required_action="password_change",
+            method="mfa",
+            source_ip=request_ip(request),
+            user_agent=request.headers.get("user-agent"),
+        )
+        return challenge_response(token, user, state="password_change_required")
+    return session_response(db, user, request, response, strength="mfa")
+
+
 @router.get("/bootstrap/status")
 def bootstrap_status(db: Session = Depends(get_db)):
-    return {"data": {"bootstrap_required": bootstrap_open(db)}}
+    return {
+        "data": {
+            "bootstrap_required": bootstrap_open(db),
+            "password_policy": effective_password_policy(),
+        }
+    }
 
 
 @router.post("/bootstrap", status_code=status.HTTP_201_CREATED)
@@ -203,7 +234,7 @@ def verify_challenge(
     pending = require_pending_authentication(
         db, payload.pending_token, required_action="second_factor"
     )
-    if pending.method != "totp":
+    if pending.method not in {"totp", "webauthn"}:
         raise HTTPException(status.HTTP_409_CONFLICT, "Unsupported verification method")
     user = verify_login_totp(db, pending, payload.code)
     record_audit(
@@ -215,7 +246,7 @@ def verify_challenge(
         source_ip=request_ip(request),
         metadata={"method": pending.method},
     )
-    return {"data": session_response(db, user, request, response, strength="mfa")}
+    return {"data": verified_mfa_step(db, user, request, response)}
 
 
 @router.post("/auth/challenge/resend")
@@ -242,6 +273,7 @@ def pending_password_change(
         username=user.username,
         email=user.email or "",
         display_name=user.display_name,
+        policy=user_password_policy(user),
     )
     if errors:
         raise HTTPException(
@@ -269,6 +301,8 @@ def pending_password_change(
         metadata={"required_change": True},
     )
     db.flush()
+    if user.is_super_admin and pending.method == "mfa":
+        return {"data": session_response(db, user, request, response, strength="mfa")}
     return {"data": next_authentication_step(db, user, request, response)}
 
 
@@ -301,14 +335,14 @@ def challenge_totp_verify(
     result = verify_totp_enrollment(db, user, payload.code, request_ip(request), pending=pending)
     pending.consumed_at = datetime.now(UTC)
     return {
-        "data": session_response(db, user, request, response, strength="mfa")
+        "data": verified_mfa_step(db, user, request, response)
         | {"recovery_codes": result["recovery_codes"]}
     }
 
 
 @router.get("/auth/two-factor/methods")
 def two_factor_methods(_: User = Depends(get_current_user)):
-    return {"data": {"totp": True}}
+    return {"data": {"totp": True, "webauthn": get_settings().webauthn_enabled}}
 
 
 @router.put("/auth/two-factor/method")
@@ -317,7 +351,7 @@ def set_two_factor_method():
         status.HTTP_404_NOT_FOUND,
         {
             "code": "method_selection_disabled",
-            "message": "Authenticator App is the only supported second factor in this release.",
+            "message": "Use the verified method replacement workflow in My Account.",
         },
     )
 
@@ -357,12 +391,41 @@ def me(user: User = Depends(get_current_user)):
     return {"data": user_payload(user)}
 
 
+@router.patch("/auth/profile")
+def update_profile(
+    payload: ProfileUpdateRequest,
+    request: Request,
+    response: Response,
+    current: tuple[User, AuthSession] = Depends(get_current_session),
+    db: Session = Depends(get_db),
+):
+    user, session = current
+    try:
+        revoked = update_own_profile(db, user, session, payload, request_ip(request))
+        result = {"user": user_payload(user), "sessions_revoked": revoked}
+        db.commit()
+    except IntegrityError:
+        # A concurrent creation/rename may claim the username after the check.
+        # Roll back both profile fields, audit and session revocation together.
+        db.rollback()
+        raise HTTPException(
+            409, {"code": "username_unavailable", "message": "That username is already in use."}
+        ) from None
+    if revoked:
+        response.delete_cookie("lingaasys_session", path="/api/v1")
+    response.headers["Cache-Control"] = "no-store"
+    return {"data": result}
+
+
 def session_metadata(db: Session, session: AuthSession) -> dict:
     timeout = session_timeout_minutes(db)
     deadline = min(
         utc_aware(session.expires_at),
         utc_aware(session.last_activity_at) + timedelta(minutes=timeout),
     )
+    absolute = absolute_session_deadline(db.get(User, session.user_id), session)
+    if absolute is not None:
+        deadline = min(deadline, absolute)
     return {
         "timeout_seconds": timeout * 60,
         "remaining_seconds": max(0, (deadline - datetime.now(UTC)).total_seconds()),
@@ -439,7 +502,7 @@ def get_totp_status(user: User = Depends(get_current_user), db: Session = Depend
     return {"data": totp_status(db, user)}
 
 
-@router.post("/auth/totp/start")
+@router.post("/auth/totp/start", dependencies=[Depends(require_recent_account_security)])
 def start_totp(
     request: Request,
     current: tuple[User, AuthSession] = Depends(get_current_session),
@@ -449,7 +512,7 @@ def start_totp(
     return {"data": start_totp_enrollment(db, user, request_ip(request), session=session)}
 
 
-@router.post("/auth/totp/verify")
+@router.post("/auth/totp/verify", dependencies=[Depends(require_recent_account_security)])
 def verify_totp(
     payload: TotpVerifyRequest,
     request: Request,
@@ -472,7 +535,7 @@ def cancel_totp(
     return {"data": cancel_totp_enrollment(db, user, request_ip(request), session=session)}
 
 
-@router.post("/auth/totp/disable")
+@router.post("/auth/totp/disable", dependencies=[Depends(require_recent_account_security)])
 def disable_totp(
     payload: TotpVerifyRequest,
     request: Request,
@@ -498,7 +561,13 @@ def cancel_challenge_totp(
     return {"data": cancel_totp_enrollment(db, user, request_ip(request), pending=pending)}
 
 
-@router.post("/auth/password")
+@router.get("/auth/password-policy")
+def get_password_policy(user: User = Depends(get_current_user)):
+    # Fresh metadata only: no password/session mutation or user-supplied role flag.
+    return {"data": user_password_policy(user)}
+
+
+@router.post("/auth/password", dependencies=[Depends(require_recent_account_security)])
 def change_password(
     payload: PasswordChangeRequest,
     request: Request,
@@ -515,6 +584,7 @@ def change_password(
         username=user.username,
         email=user.email or "",
         display_name=user.display_name,
+        policy=user_password_policy(user),
     )
     if errors:
         raise HTTPException(

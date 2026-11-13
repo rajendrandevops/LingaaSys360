@@ -1,4 +1,5 @@
 import SearchInput from './SearchInput';
+import { useTabs } from '../lib/tabs';
 import {
   useEffect,
   useMemo,
@@ -7,12 +8,18 @@ import {
   type FormEvent,
   type Ref,
 } from 'react';
-import { api, apiErrorMessage } from '../lib/api/client';
+import {
+  api,
+  apiErrorMessage,
+  type ApiDepartment,
+  type DirectoryPage,
+} from '../lib/api/client';
 import { useToast } from './Toast';
 import {
   getOperationalDepartments,
   getOperationalEmployees,
   getManagedDevices,
+  hydrateOperationalData,
   mapApiDepartment,
   setOperationalDepartments,
   type OperationalDepartment,
@@ -23,6 +30,7 @@ import {
   type DeviceFilter,
 } from './department-employee-directory';
 import { Icon } from './ui';
+import { employeeDetailHash } from '../lib/routes';
 import './departments.css';
 
 type Department = OperationalDepartment;
@@ -78,6 +86,89 @@ export default function Departments({
   const [tab, setTab] = useState<DetailTab>(requestedTab);
   const formRef = useRef<HTMLDialogElement>(null);
   const deleteRef = useRef<HTMLDialogElement>(null);
+  const [directory, setDirectory] =
+    useState<DirectoryPage<ApiDepartment> | null>(null);
+  const [directoryPage, setDirectoryPage] = useState(1);
+  const [statusFilter, setStatusFilter] = useState('all');
+  const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState('');
+  const [revision, setRevision] = useState(0);
+  const [busy, setBusy] = useState(false);
+  const mutationInFlight = useRef(false);
+  const [dependencies, setDependencies] = useState<Awaited<
+    ReturnType<typeof api.departmentDependencies>
+  > | null>(null);
+  const [dependencyError, setDependencyError] = useState('');
+  const canViewEmployees = can('employees:view');
+  const canViewDevices = can('devices:view');
+  const relatedRead = useRef<{
+    key: string;
+    promise: ReturnType<typeof hydrateOperationalData>;
+  } | null>(null);
+  useEffect(() => {
+    let current = true;
+    const permissions = [
+      'departments:view',
+      'devices:view',
+      'employees:view',
+    ].filter(can);
+    const key = `${revision}:${permissions.join(',')}`;
+    if (!relatedRead.current || relatedRead.current.key !== key) {
+      relatedRead.current = {
+        key,
+        promise: hydrateOperationalData(permissions, false),
+      };
+    }
+    relatedRead.current.promise
+      .then(({ departments }) => {
+        if (current) {
+          setRecords([...departments]);
+        }
+      })
+      .catch((reason) => current && setLoadError(apiErrorMessage(reason)));
+    return () => {
+      current = false;
+    };
+  }, [revision, canViewEmployees, canViewDevices]);
+  useEffect(() => {
+    let current = true;
+    setLoading(true);
+    setLoadError('');
+    api
+      .departmentDirectory({
+        q: query,
+        status: statusFilter,
+        page: directoryPage,
+      })
+      .then((result) => {
+        if (!current) return;
+        if (!result.items.length && result.total && directoryPage > 1)
+          setDirectoryPage(
+            Math.max(1, Math.ceil(result.total / result.page_size)),
+          );
+        else setDirectory(result);
+      })
+      .catch((reason) => current && setLoadError(apiErrorMessage(reason)))
+      .finally(() => current && setLoading(false));
+    return () => {
+      current = false;
+    };
+  }, [query, statusFilter, directoryPage, revision]);
+  useEffect(() => {
+    let current = true;
+    setDependencies(null);
+    setDependencyError('');
+    if (deleteTarget)
+      api
+        .departmentDependencies(deleteTarget.id)
+        .then((result) => current && setDependencies(result))
+        .catch(
+          (reason) => current && setDependencyError(apiErrorMessage(reason)),
+        );
+    return () => {
+      current = false;
+    };
+  }, [deleteTarget]);
   useEffect(() => {
     setOperationalDepartments(records);
   }, [records]);
@@ -108,7 +199,6 @@ export default function Departments({
     if (!deleteTarget && dialog?.open) dialog.close();
   }, [deleteTarget]);
   const selected = records.find((record) => record.id === selectedId);
-  const canViewDevices = can('devices:view');
   const employees = getOperationalEmployees();
   const departmentEmployees = selected
     ? employees.filter((employee) => employee.departmentId === selected.id)
@@ -133,6 +223,18 @@ export default function Departments({
       ),
     [records, query],
   );
+  const shownDepartments = directory
+    ? directory.items.map(mapApiDepartment)
+    : matching;
+  const detailTabs = useTabs(
+    tab,
+    (['overview', 'employees', 'devices'] as const).map((value) => ({ value })),
+    (item) => {
+      setTab(item);
+      if (selected)
+        window.location.hash = `#/departments?department=${encodeURIComponent(selected.id)}&section=${item}`;
+    },
+  );
   function openForm(record?: Department) {
     if (!can(record ? 'departments:edit' : 'departments:create')) return;
     setErrors({});
@@ -140,7 +242,11 @@ export default function Departments({
   }
   async function save(event: FormEvent) {
     event.preventDefault();
-    if (!draft || !can(draft.id ? 'departments:edit' : 'departments:create'))
+    if (
+      mutationInFlight.current ||
+      !draft ||
+      !can(draft.id ? 'departments:edit' : 'departments:create')
+    )
       return;
     const name = draft.name.trim(),
       code = draft.code.trim().toUpperCase();
@@ -156,8 +262,8 @@ export default function Departments({
             ? 'Department name already exists.'
             : undefined,
       code:
-        code && !/^[A-Z0-9-]{2,12}$/.test(code)
-          ? 'Use 2–12 letters, numbers, or hyphens.'
+        code && !/^[A-Z0-9_-]{2,20}$/.test(code)
+          ? 'Use 2–20 letters, numbers, underscores or hyphens.'
           : records.some(
                 (item) =>
                   item.id !== draft.id && item.code && item.code === code,
@@ -173,6 +279,8 @@ export default function Departments({
       );
       return;
     }
+    mutationInFlight.current = true;
+    setBusy(true);
     try {
       const payload = {
         name,
@@ -192,13 +300,19 @@ export default function Departments({
       );
       formRef.current?.close();
       setDraft(null);
+      setRevision((value) => value + 1);
       notify(draft.id ? 'Department updated' : 'Department created');
     } catch (requestError) {
       notify(apiErrorMessage(requestError), 'error');
+    } finally {
+      mutationInFlight.current = false;
+      setBusy(false);
     }
   }
   async function toggleStatus(record: Department) {
-    if (!can('departments:edit')) return;
+    if (mutationInFlight.current || !can('departments:edit')) return;
+    mutationInFlight.current = true;
+    setBusy(true);
     try {
       const updated = await api.updateDepartment(record.id, {
         status: record.status === 'Active' ? 'inactive' : 'active',
@@ -208,6 +322,7 @@ export default function Departments({
           item.id === record.id ? mapApiDepartment(updated) : item,
         ),
       );
+      setRevision((value) => value + 1);
       notify(
         record.status === 'Active'
           ? 'Department disabled'
@@ -215,10 +330,19 @@ export default function Departments({
       );
     } catch (requestError) {
       notify(apiErrorMessage(requestError), 'error');
+    } finally {
+      mutationInFlight.current = false;
+      setBusy(false);
     }
   }
   async function remove() {
-    if (!deleteTarget || !can('departments:delete')) return;
+    if (
+      mutationInFlight.current ||
+      !deleteTarget ||
+      !dependencies?.can_delete ||
+      !can('departments:delete')
+    )
+      return;
     const id = deleteTarget.id;
     if (
       getManagedDevices().some(
@@ -231,19 +355,25 @@ export default function Departments({
       );
       return;
     }
+    mutationInFlight.current = true;
+    setBusy(true);
     try {
       await api.deleteDepartment(id);
       setRecords((items) => items.filter((item) => item.id !== id));
       deleteRef.current?.close();
       setDeleteTarget(null);
       if (selectedId === id) window.location.hash = '#/departments';
+      setRevision((value) => value + 1);
       notify('Department deleted');
     } catch (requestError) {
       notify(apiErrorMessage(requestError), 'error');
+    } finally {
+      mutationInFlight.current = false;
+      setBusy(false);
     }
   }
   return (
-    <div className="org-dept">
+    <div className="org-dept people-workspace">
       <div className="org-dept__intro">
         <div>
           <p className="page__eyebrow">PEOPLE / DEPARTMENTS</p>
@@ -284,14 +414,14 @@ export default function Departments({
             <div className="org-dept__hero-actions">
               <button
                 type="button"
-                disabled={!can('departments:edit')}
+                disabled={busy || !can('departments:edit')}
                 onClick={() => openForm(selected)}
               >
                 Edit
               </button>
               <button
                 type="button"
-                disabled={!can('departments:edit')}
+                disabled={busy || !can('departments:edit')}
                 onClick={() => toggleStatus(selected)}
               >
                 {selected.status === 'Active' ? 'Disable' : 'Enable'}
@@ -322,10 +452,11 @@ export default function Departments({
               <span>Assigned devices</span>
               <strong>
                 {canViewDevices
-                  ? devices.filter(
+                  ? (selected.deviceCount ??
+                    devices.filter(
                       (device) =>
                         device.assignment?.departmentId === selected.id,
-                    ).length
+                    ).length)
                   : 'Restricted'}
               </strong>
             </div>
@@ -337,27 +468,16 @@ export default function Departments({
           </div>
           <div
             className="org-dept__tabs"
-            role="tablist"
+            {...detailTabs.listProps}
             aria-label="Department details"
           >
             {(['overview', 'employees', 'devices'] as const).map((item) => (
-              <button
-                type="button"
-                role="tab"
-                aria-selected={tab === item}
-                key={item}
-                onClick={() => {
-                  setTab(item);
-                  window.location.hash = `#/departments?department=${encodeURIComponent(
-                    selected.id,
-                  )}&section=${item}`;
-                }}
-              >
+              <button {...detailTabs.getTabProps(item)} key={item}>
                 {item[0].toUpperCase() + item.slice(1)}
               </button>
             ))}
           </div>
-          <section className="org-dept__detail" role="tabpanel">
+          <section className="org-dept__detail" {...detailTabs.panelProps}>
             {tab === 'overview' ? (
               <>
                 <h2>Overview</h2>
@@ -543,7 +663,16 @@ export default function Departments({
                         <a
                           className="org-dept__employee-card"
                           key={device.id}
-                          href={`#/devices?device=${encodeURIComponent(device.id)}`}
+                          href={
+                            canViewEmployees && device.assignment
+                              ? employeeDetailHash(
+                                  device.assignment.employeeId,
+                                  'overview',
+                                  selected.id,
+                                  device.id,
+                                )
+                              : `#/devices?device=${encodeURIComponent(device.id)}`
+                          }
                         >
                           <strong>{device.hostname || device.id}</strong>
                           <span>
@@ -568,18 +697,20 @@ export default function Departments({
           <div className="org-dept__summary">
             <div>
               <span>Departments</span>
-              <strong>{records.length}</strong>
+              <strong>{directory?.counts.total ?? records.length}</strong>
             </div>
             <div>
               <span>Active</span>
               <strong>
-                {records.filter((item) => item.status === 'Active').length}
+                {directory?.counts.active ??
+                  records.filter((item) => item.status === 'Active').length}
               </strong>
             </div>
             <div>
               <span>Inactive</span>
               <strong>
-                {records.filter((item) => item.status === 'Inactive').length}
+                {directory?.counts.inactive ??
+                  records.filter((item) => item.status === 'Inactive').length}
               </strong>
             </div>
           </div>
@@ -588,7 +719,16 @@ export default function Departments({
               This department is not available.
             </div>
           )}
-          {records.length === 0 ? (
+          {loading && <p role="status">Loading departments...</p>}
+          {loadError && (
+            <p role="alert">
+              {loadError}{' '}
+              <button onClick={() => setRevision((value) => value + 1)}>
+                Retry departments
+              </button>
+            </p>
+          )}
+          {records.length === 0 && !directory && !loading && !loadError ? (
             <div className="org-dept__empty">
               <span className="org-dept__empty-icon">
                 <Icon name="departments" size={30} />
@@ -605,11 +745,36 @@ export default function Departments({
                 <SearchInput
                   label="Search departments"
                   value={query}
-                  onChange={(event) => setQuery(event.target.value)}
+                  onChange={(event) => {
+                    setQuery(event.target.value);
+                    setDirectoryPage(1);
+                  }}
                   placeholder="Name, code, or manager"
                 />
               </div>
-              <div className="org-dept__table-wrap">
+              <label>
+                Status
+                <select
+                  aria-label="Department status filter"
+                  value={statusFilter}
+                  onChange={(event) => {
+                    setStatusFilter(event.target.value);
+                    setDirectoryPage(1);
+                  }}
+                >
+                  <option value="all">All statuses</option>
+                  <option value="active">Active</option>
+                  <option value="inactive">Inactive</option>
+                </select>
+              </label>
+              <div
+                className="org-dept__table-wrap people-directory-table"
+                aria-busy={loading}
+                data-directory-scroll
+                role="region"
+                aria-label="Department directory, scroll for more columns"
+                tabIndex={0}
+              >
                 <table>
                   <thead>
                     <tr>
@@ -623,72 +788,111 @@ export default function Departments({
                     </tr>
                   </thead>
                   <tbody>
-                    {matching.map((record) => (
-                      <tr key={record.id}>
-                        <th>
-                          <a
-                            href={`#/departments?department=${encodeURIComponent(record.id)}`}
-                          >
-                            {record.name}
-                          </a>
-                        </th>
-                        <td>{record.code || '—'}</td>
-                        <td>{record.manager || 'Unassigned'}</td>
-                        <td>
-                          {record.employeeCount ??
-                            employees.filter(
-                              (employee) => employee.departmentId === record.id,
-                            ).length}
-                        </td>
-                        <td>
-                          {
-                            devices.filter(
-                              (device) =>
-                                device.assignment?.departmentId === record.id,
-                            ).length
-                          }
-                        </td>
-                        <td>{record.status}</td>
-                        <td>
-                          <button
-                            type="button"
-                            disabled={!can('departments:edit')}
-                            onClick={() => openForm(record)}
-                          >
-                            Edit
-                          </button>{' '}
-                          <button
-                            type="button"
-                            disabled={!can('departments:edit')}
-                            onClick={() => toggleStatus(record)}
-                          >
-                            {record.status === 'Active' ? 'Disable' : 'Enable'}
-                          </button>{' '}
-                          <button
-                            type="button"
-                            disabled={!can('departments:delete')}
-                            onClick={() => setDeleteTarget(record)}
-                          >
-                            Delete
-                          </button>
-                        </td>
-                      </tr>
-                    ))}
+                    {(!loading && !loadError ? shownDepartments : []).map(
+                      (record) => (
+                        <tr key={record.id}>
+                          <th>
+                            <a
+                              href={`#/departments?department=${encodeURIComponent(record.id)}`}
+                            >
+                              {record.name}
+                            </a>
+                          </th>
+                          <td>{record.code || '—'}</td>
+                          <td>{record.manager || 'Unassigned'}</td>
+                          <td>
+                            {record.employeeCount ??
+                              employees.filter(
+                                (employee) =>
+                                  employee.departmentId === record.id,
+                              ).length}
+                          </td>
+                          <td>
+                            {canViewDevices
+                              ? (record.deviceCount ??
+                                devices.filter(
+                                  (device) =>
+                                    device.assignment?.departmentId ===
+                                    record.id,
+                                ).length)
+                              : 'Restricted'}
+                          </td>
+                          <td>{record.status}</td>
+                          <td>
+                            <div className="people-row-actions">
+                              <button
+                                type="button"
+                                disabled={busy || !can('departments:edit')}
+                                onClick={() => openForm(record)}
+                              >
+                                Edit
+                              </button>{' '}
+                              <button
+                                type="button"
+                                disabled={busy || !can('departments:edit')}
+                                onClick={() => toggleStatus(record)}
+                              >
+                                {record.status === 'Active'
+                                  ? 'Disable'
+                                  : 'Enable'}
+                              </button>{' '}
+                              <button
+                                type="button"
+                                disabled={!can('departments:delete')}
+                                onClick={() => setDeleteTarget(record)}
+                              >
+                                Delete
+                              </button>
+                            </div>{' '}
+                          </td>
+                        </tr>
+                      ),
+                    )}
                   </tbody>
                 </table>
-                {matching.length === 0 && (
+                {!loading && !loadError && shownDepartments.length === 0 && (
                   <div className="org-dept__no-results">
                     No departments match this search.
                   </div>
                 )}
               </div>
+              {directory && (
+                <nav
+                  className="directory-pagination"
+                  aria-label="Department pages"
+                >
+                  <span>
+                    {directory.total} matching departments - Page{' '}
+                    {directoryPage} of{' '}
+                    {Math.max(
+                      1,
+                      Math.ceil(directory.total / directory.page_size),
+                    )}
+                  </span>
+                  <button
+                    disabled={loading || directoryPage === 1}
+                    onClick={() => setDirectoryPage((value) => value - 1)}
+                  >
+                    Previous
+                  </button>
+                  <button
+                    disabled={
+                      loading ||
+                      directoryPage * directory.page_size >= directory.total
+                    }
+                    onClick={() => setDirectoryPage((value) => value + 1)}
+                  >
+                    Next
+                  </button>
+                </nav>
+              )}
             </section>
           )}
         </>
       )}
       <dialog
         ref={formRef}
-        className="org-dept__dialog"
+        className="org-dept__dialog people-dialog"
         onClose={() => setDraft(null)}
         aria-label={draft?.id ? 'Edit department' : 'Add department'}
       >
@@ -706,7 +910,7 @@ export default function Departments({
                   setErrors((items) => ({ ...items, name: undefined }));
                 }}
                 aria-invalid={Boolean(errors.name)}
-                maxLength={80}
+                maxLength={120}
               />
               {errors.name && <small role="alert">{errors.name}</small>}
             </label>
@@ -719,7 +923,7 @@ export default function Departments({
                   setErrors((items) => ({ ...items, code: undefined }));
                 }}
                 aria-invalid={Boolean(errors.code)}
-                maxLength={12}
+                maxLength={20}
               />
               {errors.code && <small role="alert">{errors.code}</small>}
             </label>
@@ -730,7 +934,7 @@ export default function Departments({
                 onChange={(event) =>
                   setDraft({ ...draft, description: event.target.value })
                 }
-                maxLength={300}
+                maxLength={500}
                 rows={3}
               />
             </label>
@@ -741,7 +945,7 @@ export default function Departments({
                 onChange={(event) =>
                   setDraft({ ...draft, manager: event.target.value })
                 }
-                maxLength={80}
+                maxLength={120}
               />
             </label>
             <label>
@@ -762,6 +966,7 @@ export default function Departments({
             <div className="org-dept__dialog-actions">
               <button
                 type="button"
+                disabled={busy}
                 onClick={() => {
                   formRef.current?.close();
                   setDraft(null);
@@ -773,10 +978,15 @@ export default function Departments({
                 type="submit"
                 className="org-dept__primary"
                 disabled={
+                  busy ||
                   !can(draft.id ? 'departments:edit' : 'departments:create')
                 }
               >
-                {draft.id ? 'Save Changes' : 'Add Department'}
+                {busy
+                  ? 'Saving...'
+                  : draft.id
+                    ? 'Save Changes'
+                    : 'Add Department'}
               </button>
             </div>
           </form>
@@ -784,7 +994,7 @@ export default function Departments({
       </dialog>
       <dialog
         ref={deleteRef}
-        className="org-dept__dialog org-dept__dialog--confirm"
+        className="org-dept__dialog org-dept__dialog--confirm people-dialog"
         onClose={() => setDeleteTarget(null)}
         aria-label="Confirm department deletion"
       >
@@ -798,9 +1008,31 @@ export default function Departments({
                 ? 'This department contains assigned devices. Move assignments to another department or unassign affected devices before deletion.'
                 : 'This permanently removes the empty department and records an audit event.'}
             </p>
+            {!dependencies && !dependencyError && (
+              <p role="status">Checking protected dependencies...</p>
+            )}
+            {dependencyError && (
+              <p role="alert">{dependencyError} Close and reopen to retry.</p>
+            )}
+            {dependencies && !dependencies.can_delete && (
+              <div role="alert">
+                <p>
+                  This department cannot be deleted. Deactivate it to preserve
+                  related records.
+                </p>
+                <ul>
+                  {dependencies.dependencies.map((item) => (
+                    <li key={item.name}>
+                      {item.name.replaceAll('_', ' ')}: {item.count}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
             <div className="org-dept__dialog-actions">
               <button
                 type="button"
+                disabled={busy}
                 onClick={() => {
                   deleteRef.current?.close();
                   setDeleteTarget(null);
@@ -811,7 +1043,11 @@ export default function Departments({
               <button
                 type="button"
                 className="org-dept__danger"
-                disabled={!can('departments:delete')}
+                disabled={
+                  busy ||
+                  !dependencies?.can_delete ||
+                  !can('departments:delete')
+                }
                 onClick={remove}
               >
                 Delete Department

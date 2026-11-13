@@ -111,7 +111,7 @@ def enroll_totp(client, session_factory, headers):
     assert started.status_code == 200
     with session_factory() as db:
         enrollment = db.query(TotpEnrollment).one()
-        secret = reveal_secret(enrollment.secret_ciphertext)
+        secret = reveal_secret(enrollment.pending_secret_ciphertext or enrollment.secret_ciphertext)
     code = _totp_code(secret, int(__import__("time").time() // 30))
     verified = client.post("/api/v1/auth/totp/verify", headers=headers, json={"code": code})
     assert verified.status_code == 200
@@ -289,8 +289,8 @@ def test_totp_reenrollment_preserves_verified_factor_until_replacement(authentic
     )
 
 
-def test_totp_pending_status_does_not_leak_provisioning_uri(authenticated):
-    client, _, headers = authenticated
+def test_totp_pending_status_does_not_leak_provisioning_uri(optional_authenticated):
+    client, _, headers = optional_authenticated
     started = client.post("/api/v1/auth/totp/start", headers=headers)
     assert started.status_code == 200
     setup = started.json()["data"]
@@ -308,8 +308,8 @@ def test_totp_pending_status_does_not_leak_provisioning_uri(authenticated):
     assert secret_from_otpauth_uri(setup["otpauth_uri"]) not in serialized
 
 
-def test_totp_restart_replaces_stale_pending_enrollment(authenticated):
-    client, session_factory, headers = authenticated
+def test_totp_restart_replaces_stale_pending_enrollment(optional_authenticated):
+    client, session_factory, headers = optional_authenticated
     first = client.post("/api/v1/auth/totp/start", headers=headers).json()["data"]
     first_secret = secret_from_otpauth_uri(first["otpauth_uri"])
     assert client.get("/api/v1/auth/totp/status", headers=headers).json()["data"]["status"] == "verification_required"
@@ -330,8 +330,8 @@ def test_totp_restart_replaces_stale_pending_enrollment(authenticated):
         assert reveal_secret(enrollment.secret_ciphertext) == restarted_secret
 
 
-def test_totp_cancel_pending_setup_invalidates_unverified_secret(authenticated):
-    client, session_factory, headers = authenticated
+def test_totp_cancel_pending_setup_invalidates_unverified_secret(optional_authenticated):
+    client, session_factory, headers = optional_authenticated
     started = client.post("/api/v1/auth/totp/start", headers=headers).json()["data"]
     secret = secret_from_otpauth_uri(started["otpauth_uri"])
     cancel = client.post("/api/v1/auth/totp/cancel", headers=headers)
@@ -348,8 +348,8 @@ def test_totp_cancel_pending_setup_invalidates_unverified_secret(authenticated):
         assert enrollment.verified_at is None
 
 
-def test_totp_cancel_replacement_preserves_active_enrollment(authenticated):
-    client, session_factory, headers = authenticated
+def test_totp_cancel_replacement_preserves_active_enrollment(optional_authenticated):
+    client, session_factory, headers = optional_authenticated
     active_secret = enroll_totp(client, session_factory, headers)
     replacement = client.post("/api/v1/auth/totp/start", headers=headers).json()["data"]
     replacement_secret = secret_from_otpauth_uri(replacement["otpauth_uri"])
@@ -370,8 +370,8 @@ def test_totp_cancel_replacement_preserves_active_enrollment(authenticated):
     assert client.post("/api/v1/auth/totp/disable", headers=headers, json={"code": active_code}).status_code == 200
 
 
-def test_totp_reenrollment_preserves_recovery_codes_until_verified(authenticated):
-    client, session_factory, headers = authenticated
+def test_totp_reenrollment_preserves_recovery_codes_until_verified(optional_authenticated):
+    client, session_factory, headers = optional_authenticated
     started = client.post("/api/v1/auth/totp/start", headers=headers).json()["data"]
     with session_factory() as db:
         enrollment = db.query(TotpEnrollment).one()
@@ -1252,7 +1252,7 @@ def test_operator_recovery_refuses_ambiguous_or_mismatched_super_admin(authentic
         assert user is not None
         with pytest.raises(RecoveryError):
             reset_bootstrap_super_admin_two_factor(db, expected_username="wrong-admin")
-        assert user.two_factor_method is None
+        assert user.two_factor_method == "totp"
 
         db.add(
             User(
@@ -1350,8 +1350,8 @@ def test_self_service_totp_disable_requires_authentication(api):
     assert response.status_code == 401
 
 
-def test_self_service_totp_disable_verifies_code_and_preserves_current_session(authenticated):
-    client, session_factory, headers = authenticated
+def test_self_service_totp_disable_verifies_code_and_preserves_current_session(optional_authenticated):
+    client, session_factory, headers = optional_authenticated
     assert client.post("/api/v1/auth/totp/start", headers=headers).status_code == 200
     with session_factory() as db:
         user = db.scalar(select(User).where(User.username == "admin"))
@@ -1531,7 +1531,7 @@ def test_self_service_totp_disable_cannot_target_another_user(authenticated):
         headers=headers,
         json={"user_id": str(other_id), "code": other_code},
     )
-    assert response.status_code == 400
+    assert response.status_code == 409
 
     with session_factory() as db:
         owner = db.scalar(select(User).where(User.username == "admin"))
@@ -1565,13 +1565,13 @@ def test_super_admin_self_service_totp_disable_does_not_weaken_admin_protection(
     code = _totp_code(secret, int(__import__("time").time() // 30) + 1)
     assert (
         client.post("/api/v1/auth/totp/disable", headers=headers, json={"code": code}).status_code
-        == 200
+        == 409
     )
     with session_factory() as db:
         user = db.scalar(select(User).where(User.username == "admin"))
         assert user.is_super_admin is True
-        assert user.two_factor_required is False
-        assert user.two_factor_method is None
+        assert user.two_factor_required is True
+        assert user.two_factor_method == "totp"
 
 
 def test_administrator_recovery_actions_are_audited(authenticated):
@@ -1709,13 +1709,18 @@ def test_user_editor_cannot_escalate_account_security(authenticated):
         json={"username": "profile-editor", "password": "Unique!Passphrase8214"},
     ).json()["data"]["access_token"]
     editor_headers = {"Authorization": f"Bearer {token}"}
+    setup = client.post("/api/v1/auth/totp/start", headers=editor_headers)
+    secret = secret_from_otpauth_uri(setup.json()["data"]["otpauth_uri"])
+    assert client.post("/api/v1/auth/totp/verify", headers=editor_headers, json={
+        "code": _totp_code(secret, int(__import__("time").time()) // 30),
+    }).status_code == 200
     assert (
         client.patch(
             f"/api/v1/admin/users/{editor_id}",
             headers=editor_headers,
             json={"display_name": "Edited Profile"},
         ).status_code
-        == 200
+        == 403
     )
     for payload in (
         {"is_active": False},
@@ -1732,7 +1737,7 @@ def test_user_editor_cannot_escalate_account_security(authenticated):
     assert (
         client.patch(
             f"/api/v1/admin/users/{editor_id}",
-            headers=editor_headers,
+            headers=headers,
             json={"two_factor_method": "email"},
         ).status_code
         == 422
@@ -1757,7 +1762,7 @@ def test_session_inactivity_expiration_and_default_timeout(authenticated):
 def test_email_otp_routes_are_disabled_for_current_release(authenticated):
     client, _, headers = authenticated
     assert client.get("/api/v1/auth/two-factor/methods", headers=headers).json()["data"] == {
-        "totp": True
+        "totp": True, "webauthn": False
     }
     assert client.put("/api/v1/auth/two-factor/method", headers=headers, json={"method": "email"}).status_code == 404
     assert client.get("/api/v1/auth/email-otp/status", headers=headers).status_code == 404

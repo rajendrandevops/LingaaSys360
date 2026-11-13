@@ -91,7 +91,7 @@ def test_argon2_storage_and_auth_secrets_are_not_logged(api, caplog):
         json={"username": "secure-owner", "password": password},
     )
     assert response.status_code == 200
-    token = response.json()["data"]["access_token"]
+    token = response.json()["data"]["pending_token"]
 
     with session_factory() as db:
         user = db.scalar(select(User).where(User.username == "secure-owner"))
@@ -102,8 +102,8 @@ def test_argon2_storage_and_auth_secrets_are_not_logged(api, caplog):
     assert token not in caplog.text
 
 
-def test_totp_enrollment_generates_uri_and_recovery_codes(authenticated):
-    client, session_factory, headers = authenticated
+def test_totp_enrollment_generates_uri_and_recovery_codes(optional_authenticated):
+    client, session_factory, headers = optional_authenticated
 
     initial = client.get("/api/v1/auth/totp/status", headers=headers)
     assert initial.status_code == 200

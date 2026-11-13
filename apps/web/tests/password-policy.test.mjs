@@ -21,10 +21,11 @@ const {
   passwordPolicyErrors,
   passwordConfirmationError,
   PASSWORD_REQUIREMENTS,
+  passwordRequirements,
 } = exports;
 
-test('all required lengths above the minimum are accepted without a fixed maximum', () => {
-  for (const length of [14, 16, 32, 64, 256, 4096]) {
+test('all required lengths from minimum to maximum are accepted without truncation', () => {
+  for (const length of [14, 16, 32, 64, 128]) {
     const password = 'Aa1!' + 'x'.repeat(length - 4);
     assert.equal(passwordPolicyErrors(password).length, 0);
   }
@@ -69,7 +70,7 @@ test('Unicode code points count toward length but not ASCII groups or punctuatio
     passwordPolicyErrors('Aa1!' + 'x'.repeat(11) + '\ud800').join(' '),
     /invalid Unicode/,
   );
-  assert.match(PASSWORD_REQUIREMENTS, /14 or more/);
+  assert.match(PASSWORD_REQUIREMENTS, /14 to 128/);
 });
 
 test('common and account-specific passwords are rejected', () => {
@@ -108,4 +109,48 @@ test('confirmation compares unchanged password text', () => {
     passwordConfirmationError(password, password + ' '),
     'Passwords do not match.',
   );
+});
+
+const ordinary = { min_length: 6, max_length: 128, require_categories: false };
+test('ordinary server policy accepts categories independently, Unicode and spaces', () => {
+  for (const value of [
+    'zephyr',
+    'ZEPHYR',
+    '957284',
+    '*?[]{}',
+    'a b c d',
+    'é'.repeat(6),
+    '😀'.repeat(128),
+  ]) {
+    assert.equal(passwordPolicyErrors(value, { policy: ordinary }).length, 0);
+  }
+  assert.match(passwordRequirements(ordinary), /6 to 128/);
+  assert.match(passwordRequirements(ordinary), /categories are optional/);
+  for (const length of [0, 5, 6, 13, 14, 127, 128, 129, 4096]) {
+    assert.equal(
+      passwordPolicyErrors('z'.repeat(length), { policy: ordinary }).length > 0,
+      length < 6 || length > 128,
+    );
+  }
+});
+
+test('both policies reject excessive length, common and invalid Unicode inputs', () => {
+  for (const policy of [undefined, ordinary]) {
+    assert.match(
+      passwordPolicyErrors('Aa1!' + 'x'.repeat(125), { policy }).join(' '),
+      /at most 128/,
+    );
+    for (const value of ['123456', 'password', 'abc123']) {
+      assert.match(
+        passwordPolicyErrors(value, { policy }).join(' '),
+        /commonly used/,
+      );
+    }
+    assert.match(
+      passwordPolicyErrors('Aa1!' + '\ud800'.repeat(12), { policy }).join(' '),
+      /invalid Unicode/,
+    );
+  }
+  assert.match(passwordPolicyErrors('zephyr').join(' '), /at least 14/);
+  assert.match(passwordPolicyErrors('z'.repeat(14)).join(' '), /uppercase/);
 });

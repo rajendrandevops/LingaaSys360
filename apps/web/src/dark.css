@@ -29,7 +29,7 @@
   color: #c5d7d8;
 }
 :root[data-theme='dark'] .nav-link--active {
-  color: #fff;
+  color: var(--brand-on-action);
 }
 :root[data-theme='dark'] .page h1 {
   color: #eaf8f4;

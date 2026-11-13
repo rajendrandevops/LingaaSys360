@@ -2,12 +2,19 @@
 
 LingaaSys360 V2 is a local full-stack foundation for workforce administration
 and future, authorized endpoint monitoring. This phase includes the React administration console, enforced authentication
-state machine, and PostgreSQL-backed administration domains. It does **not**
-include an endpoint agent, telemetry collection, screenshots, USB collection,
+state machine, and PostgreSQL-backed administration domains. A development
+endpoint agent supports authorized enrollment, basic inventory and heartbeats.
+It does **not** include endpoint activity collection, screenshots, USB collection,
 browser interception, Live View streaming, or production deployment. SMTP is
 available only after a real local configuration test succeeds.
 
 ## Requirements
+
+For native Windows 11 setup and recovery, follow
+[Windows development](docs/windows-development.md). The Windows launcher is
+`npm run dev:windows`; its database check is `npm run db:check:windows`.
+See [verified Windows recovery results](docs/windows-recovery-results.md) for
+live application and agent validation, retained test resources and limitations.
 
 - Node.js 20 or newer and npm
 - Python 3.12

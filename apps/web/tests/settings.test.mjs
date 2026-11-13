@@ -28,6 +28,12 @@ const {
 // Exercise the real initial render with installed React, without loading the
 // live API client or running effects against the development database.
 const localRequire = createRequire(import.meta.url);
+const routesModule = await import(
+  `data:text/javascript,${encodeURIComponent(ts.transpileModule(readFileSync(new URL('../src/lib/routes.ts', import.meta.url), 'utf8'), { compilerOptions: { module: ts.ModuleKind.ES2022, target: ts.ScriptTarget.ES2022 } }).outputText)}`
+);
+const dashboardSummaryModule = await import(
+  `data:text/javascript,${encodeURIComponent(ts.transpileModule(readFileSync(new URL('../src/lib/dashboard-summary.ts', import.meta.url), 'utf8'), { compilerOptions: { module: ts.ModuleKind.ES2022, target: ts.ScriptTarget.ES2022 } }).outputText)}`
+);
 function component(name, hash) {
   const source = readFileSync(
     new URL(`../src/components/${name}.tsx`, import.meta.url),
@@ -46,7 +52,26 @@ function component(name, hash) {
     URLSearchParams,
     window: { location: { hash } },
     require: (name) => {
+      if (name === '../lib/read-polling') return {};
+      if (name === '../lib/routes') return routesModule;
+      if (name === '../lib/dashboard-summary') return dashboardSummaryModule;
       if (name.endsWith('.css')) return {};
+      if (name === '../lib/tabs')
+        return {
+          useTabs: (selected) => ({
+            listProps: { role: 'tablist' },
+            getTabProps: (value) => ({
+              role: 'tab',
+              'aria-selected': selected === value,
+            }),
+            panelProps: { role: 'tabpanel' },
+          }),
+        };
+
+      if (name === './PasskeySecurity') return { default: () => null };
+      if (name === './Devices') return { default: () => null };
+      if (name === './EmailTransportForm')
+        return { default: component('EmailTransportForm', hash) };
       if (name === '../lib/api/client')
         return {
           api: {},
@@ -73,6 +98,7 @@ function component(name, hash) {
           default: () => createElement('span', null, 'Loading placeholders'),
         };
       if (name === './GlobalSearch') return { default: () => null };
+      if (name === './ui') return { Icon: () => null };
       if (['react', 'react/jsx-runtime', 'qrcode'].includes(name))
         return localRequire(name);
       throw new Error(`Unexpected test import: ${name}`);
@@ -80,6 +106,24 @@ function component(name, hash) {
   });
   return exports.default;
 }
+
+test('governance initial renders expose only permission-appropriate actions and honest availability', () => {
+  const Governance = component('GovernancePage', '#/reports');
+  const currentUser = {
+    is_super_admin: false,
+    permissions: ['reports:view', 'alerts:view'],
+  };
+  const render = (section) =>
+    renderToStaticMarkup(
+      createElement(Governance, { section, currentUser, headingRef: null }),
+    );
+  assert.match(render('reports'), /Monitoring collection reports/);
+  assert.doesNotMatch(render('reports'), /Export filtered CSV/);
+  assert.doesNotMatch(render('roles'), /Create Role/);
+  assert.doesNotMatch(render('alerts'), /Evaluate heartbeat policies/);
+  assert.match(render('alerts'), /notification dispatch are unavailable/);
+  assert.match(render('audit'), /Read-only audit history/);
+});
 
 test('session timeout accepts API boundaries and rejects invalid values', () => {
   for (const value of ['5', '15', '45', '240', '1440']) {
@@ -160,8 +204,11 @@ test('Dashboard initial render shows loading instead of invented zero-count succ
     html,
     /No enrolled devices|No agents connected|No alerts|View online devices/,
   );
-  assert.match(html, /Detailed agent health is not yet available/);
-  assert.match(html, /Active and idle activity is not yet collected/);
+  assert.match(html, /No live activity feed/);
+  assert.match(
+    html,
+    /Active and idle activity collection is not available yet/,
+  );
 });
 
 test('every data-backed Settings section initially hides default editable values', () => {
@@ -212,5 +259,58 @@ test('Settings direct links to restricted sections do not render configuration c
   assert.doesNotMatch(
     html,
     /<input|Save Privacy Settings|Loading saved settings/,
+  );
+});
+
+test('Agent Management shows read-only inventory and keeps enrollment in Employee 360', () => {
+  const html = renderToStaticMarkup(
+    createElement(component('AgentInventory', '#/agent-management'), {
+      canRead: true,
+      employeeId: null,
+    }),
+  );
+  assert.match(html, /Loading agent inventory/);
+  assert.match(
+    html,
+    /Remote service control and automatic updates are unavailable/,
+  );
+  assert.doesNotMatch(
+    html,
+    /Generate Enrollment Credential|Authorize replacement|Device security &amp; removal status/,
+  );
+  // Deployment limitations now belong to the single page-level disclosure.
+  const page = readFileSync(
+    new URL('../src/components/AdministrationPage.tsx', import.meta.url),
+    'utf8',
+  );
+  assert.match(
+    page,
+    /Deployment capabilities &amp; limitations|Deployment capabilities & limitations/,
+  );
+  assert.match(
+    page,
+    /Employee-bound enrollment and\s+endpoint-removal authorization are managed in Employee 360/,
+  );
+  assert.doesNotMatch(
+    page,
+    /Generate Enrollment Token|Administrative enrollment & recovery/,
+  );
+  assert.doesNotMatch(html, /Revoke credential|Authorize replacement/);
+});
+
+test('Agent inventory read permission is checked before presenting records or security controls', () => {
+  const html = renderToStaticMarkup(
+    createElement(component('AgentInventory', '#/agent-management'), {
+      canRead: false,
+      isRoot: false,
+      deviceId: null,
+      employeeId: null,
+      onEnrollment() {},
+    }),
+  );
+  assert.match(html, /Device-view permission is required/);
+  assert.doesNotMatch(
+    html,
+    /Loading enrolled agents|Revoke credential|Authorize replacement/,
   );
 });

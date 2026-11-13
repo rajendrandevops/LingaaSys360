@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import getpass
 import platform
 import sys
 from pathlib import Path
@@ -41,8 +42,12 @@ def build_parser() -> argparse.ArgumentParser:
     service = subcommands.add_parser("service", help="Manage the Windows Service")
     service.add_argument(
         "action",
-        choices=["install", "start", "stop", "status", "remove", "run"],
+        choices=["install", "start", "stop", "restart", "status", "remove", "run"],
         help="Windows service action",
+    )
+    subcommands.add_parser(
+        "uninstall",
+        help="Remove this enrolled endpoint after redeeming a short-lived server authorization",
     )
     return parser
 
@@ -86,6 +91,47 @@ def main(argv: list[str] | None = None) -> int:
         try:
             return service_main([args.action])
         except RuntimeError as exc:
+            print(str(exc))
+            return 2
+    if args.command == "uninstall":
+        from .credentials import default_credential_store
+        from .state import StateStore
+        from .transport import UrlLibTransport
+        from .uninstall import complete_authorized_removal
+        from .windows.service import remove_service, require_administrator
+
+        try:
+            require_administrator()
+            state_store = StateStore(config.state_dir)
+            state = state_store.load()
+            if not state.enrolled or not state.device_id:
+                print("This endpoint is not enrolled; no authorized removal is available.")
+                return 2
+            confirmation = input(
+                f"To remove enrolled endpoint {state.device_id}, type REMOVE {state.device_id}: "
+            ).strip()
+            if confirmation != f"REMOVE {state.device_id}":
+                print("Removal cancelled; local identity and service were not changed.")
+                return 1
+            authorization_code = getpass.getpass("Endpoint-specific authorization code: ")
+            credential_store = default_credential_store(config.state_dir)
+            transport = UrlLibTransport(
+                base_url=state.server_url or config.normalized_server_url(),
+                agent_version=config.agent_version,
+                timeout_seconds=config.request_timeout_seconds,
+                allow_loopback_http=state.allow_loopback_http,
+            )
+            complete_authorized_removal(
+                authorization_code=authorization_code,
+                state_store=state_store,
+                credential_store=credential_store,
+                transport=transport,
+                remove_service=lambda: remove_service(authorization_verified=True),
+            )
+            del authorization_code
+            print("Authorized endpoint removal completed.")
+            return 0
+        except (RuntimeError, OSError, ValueError) as exc:
             print(str(exc))
             return 2
     parser.error("Unknown command")

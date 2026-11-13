@@ -1,4 +1,5 @@
 import SearchInput from './SearchInput';
+import { useTabs } from '../lib/tabs';
 import {
   useEffect,
   useMemo,
@@ -14,10 +15,17 @@ import {
   addOperationalEmployee,
   updateOperationalEmployee,
   mapApiDevice,
+  mapApiDepartment,
+  setOperationalDepartments,
   setManagedDevices,
   type DeviceAssignment,
 } from '../data/operational';
-import { api, apiErrorMessage } from '../lib/api/client';
+import {
+  api,
+  apiErrorMessage,
+  type ApiEmployee,
+  type DirectoryPage,
+} from '../lib/api/client';
 import { useToast } from './Toast';
 import './operations.css';
 const tabs = [
@@ -91,7 +99,71 @@ export default function Employees({
   const [categoryEditor, setCategoryEditor] = useState(false);
   const [categorySaving, setCategorySaving] = useState(false);
   const [categoryDraft, setCategoryDraft] = useState('');
-  const departments = getOperationalDepartments();
+  const [directory, setDirectory] = useState<DirectoryPage<ApiEmployee> | null>(
+    null,
+  );
+  const [pageNumber, setPageNumber] = useState(1);
+  const [statusFilter, setStatusFilter] = useState('all');
+  const [categoryFilter, setCategoryFilter] = useState('all');
+  const [directoryLoading, setDirectoryLoading] = useState(false);
+  const [directoryError, setDirectoryError] = useState('');
+  const [directoryAttempt, setDirectoryAttempt] = useState(0);
+  useEffect(() => {
+    let current = true;
+    setDirectoryLoading(true);
+    setDirectoryError('');
+    const timer = window.setTimeout(() => {
+      api
+        .employeeDirectory({
+          q: query,
+          departmentId: department,
+          status: statusFilter,
+          category: categoryFilter,
+          page: pageNumber,
+        })
+        .then((result) => {
+          if (current) {
+            if (!result.items.length && result.total && pageNumber > 1)
+              setPageNumber(
+                Math.max(1, Math.ceil(result.total / result.page_size)),
+              );
+            else setDirectory(result);
+          }
+        })
+        .catch(
+          (reason) => current && setDirectoryError(apiErrorMessage(reason)),
+        )
+        .finally(() => current && setDirectoryLoading(false));
+    }, 150);
+    return () => {
+      current = false;
+      window.clearTimeout(timer);
+    };
+  }, [
+    query,
+    department,
+    statusFilter,
+    categoryFilter,
+    pageNumber,
+    directoryAttempt,
+  ]);
+  const [departments, setDepartments] = useState(getOperationalDepartments);
+  useEffect(() => {
+    let current = true;
+    api
+      .departments()
+      .then((items) => {
+        if (current) {
+          const mapped = items.map(mapApiDepartment);
+          setOperationalDepartments(mapped);
+          setDepartments(mapped);
+        }
+      })
+      .catch((reason) => current && setCategoryError(apiErrorMessage(reason)));
+    return () => {
+      current = false;
+    };
+  }, []);
   const employees = getOperationalEmployees();
   const selected = employees.find((employee) => employee.id === selectedId);
   const primary = selected?.devices[0];
@@ -118,6 +190,21 @@ export default function Employees({
       }),
     [employees, query, department],
   );
+  const shownEmployees = directory
+    ? directory.items.map((item) => ({
+        id: item.id,
+        employeeCode: item.employee_code,
+        name: item.display_name ?? item.employee_code,
+        displayName: item.display_name,
+        ecNumber: item.ec_number,
+        category: item.category,
+        departmentId: item.department_id,
+        status: item.status,
+        devices: devices.filter(
+          (device) => device.assignment?.employeeId === item.id,
+        ),
+      }))
+    : filtered;
   useEffect(() => {
     const onHash = () => {
       setSelectedId(queryParam('employee'));
@@ -307,14 +394,8 @@ export default function Employees({
     setUpdateError('');
     setUpdatePending(true);
     try {
-      const updated = await api.updateEmployee(selected.id, payload);
-      updateOperationalEmployee(selected.id, {
-        employee_code: updated.employee_code,
-        display_name: updated.display_name,
-        ec_number: updated.ec_number,
-        category: updated.category,
-        department_id: updated.department_id,
-      });
+      await updateOperationalEmployee(selected.id, payload);
+      setDirectoryAttempt((value) => value + 1);
       setUpdateOpen(false);
       setUpdateDraft({
         employee_code: '',
@@ -359,8 +440,13 @@ export default function Employees({
       setCategorySaving(false);
     }
   }
+  const profileTabs = useTabs(
+    tab,
+    tabs.map((value) => ({ value })),
+    setTab,
+  );
   return (
-    <div className="ops">
+    <div className="ops people-workspace">
       <div className="ops__heading">
         <div>
           <p className="page__eyebrow">ORGANIZATION / EMPLOYEES</p>
@@ -371,47 +457,49 @@ export default function Employees({
             Employees are linked through reviewed managed-device assignments.
           </p>
         </div>
-        {selected && can('devices:edit') && (
-          <button className="ops-primary" type="button" onClick={openManage}>
-            Manage Assignment
-          </button>
-        )}
-        {selected && can('employees:edit') && (
-          <button
-            className="ops-secondary"
-            type="button"
-            onClick={() => {
-              setUpdateDraft({
-                employee_code: selected.employeeCode,
-                display_name: selected.displayName ?? selected.name ?? '',
-                category: selected.category,
-                department_id: selected.departmentId,
-              });
-              setUpdateOpen(true);
-            }}
-          >
-            Edit Employee
-          </button>
-        )}
-        {can('employees:create') && (
-          <button
-            className="ops-secondary"
-            type="button"
-            onClick={() => {
-              setCreateDraft({
-                employee_code: '',
-                display_name: '',
-                category: categories.length > 0 ? categories[0] : 'Employee',
-                department_id:
-                  departments.find((item) => item.status === 'Active')?.id ??
-                  '',
-              });
-              setCreateOpen(true);
-            }}
-          >
-            Add Employee
-          </button>
-        )}
+        <div className="ops-actions">
+          {selected && can('devices:edit') && (
+            <button className="ops-primary" type="button" onClick={openManage}>
+              Manage Assignment
+            </button>
+          )}
+          {selected && can('employees:edit') && (
+            <button
+              className="ops-secondary"
+              type="button"
+              onClick={() => {
+                setUpdateDraft({
+                  employee_code: selected.employeeCode,
+                  display_name: selected.displayName ?? selected.name ?? '',
+                  category: selected.category,
+                  department_id: selected.departmentId,
+                });
+                setUpdateOpen(true);
+              }}
+            >
+              Edit Employee
+            </button>
+          )}
+          {can('employees:create') && (
+            <button
+              className="ops-secondary"
+              type="button"
+              onClick={() => {
+                setCreateDraft({
+                  employee_code: '',
+                  display_name: '',
+                  category: categories.length > 0 ? categories[0] : 'Employee',
+                  department_id:
+                    departments.find((item) => item.status === 'Active')?.id ??
+                    '',
+                });
+                setCreateOpen(true);
+              }}
+            >
+              Add Employee
+            </button>
+          )}
+        </div>{' '}
       </div>
       {selected && primary ? (
         <>
@@ -453,22 +541,16 @@ export default function Employees({
           </div>
           <div
             className="ops-tabs"
-            role="tablist"
+            {...profileTabs.listProps}
             aria-label="Monitoring profile sections"
           >
             {tabs.map((item) => (
-              <button
-                key={item}
-                type="button"
-                role="tab"
-                aria-selected={tab === item}
-                onClick={() => setTab(item)}
-              >
+              <button key={item} {...profileTabs.getTabProps(item)}>
                 {item}
               </button>
             ))}
           </div>
-          <section className="ops-panel" role="tabpanel">
+          <section className="ops-panel" {...profileTabs.panelProps}>
             {tab === 'Overview' ? (
               <>
                 <h2>Managed devices</h2>
@@ -539,30 +621,40 @@ export default function Employees({
         <>
           <div className="ops-metrics">
             <div>
-              <span>Assigned Employees</span>
-              <strong>{employees.length}</strong>
+              <span>Employees</span>
+              <strong>{directory?.counts.total ?? employees.length}</strong>
             </div>
             <div>
               <span>Assigned Devices</span>
               <strong>
-                {devices.filter((device) => device.assignment).length}
+                {directory?.counts.assigned_devices ??
+                  devices.filter((device) => device.assignment).length}
               </strong>
             </div>
           </div>
-          {employees.length ? (
+          {employees.length ||
+          directory ||
+          directoryLoading ||
+          directoryError ? (
             <section className="ops-panel">
               <div className="ops-filters">
                 <SearchInput
                   label="Search"
                   value={query}
-                  onChange={(event) => setQuery(event.target.value)}
+                  onChange={(event) => {
+                    setQuery(event.target.value);
+                    setPageNumber(1);
+                  }}
                   placeholder="Employee ID, name, username, hostname, IP or device ID"
                 />
                 <label>
                   Department
                   <select
                     value={department}
-                    onChange={(event) => setDepartment(event.target.value)}
+                    onChange={(event) => {
+                      setDepartment(event.target.value);
+                      setPageNumber(1);
+                    }}
                   >
                     <option value="all">All departments</option>
                     {departments.map((item) => (
@@ -572,8 +664,59 @@ export default function Employees({
                     ))}
                   </select>
                 </label>
+                <label>
+                  Status
+                  <select
+                    aria-label="Employee status filter"
+                    value={statusFilter}
+                    onChange={(event) => {
+                      setStatusFilter(event.target.value);
+                      setPageNumber(1);
+                    }}
+                  >
+                    <option value="all">All statuses</option>
+                    <option value="active">Active</option>
+                    <option value="inactive">Inactive</option>
+                  </select>
+                </label>
+                <label>
+                  Category
+                  <select
+                    aria-label="Employee category filter"
+                    value={categoryFilter}
+                    onChange={(event) => {
+                      setCategoryFilter(event.target.value);
+                      setPageNumber(1);
+                    }}
+                  >
+                    <option value="all">All categories</option>
+                    {categories.map((item) => (
+                      <option key={item} value={item}>
+                        {item}
+                      </option>
+                    ))}
+                  </select>
+                </label>
               </div>
-              <div className="ops-table">
+              {directoryLoading && <p role="status">Loading employees...</p>}
+              {directoryError && (
+                <p role="alert">
+                  {directoryError}{' '}
+                  <button
+                    onClick={() => setDirectoryAttempt((value) => value + 1)}
+                  >
+                    Retry employees
+                  </button>
+                </p>
+              )}
+              <div
+                className="ops-table people-directory-table"
+                aria-busy={directoryLoading}
+                data-directory-scroll
+                role="region"
+                aria-label="Employee directory, scroll for more columns"
+                tabIndex={0}
+              >
                 <table>
                   <thead>
                     <tr>
@@ -586,7 +729,10 @@ export default function Employees({
                     </tr>
                   </thead>
                   <tbody>
-                    {filtered.map((employee) => (
+                    {(!directoryLoading && !directoryError
+                      ? shownEmployees
+                      : []
+                    ).map((employee) => (
                       <tr key={employee.id}>
                         <th>
                           <a
@@ -599,11 +745,21 @@ export default function Employees({
                         <td>
                           {departments.find(
                             (item) => item.id === employee.departmentId,
-                          )?.name ?? 'Unassigned'}
+                          )?.name ??
+                            directory?.items.find(
+                              (item) => item.id === employee.id,
+                            )?.department_name ??
+                            'Unassigned'}
                         </td>
-                        <td>{employee.devices.length}</td>
                         <td>
-                          {employee.devices[0]?.connectionStatus ?? 'No device'}
+                          {directory?.items.find(
+                            (item) => item.id === employee.id,
+                          )?.device_ids.length ?? employee.devices.length}
+                        </td>
+                        <td>
+                          {employee.status === 'inactive'
+                            ? 'Inactive'
+                            : 'Active'}
                         </td>
                         <td>
                           <a
@@ -617,19 +773,49 @@ export default function Employees({
                     ))}
                   </tbody>
                 </table>
-                {filtered.length === 0 && (
-                  <p>No matching employee or device found.</p>
-                )}
+                {!directoryLoading &&
+                  !directoryError &&
+                  shownEmployees.length === 0 && (
+                    <p>No matching employee or device found.</p>
+                  )}
               </div>
+              {directory && (
+                <nav
+                  className="directory-pagination"
+                  aria-label="Employee pages"
+                >
+                  <span>
+                    {directory.total} matching employees - Page {pageNumber} of{' '}
+                    {Math.max(
+                      1,
+                      Math.ceil(directory.total / directory.page_size),
+                    )}
+                  </span>
+                  <button
+                    disabled={directoryLoading || pageNumber === 1}
+                    onClick={() => setPageNumber((value) => value - 1)}
+                  >
+                    Previous
+                  </button>
+                  <button
+                    disabled={
+                      directoryLoading ||
+                      pageNumber * directory.page_size >= directory.total
+                    }
+                    onClick={() => setPageNumber((value) => value + 1)}
+                  >
+                    Next
+                  </button>
+                </nav>
+              )}
             </section>
           ) : (
             <section className="ops-empty">
               <span className="ops-empty__icon">◎</span>
-              <h2>No assigned employees.</h2>
+              <h2>No employees yet.</h2>
               <p>
-                Install and enroll the LingaaSys360 Agent, then review a device
-                in Unassigned Devices and assign an employee ID, display name,
-                and department.
+                Create a department, then add an employee. Device assignment is
+                optional.
               </p>
               <a className="ops-primary" href="#/devices">
                 Open Devices
@@ -640,7 +826,7 @@ export default function Employees({
       )}
       <dialog
         ref={manageRef}
-        className="ops-dialog"
+        className="ops-dialog people-dialog"
         onClose={() => setManage(false)}
         aria-label="Manage Assignment"
       >
@@ -722,7 +908,7 @@ export default function Employees({
       </dialog>
       <dialog
         ref={confirmRef}
-        className="ops-dialog"
+        className="ops-dialog people-dialog"
         onClose={() => setConfirmUnassign(false)}
         aria-label="Confirm unassignment"
       >
@@ -743,7 +929,7 @@ export default function Employees({
       </dialog>
       <dialog
         ref={createRef}
-        className="ops-dialog"
+        className="ops-dialog people-dialog"
         onClose={() => setCreateOpen(false)}
         aria-label="Create Employee"
       >
@@ -838,7 +1024,7 @@ export default function Employees({
       </dialog>
       <dialog
         ref={updateRef}
-        className="ops-dialog"
+        className="ops-dialog people-dialog"
         onClose={() => setUpdateOpen(false)}
         aria-label="Edit Employee"
       >
@@ -933,7 +1119,7 @@ export default function Employees({
       </dialog>
       <dialog
         ref={categoryRef}
-        className="ops-dialog"
+        className="ops-dialog people-dialog"
         onClose={() => setCategoryEditor(false)}
         aria-label="Manage Employee Categories"
       >

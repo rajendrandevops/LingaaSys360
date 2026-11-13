@@ -1,5 +1,7 @@
 .ops {
+  --ops-panel-padding: clamp(1rem, 2vw, 1.35rem);
   color: var(--ink);
+  min-width: 0;
 }
 .ops__heading,
 .ops-hero,
@@ -25,25 +27,25 @@
   justify-content: center;
   min-height: 42px;
   padding: 0.65rem 1.1rem;
-  border: 1px solid #085c52;
+  border: 1px solid var(--brand-action);
   border-radius: 0.7rem;
-  background: #086a5f;
-  color: #fff;
+  background: var(--brand-action);
+  color: var(--brand-on-action);
   text-decoration: none;
   text-align: center;
   overflow-wrap: anywhere;
   font-weight: 760;
   cursor: pointer;
-  box-shadow: 0 8px 18px #075e5033;
+  box-shadow: var(--shadow-sm);
   transition:
     transform 0.17s ease,
     background 0.17s ease,
     box-shadow 0.17s ease;
 }
-.ops-primary:hover {
-  background: #064e47;
+.ops-primary:hover:not(:disabled) {
+  background: var(--brand-action-hover);
   transform: translateY(-1px);
-  box-shadow: 0 12px 23px #075e5040;
+  box-shadow: var(--shadow-md);
 }
 .ops-primary:active {
   transform: translateY(1px);
@@ -57,6 +59,20 @@
 }
 .ops-primary[aria-busy='true'] {
   cursor: progress;
+}
+
+/* PDF export button specific styles */
+.ops-export-pdf:disabled {
+  border-color: #cbd5e1;
+  background: #f8fafc;
+  color: #94a3b8;
+  cursor: not-allowed;
+  box-shadow: none;
+}
+.ops-export-pdf:disabled:hover {
+  background: #f8fafc;
+  transform: none;
+  box-shadow: none;
 }
 .ops-metrics {
   display: grid;
@@ -141,7 +157,8 @@
   gap: 1rem;
 }
 .ops-panel {
-  padding: 1.35rem;
+  padding: var(--ops-panel-padding, 1.35rem);
+  min-width: 0;
   margin: 1rem 0;
 }
 .ops-panel h2 {
@@ -172,8 +189,8 @@
   width: 60px;
   height: 60px;
   border-radius: 18px;
-  background: #e4f4ed;
-  color: #086a5f;
+  background: var(--brand-orange-soft);
+  color: var(--brand-action);
   font-size: 2rem;
 }
 .ops__back {
@@ -182,7 +199,7 @@
 }
 .ops-hero {
   padding: 1.5rem;
-  background: linear-gradient(130deg, var(--surface), #e8f4f0);
+  background: var(--surface);
 }
 .ops-hero h2 {
   margin: 0.3rem 0;
@@ -253,6 +270,10 @@
 .ops-hint {
   font-size: 0.82rem;
 }
+.ops-export-hint {
+  font-size: 0.82rem;
+  font-weight: 500;
+}
 .ops-filters {
   display: flex;
   gap: 1rem;
@@ -263,14 +284,27 @@
 .ops-dialog label {
   display: grid;
   gap: 0.35rem;
-  font-size: 0.8rem;
-  font-weight: 700;
+  font-size: var(--font-size-label);
+  font-weight: var(--font-weight-label);
 }
 .ops-filters label:first-child {
   flex: 2 1 270px;
 }
 .ops-filters label:last-child {
   flex: 1 1 170px;
+}
+.directory-pagination {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0.75rem;
+  margin-top: 1rem;
+}
+.directory-pagination span {
+  margin-right: auto;
+  color: var(--muted);
+  font-size: var(--font-size-label);
 }
 .ops input,
 .ops select,
@@ -283,7 +317,7 @@
   border-radius: 0.6rem;
   background: var(--surface);
   color: var(--ink);
-  font: inherit;
+  font: var(--font-control);
 }
 .ops-table {
   overflow: auto;
@@ -438,6 +472,14 @@
   overflow-wrap: anywhere;
 }
 
+.ops-export-hint {
+  font-size: 0.82rem;
+  color: var(--muted);
+  line-height: 1.55;
+  margin-top: 0.75rem;
+  margin-bottom: 0.75rem;
+}
+
 .settings-fields {
   min-width: 0;
   margin: 0;
@@ -470,4 +512,395 @@
 }
 .settings-capability-grid {
   grid-template-columns: repeat(auto-fit, minmax(min(220px, 100%), 1fr));
+}
+
+.devices-page .ops-metrics--devices {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+.devices-table table {
+  table-layout: fixed;
+  white-space: normal;
+}
+.users-table table,
+.agent-inventory-table table {
+  table-layout: fixed;
+  white-space: normal;
+}
+.governance-table table {
+  table-layout: fixed;
+  white-space: normal;
+}
+.governance-table th,
+.governance-table td {
+  overflow-wrap: anywhere;
+  vertical-align: top;
+}
+.governance-page pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.governance-permissions {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 0.75rem;
+  max-height: 360px;
+  overflow: auto;
+}
+.governance-permissions small {
+  display: block;
+  color: var(--muted);
+}
+.users-table th,
+.users-table td,
+.agent-inventory-table th,
+.agent-inventory-table td {
+  overflow-wrap: anywhere;
+  vertical-align: top;
+  padding: 0.7rem 0.45rem;
+}
+.users-table th:last-child {
+  width: 22%;
+}
+.users-table button,
+.agent-inventory-table button {
+  max-width: 100%;
+  white-space: normal;
+}
+.users-table small,
+.agent-inventory-table small {
+  display: block;
+  color: var(--muted);
+  margin-top: 0.25rem;
+}
+@media (max-width: 700px) {
+  .users-table table,
+  .agent-inventory-table table {
+    min-width: 650px;
+  }
+}
+.devices-table th,
+.devices-table td {
+  padding: 0.7rem 0.45rem;
+  overflow-wrap: anywhere;
+  vertical-align: top;
+}
+.devices-table th:first-child {
+  width: 18%;
+}
+.devices-table th:nth-child(2) {
+  width: 15%;
+}
+.devices-table th:last-child {
+  width: 13%;
+}
+.devices-table td > a,
+.devices-table td > small {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.devices-table small {
+  color: var(--muted);
+  font-size: 0.74rem;
+  margin-top: 0.25rem;
+}
+.devices-table button {
+  margin: 0 0 0.3rem;
+}
+.device-assignment-dialog {
+  width: min(600px, calc(100vw - 2rem));
+  overflow: hidden;
+  padding: 1rem;
+}
+.device-assignment-dialog form {
+  display: flex;
+  flex-direction: column;
+  max-height: calc(90dvh - 2rem);
+  gap: 0.75rem;
+}
+.device-assignment-body {
+  overflow: auto;
+  min-height: 0;
+  display: grid;
+  gap: 0.75rem;
+  padding: 0.15rem;
+}
+.device-assignment-body .ops-facts {
+  margin: 0;
+  gap: 0.5rem;
+}
+.device-assignment-body p {
+  margin: 0;
+}
+.device-assignment-field {
+  display: grid;
+  gap: 0.35rem;
+}
+.device-assignment-dialog .ops-actions {
+  flex-shrink: 0;
+  margin: 0;
+  padding-top: 0.5rem;
+  border-top: 1px solid var(--line);
+}
+body:has(.device-assignment-dialog[open]) {
+  overflow: hidden;
+}
+@media (max-width: 900px) {
+  .devices-page .ops-metrics--devices {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .devices-table table {
+    min-width: 760px;
+  }
+}
+@media (max-width: 480px) {
+  .devices-page .ops-metrics--devices {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* Preserve readable report columns inside an accessible local scroll region. */
+@media (max-width: 700px) {
+  .reports-table table {
+    min-width: 760px;
+  }
+}
+
+/* Shared Settings / My Account method presentation. */
+.mfa-method h3 {
+  margin: 0;
+  font-size: 1rem;
+  line-height: 1.5;
+}
+.mfa-method p {
+  margin: 0;
+  line-height: 1.6;
+}
+.mfa-method {
+  display: grid;
+  gap: 0.85rem;
+  min-width: 0;
+}
+.mfa-method > div {
+  display: grid;
+  gap: 0.85rem;
+}
+.mfa-method .ops-actions {
+  display: flex;
+  flex-wrap: wrap;
+}
+.mfa-method img {
+  max-width: 100%;
+  height: auto;
+}
+.mfa-policy-note {
+  border-left: 3px solid var(--brand-action);
+  padding-left: 1rem;
+  line-height: 1.6;
+}
+
+/* Shared content containment and compact administrative action disclosure. */
+.ops__heading > div,
+.ops-grid > *,
+.ops-metrics > *,
+.ops-filters > * {
+  min-width: 0;
+}
+.ops__heading h1,
+.ops__heading .page__description,
+.ops-metrics strong {
+  overflow-wrap: anywhere;
+}
+.ops-filters > label {
+  flex: 1 1 170px;
+}
+.ops-filters :is(input, select) {
+  max-width: 100%;
+}
+.ops-table[tabindex]:focus-visible,
+.ops-action-menu > summary:focus-visible {
+  outline: 2px solid var(--brand-action);
+  outline-offset: 3px;
+}
+.ops-action-menu > summary {
+  width: fit-content;
+  min-height: 40px;
+  padding: 0.55rem 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--surface-soft);
+  color: var(--ink);
+  font-weight: var(--font-weight-label);
+  cursor: pointer;
+}
+.ops-action-menu[open] > summary {
+  margin-bottom: 0.75rem;
+}
+.ops-action-menu .ops-actions {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.5rem;
+  align-items: stretch;
+}
+.ops-action-menu .ops-actions > button {
+  width: 100%;
+  text-align: left;
+}
+.ops-access-note {
+  padding: 0.85rem 1rem;
+  border: 1px solid var(--line);
+  border-inline-start: 3px solid var(--sidebar-soft);
+  border-radius: var(--radius-md);
+  background: var(--surface-soft);
+  color: var(--ink);
+  font-size: var(--font-size-label);
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+.ops-access-note a {
+  color: var(--ink);
+  text-decoration: underline;
+  text-underline-offset: 0.15em;
+}
+@media (max-width: 480px) {
+  .ops-filters > label,
+  .ops-filters > label:first-child,
+  .ops-filters > label:last-child {
+    flex-basis: 100%;
+  }
+  .ops-filters > button {
+    width: 100%;
+  }
+}
+
+/* Keep role/audit columns readable; scrolling belongs to the labeled table region. */
+.governance-table:not(.reports-table) table {
+  min-width: 48rem;
+}
+
+/* Shared Department/Employee content boundaries; data scopes stay in the components. */
+.people-workspace {
+  --people-panel-padding: clamp(1rem, 2vw, 1.35rem);
+  min-width: 0;
+}
+.people-workspace
+  :is(
+    .ops__heading,
+    .org-dept__intro,
+    .org-dept__hero,
+    .org-dept__employee-heading
+  )
+  > div,
+.people-workspace .ops-hero > div {
+  min-width: 0;
+  max-width: 100%;
+}
+.people-workspace :is(h1, h2, p, .ops-facts, .org-dept__employee-name small) {
+  overflow-wrap: anywhere;
+}
+.people-workspace .ops-facts > div {
+  min-width: 0;
+}
+.people-workspace .ops-secondary {
+  min-height: 42px;
+  padding: 0.6rem 0.9rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  color: var(--ink);
+  font: inherit;
+  font-weight: var(--font-weight-label);
+  cursor: pointer;
+}
+.people-workspace .ops-secondary:hover:not(:disabled) {
+  background: var(--surface-soft);
+}
+.people-workspace .people-directory-table table {
+  min-width: var(--people-table-width, 48rem);
+  table-layout: fixed;
+  white-space: normal;
+}
+.people-directory-table :is(th, td) {
+  overflow-wrap: anywhere;
+  vertical-align: top;
+}
+.people-directory-table th:first-child {
+  width: 25%;
+}
+.people-directory-table th:last-child {
+  width: 22%;
+}
+.people-row-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+.people-workspace .people-row-actions button {
+  min-height: 40px;
+  padding: 0.5rem 0.65rem;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+}
+.people-workspace
+  :is(button, a, input, select, [data-directory-scroll]):focus-visible,
+.people-dialog :is(button, input, select, textarea):focus-visible {
+  outline: 2px solid var(--brand-action);
+  outline-offset: 3px;
+}
+.people-workspace .people-dialog {
+  max-width: calc(100vw - 2rem);
+  max-height: calc(100dvh - 2rem);
+  padding: var(--people-panel-padding, 1rem);
+}
+.people-dialog :is(h2, p, label) {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.people-dialog :is(.ops-actions, .org-dept__dialog-actions) {
+  flex-wrap: wrap;
+}
+@media (max-width: 480px) {
+  .people-workspace .ops__heading > .ops-actions,
+  .people-workspace .ops__heading > .ops-actions > button {
+    width: 100%;
+  }
+}
+
+/* Reports use complete, readable columns within their existing scroll region. */
+.reports-page .ops-filters {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
+  align-items: end;
+}
+.reports-page .ops-filters label {
+  min-width: 0;
+}
+.report-export-actions {
+  grid-column: 1 / -1;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 0.75rem;
+}
+.reports-page button {
+  min-height: 42px;
+}
+.reports-page :is(button, input, select, [role='region']):focus-visible {
+  outline: 2px solid var(--brand-action);
+  outline-offset: 3px;
+}
+.reports-page .reports-table table {
+  min-width: 64rem;
+}
+.reports-page .ops-export-pdf:disabled {
+  background: var(--surface-soft);
+  color: var(--muted);
+  border-color: var(--line);
+}
+@media (max-width: 480px) {
+  .report-export-actions > button {
+    width: 100%;
+  }
 }

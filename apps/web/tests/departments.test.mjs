@@ -85,6 +85,18 @@ function render(
     URLSearchParams,
     require: (name) => {
       if (name.endsWith('.css')) return {};
+      if (name === '../lib/tabs')
+        return {
+          useTabs: (selected) => ({
+            listProps: { role: 'tablist' },
+            getTabProps: (value) => ({
+              role: 'tab',
+              'aria-selected': selected === value,
+            }),
+            panelProps: { role: 'tabpanel' },
+          }),
+        };
+
       if (name === '../data/operational')
         return {
           getOperationalDepartments: () => records,

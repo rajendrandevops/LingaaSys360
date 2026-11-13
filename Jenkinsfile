@@ -40,15 +40,15 @@ pipeline {
             }
         }
 
-        stage('Backend Ruff') {
+        stage('Python Ruff') {
             steps {
-                sh '.jenkins-venv/bin/ruff check apps/api'
+                sh '.jenkins-venv/bin/ruff check --no-cache apps/api apps/agent scripts/tests scripts/run_tests.py'
             }
         }
 
-        stage('Backend Tests') {
+        stage('Python Fixture Tests') {
             steps {
-                sh '.jenkins-venv/bin/pytest apps/api/tests'
+                sh '.jenkins-venv/bin/python -B scripts/run_tests.py'
             }
         }
 

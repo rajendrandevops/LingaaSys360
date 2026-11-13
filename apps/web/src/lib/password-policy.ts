@@ -1,25 +1,49 @@
-/** Password policy shared by every browser form; the API remains authoritative.
- * Length counts Unicode code points (Array.from, matching Python len).
- * A special character is printable ASCII punctuation: U+0021–002F,
- * U+003A–0040, U+005B–0060, or U+007B–007E. Whitespace, emoji, and
- * non-ASCII symbols do not satisfy that requirement.
+/** The server selects role/environment rules. Missing metadata fails strong.
+ * Length counts Unicode code points, matching Python len; text is never normalized.
  */
-export const PASSWORD_REQUIREMENTS =
-  'Use 14 or more characters, including uppercase A–Z, lowercase a–z, a digit 0–9, and ASCII punctuation (for example !, @, or #). Avoid common passwords and your name, username, email name, or organization name.';
+export type PasswordPolicy = {
+  min_length: number;
+  max_length: number;
+  require_categories: boolean;
+};
+const STRONG_POLICY: PasswordPolicy = {
+  min_length: 14,
+  max_length: 128,
+  require_categories: true,
+};
+export function passwordRequirements(
+  policy: PasswordPolicy = STRONG_POLICY,
+): string {
+  return `Use ${policy.min_length} to ${policy.max_length} characters. ${policy.require_categories ? 'Include uppercase A–Z, lowercase a–z, a digit 0–9, and ASCII punctuation (for example !, @, or #). ' : 'Character categories are optional. Spaces and Unicode passphrases are allowed. '}Avoid common passwords and your name, username, email name, or organization name.`;
+}
+export const PASSWORD_REQUIREMENTS = passwordRequirements();
 
 export function passwordPolicyErrors(
   password: string,
-  context: { username?: string; email?: string; displayName?: string } = {},
+  context: {
+    username?: string;
+    email?: string;
+    displayName?: string;
+    policy?: PasswordPolicy;
+  } = {},
 ): string[] {
+  const policy = context.policy ?? STRONG_POLICY;
   const characters = Array.from(password);
   const errors: string[] = [];
-  if (characters.length < 14) errors.push('Use at least 14 characters.');
-  if (!/[A-Z]/.test(password))
+  if (password && /^\s+$/u.test(password))
+    errors.push('Password must not contain only whitespace.');
+  if (characters.length < policy.min_length)
+    errors.push(`Use at least ${policy.min_length} characters.`);
+  if (characters.length > policy.max_length)
+    errors.push(`Use at most ${policy.max_length} characters.`);
+  if (policy.require_categories && !/[A-Z]/.test(password))
     errors.push('Include an uppercase ASCII letter (A–Z).');
-  if (!/[a-z]/.test(password))
+  if (policy.require_categories && !/[a-z]/.test(password))
     errors.push('Include a lowercase ASCII letter (a–z).');
-  if (!/[0-9]/.test(password)) errors.push('Include an ASCII digit (0–9).');
+  if (policy.require_categories && !/[0-9]/.test(password))
+    errors.push('Include an ASCII digit (0–9).');
   if (
+    policy.require_categories &&
     !characters.some((character) => {
       const value = character.codePointAt(0)!;
       return (
@@ -42,6 +66,18 @@ export function passwordPolicyErrors(
     .filter((character) => /[\p{L}\p{N}]/u.test(character))
     .join('');
   if (
+    [
+      '123456',
+      '1234567',
+      '12345678',
+      '123456789',
+      '1234567890',
+      '654321',
+      '111111',
+      '000000',
+      'abc123',
+      'abcdef',
+    ].includes(comparable) ||
     /^(?:password|passw0rd|qwerty|welcome|letmein|admin|administrator|changeme|iloveyou)\d*$/.test(
       comparable,
     )

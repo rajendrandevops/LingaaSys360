@@ -45,10 +45,14 @@ function render(
     window: { location: { hash } },
     URLSearchParams,
     require: (name) => {
+      if (name === './EmployeeEndpointSecurity') return { default: () => null };
+      if (name === './DeviceDetailsDrawer') return { default: () => null };
       if (name.endsWith('.css')) return {};
       if (name === '../lib/api/client')
         return { api: {}, apiErrorMessage: () => 'Unavailable' };
       if (name === '../lib/routes') return routeExports;
+      if (name === '../data/operational')
+        return { cacheOperationalEmployee: () => {} };
       if (name === '../lib/date-time') return { formatIstTimestamp: () => '—' };
       if (name === './Toast') return { useToast: () => () => {} };
       if (name === './ui')
@@ -149,16 +153,25 @@ async function renderAfterRequests({
   };
   const exports = {};
   const hash = `#/employees/${id}/${tab}?department=tech-infra`;
+  const location = { hash };
   runInNewContext(outputText, {
     exports,
-    window: { location: { hash } },
+    window: { location },
     URLSearchParams,
     require: (name) => {
+      if (name === './EmployeeEndpointSecurity') return { default: () => null };
+      if (name === './DeviceDetailsDrawer') return { default: () => null };
       if (name.endsWith('.css')) return {};
       if (name === 'react') return react;
       if (name === 'react/jsx-runtime')
         return { jsx, jsxs: jsx, Fragment: 'fragment' };
       if (name === '../lib/routes') return routeExports;
+      if (name === '../data/operational')
+        return {
+          cacheOperationalEmployee: (saved) => {
+            assert.equal(saved.id, id);
+          },
+        };
       if (name === '../lib/date-time') return { formatIstTimestamp: () => '—' };
       if (name === '../lib/api/client')
         return {
@@ -169,6 +182,7 @@ async function renderAfterRequests({
             employeeDevicesById: () => devices,
             updateEmployee: async (_employeeId, payload) => {
               capture?.push(payload);
+              return { ...(await profile), ...payload };
             },
           },
           apiErrorMessage: (error) => error.message,
@@ -198,6 +212,7 @@ async function renderAfterRequests({
   cursor = 0;
   const tree = exports.default(props);
   if (capture) {
+    capture.location = location;
     capture.rerender = () => {
       cursor = 0;
       return exports.default(props);
@@ -329,6 +344,40 @@ test('employee editing is hidden when the user lacks edit permission', async () 
     permissions: ['employees:view', 'agents:view'],
   });
   assert.doesNotMatch(visibleText(tree), /Edit Employee/);
+});
+
+test('section selection retains employee, authoritative department and endpoint context', async () => {
+  const capture = [];
+  const deviceId = '723e4567-e89b-12d3-a456-426614174000';
+  const tree = await renderAfterRequests({
+    profile: Promise.resolve({
+      ...employee,
+      department_id: 'persisted-department',
+    }),
+    devices: Promise.resolve([{ id: deviceId, hostname: 'Fixture endpoint' }]),
+    permissions: ['employees:view', 'devices:view', 'attendance:view'],
+    capture,
+  });
+  const select = findNode(
+    tree,
+    (node) => node.props?.id === 'emp360-section-select',
+  );
+  assert.ok(select);
+  select.props.onChange({ target: { value: 'attendance' } });
+  assert.equal(
+    capture.location.hash,
+    `#/employees/${id}/attendance?department=persisted-department&device=${deviceId}`,
+  );
+  const next = capture.rerender();
+  const link = findNode(
+    next,
+    (node) => node.type === 'a' && /Open\s+Attendance/.test(visibleText(node)),
+  );
+  assert.ok(link);
+  assert.equal(
+    link.props.href,
+    `#/attendance?employee=${id}&device=${deviceId}`,
+  );
 });
 
 test('agent tab confines device failure to its own panel', async () => {

@@ -12,6 +12,45 @@ class EnrollmentAuthorizationRead(BaseModel):
     warning: str = "Shown once. Store it only in the endpoint installer."
 
 
+class EmployeeEnrollmentRead(EnrollmentAuthorizationRead):
+    id: uuid.UUID
+    max_uses: int
+    used_count: int
+    remaining_uses: int
+
+
+class EmployeeEnrollmentMetadata(BaseModel):
+    id: uuid.UUID
+    created_at: datetime
+    expires_at: datetime
+    max_uses: int
+    used_count: int
+    remaining_uses: int
+    status: Literal["active", "used", "expired", "revoked"]
+
+
+class AgentUninstallAuthorizationRead(BaseModel):
+    id: uuid.UUID
+    authorization_code: str
+    expires_at: datetime
+    warning: str = "Shown once. Enter it only in the selected endpoint's authorized uninstall workflow."
+
+
+class AgentUninstallAuthorizationMetadata(BaseModel):
+    id: uuid.UUID
+    created_at: datetime
+    expires_at: datetime
+    status: Literal["active", "expired", "used", "revoked"]
+
+
+class AgentUninstallAuthorizationConsume(BaseModel):
+    authorization_code: str = Field(min_length=32, max_length=256)
+
+
+class AgentUninstallAuthorizationConsumeRead(BaseModel):
+    authorized: Literal[True]
+
+
 class EnrollmentAuthorizationCreate(BaseModel):
     replacement_device_id: uuid.UUID | None = None
 
@@ -131,12 +170,21 @@ class EmployeeCreate(BaseModel):
 
 
 class EmployeeUpdate(BaseModel):
-    employee_code: str | None = Field(None, min_length=2, max_length=40, pattern=r"^[A-Za-z0-9._-]+$")
+    employee_code: str | None = Field(
+        None, min_length=2, max_length=40, pattern=r"^[A-Za-z0-9._-]+$"
+    )
     display_name: str | None = Field(None, max_length=160)
     ec_number: str | None = Field(None, max_length=80)
     category: str | None = Field(None, min_length=2, max_length=80)
     department_id: uuid.UUID | None = None
     status: str | None = Field(None, min_length=2, max_length=20)
+
+    @field_validator("employee_code", "category", "department_id", "status", mode="before")
+    @classmethod
+    def reject_null_required(cls, value):
+        if value is None:
+            raise ValueError("This field cannot be null")
+        return value.strip() if isinstance(value, str) else value
 
     @field_validator("employee_code")
     @classmethod
@@ -182,8 +230,8 @@ class EmployeeUpdate(BaseModel):
         if value is None:
             return None
         value = value.strip()
-        if len(value) < 2:
-            raise ValueError("Status must be at least two characters")
+        if value not in {"active", "inactive"}:
+            raise ValueError("Choose active or inactive status")
         return value
 
 

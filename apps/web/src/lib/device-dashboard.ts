@@ -11,13 +11,20 @@ export const deviceViews = [
   'Needs Attention',
 ] as const;
 export type DeviceView = (typeof deviceViews)[number];
+export const dashboardViews = [
+  'All Devices',
+  'Assigned',
+  'Online',
+  'Offline',
+] as const;
 
 export const deviceViewDescriptions: Record<DeviceView, string> = {
   'All Devices': 'All devices returned in your authorized scope.',
   Assigned: 'Devices with a current employee assignment.',
   Unassigned: 'Devices without a current employee assignment.',
   Online: 'Heartbeat is within the server-defined online window.',
-  Offline: 'Heartbeat is beyond the server-defined offline window.',
+  Offline:
+    'Not currently online: includes stale, never connected and unknown devices.',
   Stale: 'Heartbeat is outside the online window but not yet offline.',
   'Never Connected': 'No heartbeat has been received by the server.',
   'Needs Attention':
@@ -32,6 +39,8 @@ export function deviceMatchesView(device: ManagedDevice, view: DeviceView) {
       return device.assignment !== null;
     case 'Unassigned':
       return device.assignment === null;
+    case 'Offline':
+      return device.connectionStatus !== 'Online';
     case 'Never Connected':
       return device.connectionStatus === 'Never connected';
     case 'Needs Attention':

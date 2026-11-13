@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+from urllib.parse import parse_qs, urlparse
 
 import anyio
 import fastapi.concurrency
@@ -10,6 +11,7 @@ import httpx
 import starlette.concurrency
 from app.core.database import Base, get_db
 from app.domains.auth.router import login_attempts
+from app.domains.auth.service import _totp_code
 from app.main import create_app
 from lingaasys_agent.config import AgentConfig
 from lingaasys_agent.credentials import FileCredentialStore
@@ -109,6 +111,15 @@ def test_agent_local_backend_enrollment_and_heartbeat(tmp_path):
         "/api/v1/auth/login",
         json={"username": "admin", "password": "CorrectHorse!23"},
     )
+    assert login.status_code == 200
+    pending = login.json()["data"]["pending_token"]
+    setup = client.post("/api/v1/auth/challenge/totp/start", json={"pending_token": pending})
+    assert setup.status_code == 200
+    secret = parse_qs(urlparse(setup.json()["data"]["otpauth_uri"]).query)["secret"][0]
+    login = client.post("/api/v1/auth/challenge/totp/verify", json={
+        "pending_token": pending,
+        "code": _totp_code(secret, int(__import__("time").time()) // 30),
+    })
     assert login.status_code == 200
     headers = {"Authorization": f"Bearer {login.json()['data']['access_token']}"}
     enrollment_response = client.post("/api/v1/agent-enrollments", headers=headers)

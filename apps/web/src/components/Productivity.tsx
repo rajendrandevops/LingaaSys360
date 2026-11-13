@@ -1,16 +1,60 @@
-import { useEffect, useMemo, useState, type Ref } from 'react';
-import { getOperationalDepartments } from '../data/operational';
+import { useEffect, useMemo, useRef, useState, type Ref } from 'react';
+import {
+  getOperationalDepartments,
+  mapApiDepartment,
+} from '../data/operational';
 import {
   api,
   apiErrorMessage,
   type ApiCategory,
   type ApiRule,
+  type AdminUser,
 } from '../lib/api/client';
+import MonitoringPage from './MonitoringPage';
 import Skeleton from './Skeleton';
 import { useToast } from './Toast';
 import './operations.css';
 
-export default function Productivity({
+export default function Productivity(props: {
+  headingRef: Ref<HTMLHeadingElement>;
+  can: (permission: string) => boolean;
+  isSuperAdmin: boolean;
+  currentUser: AdminUser;
+}) {
+  const [view, setView] = useState<'analytics' | 'rules'>('analytics');
+  return (
+    <div>
+      <nav
+        className="ops-tabs monitoring-productivity-views"
+        aria-label="Productivity views"
+      >
+        <button
+          aria-pressed={view === 'analytics'}
+          onClick={() => setView('analytics')}
+        >
+          Observation analytics
+        </button>
+        <button
+          aria-pressed={view === 'rules'}
+          onClick={() => setView('rules')}
+        >
+          Classification rules
+        </button>
+      </nav>
+      {view === 'analytics' ? (
+        <MonitoringPage
+          page="productivity"
+          headingRef={props.headingRef}
+          currentUser={props.currentUser}
+        />
+      ) : (
+        <ProductivityRules {...props} />
+      )}
+    </div>
+  );
+}
+
+function ProductivityRules({
   headingRef,
   can,
   isSuperAdmin,
@@ -19,8 +63,8 @@ export default function Productivity({
   can: (permission: string) => boolean;
   isSuperAdmin: boolean;
 }) {
-  const departments = getOperationalDepartments().filter(
-    (item) => item.status === 'Active',
+  const [departments, setDepartments] = useState(() =>
+    getOperationalDepartments().filter((item) => item.status === 'Active'),
   );
   const [scope, setScope] = useState('organization');
   const [categories, setCategories] = useState<ApiCategory[]>([]);
@@ -32,6 +76,13 @@ export default function Productivity({
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState('');
   const [error, setError] = useState('');
+  const [attempt, setAttempt] = useState(0);
+  const canReadDepartments = can('departments:view');
+  const departmentRead = useRef<{
+    allowed: boolean;
+    attempt: number;
+    promise: ReturnType<typeof api.departments>;
+  } | null>(null);
   const notify = useToast();
   const canConfigure =
     can('productivity:configure') && (scope !== 'organization' || isSuperAdmin);
@@ -40,19 +91,43 @@ export default function Productivity({
     let current = true;
     setLoading(true);
     setError('');
+    if (
+      !departmentRead.current ||
+      departmentRead.current.allowed !== canReadDepartments ||
+      departmentRead.current.attempt !== attempt
+    ) {
+      departmentRead.current = {
+        allowed: canReadDepartments,
+        attempt,
+        promise: canReadDepartments ? api.departments() : Promise.resolve([]),
+      };
+    }
     Promise.all([
       api.categories(),
       api.rules(),
       scope === 'organization' ? Promise.resolve([]) : api.rules(scope),
+      departmentRead.current.promise,
     ])
-      .then(([categoryRecords, defaultRules, departmentRules]) => {
-        if (!current) return;
-        setCategories(categoryRecords);
-        setOrganizationRules(defaultRules);
-        setScopeRules(
-          scope === 'organization' ? defaultRules : departmentRules,
-        );
-      })
+      .then(
+        ([
+          categoryRecords,
+          defaultRules,
+          departmentRules,
+          departmentRecords,
+        ]) => {
+          if (!current) return;
+          setCategories(categoryRecords);
+          setDepartments(
+            departmentRecords
+              .filter((item) => item.status === 'active')
+              .map(mapApiDepartment),
+          );
+          setOrganizationRules(defaultRules);
+          setScopeRules(
+            scope === 'organization' ? defaultRules : departmentRules,
+          );
+        },
+      )
       .catch(
         (requestError) => current && setError(apiErrorMessage(requestError)),
       )
@@ -60,7 +135,7 @@ export default function Productivity({
     return () => {
       current = false;
     };
-  }, [scope]);
+  }, [scope, canReadDepartments, attempt]);
 
   function explicitRule(categoryId: string) {
     return scopeRules.find((item) => item.category_id === categoryId);
@@ -248,9 +323,15 @@ export default function Productivity({
           </p>
         </div>
         {error && (
-          <p className="ops-error" role="alert">
-            {error}
-          </p>
+          <div className="ops-error" role="alert">
+            <p>{error}</p>
+            <button
+              type="button"
+              onClick={() => setAttempt((value) => value + 1)}
+            >
+              Retry classification data
+            </button>
+          </div>
         )}
         {loading ? (
           <Skeleton lines={8} />

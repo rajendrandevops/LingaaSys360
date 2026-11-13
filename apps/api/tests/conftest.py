@@ -141,10 +141,48 @@ def authenticated(api):
         "confirm_password": "CorrectHorse!2345",
     }
     assert client.post("/api/v1/bootstrap", json=bootstrap).status_code == 201
+    # Explicit initialization for this isolated administrative fixture only.
+    from app.domains.admin.router import ensure_default_roles
+
+    with session_factory() as seed:
+        ensure_default_roles(seed)
+        from app.domains.productivity.service import ensure_categories
+
+        ensure_categories(seed)  # Explicit isolated-fixture setup; never a GET side effect.
     response = client.post(
         "/api/v1/auth/login",
         json={"username": "admin", "password": "CorrectHorse!2345"},
     )
     assert response.status_code == 200
+    from auth_helpers import finish_fixture_mfa
+
+    response = finish_fixture_mfa(client, response)
     token = response.json()["data"]["access_token"]
     return client, session_factory, {"Authorization": f"Bearer {token}"}
+
+
+@pytest.fixture
+def optional_authenticated(api):
+    """Ordinary account for tests of voluntary MFA enrollment and disabling."""
+    from app.core.security import hash_password
+    from app.models.entities import User
+
+    client, sessions = api
+    with sessions() as db:
+        db.add(
+            User(
+                username="admin",
+                display_name="Optional MFA test user",
+                password_hash=hash_password("CorrectHorse!2345"),
+            )
+        )
+        db.commit()
+    response = client.post(
+        "/api/v1/auth/login",
+        json={
+            "username": "admin",
+            "password": "CorrectHorse!2345",
+        },
+    )
+    assert response.status_code == 200
+    return client, sessions, {"Authorization": "Bearer " + response.json()["data"]["access_token"]}

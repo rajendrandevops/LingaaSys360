@@ -1,171 +1,190 @@
 import { useEffect, useState, type Ref } from 'react';
+import { type AdminUser } from '../lib/api/client';
 import {
-  api,
-  apiErrorMessage,
-  type ApiDevice,
-  type EmployeeDetail,
-} from '../lib/api/client';
-import { pages, type PageId } from '../navigation';
+  MonitoringClient,
+  moduleForPage,
+  type Capabilities,
+  type MonitoringPageId,
+} from '../lib/api/monitoring';
+import { monitoringError, monitoringPermission } from '../lib/monitoring';
+import { pages } from '../navigation';
+import MonitoringDirectory from './monitoring/MonitoringDirectory';
+import LiveView from './monitoring/LiveView';
+import { AvailabilityState } from './ui';
 import './operations.css';
-
-const availability: Partial<Record<PageId, string>> = {
-  'live-view':
-    'Live View is not implemented. It will require an enrolled online agent, explicit authorization, visible user notification, audit logging, and a way to end the session.',
-  activity:
-    'No live activity collection is implemented. Missing observations are not idle time.',
-  screenshots: 'Screenshot collection is not implemented.',
-  'apps-urls': 'Application and domain collection is not implemented.',
-  'usb-events': 'USB event collection is not implemented.',
-  attendance: 'No approved attendance source is connected.',
-  productivity: 'No collected activity is available for analysis.',
-  alerts: 'No collected endpoint alerts are available.',
-  reports: 'No monitoring records are available for a report.',
-};
-
-function contextFromHash() {
-  const query = new URLSearchParams(window.location.hash.split('?')[1] ?? '');
-  return { employeeId: query.get('employee'), deviceId: query.get('device') };
-}
+import './monitoring/monitoring.css';
 
 export default function MonitoringPage({
   page,
   headingRef,
+  currentUser,
 }: {
-  page: PageId;
+  page: MonitoringPageId;
   headingRef: Ref<HTMLHeadingElement>;
+  currentUser: AdminUser;
 }) {
-  const [context, setContext] = useState(contextFromHash);
-  const [employee, setEmployee] = useState<EmployeeDetail | null>(null);
-  const [device, setDevice] = useState<ApiDevice | null>(null);
-  const [inventoryCount, setInventoryCount] = useState<number | null>(null);
-  const [state, setState] = useState<'loading' | 'ready' | 'error'>('loading');
+  const [client, setClient] = useState<MonitoringClient | null>(null);
+  const [capabilities, setCapabilities] = useState<Capabilities | null>(null);
   const [error, setError] = useState('');
-  const detail = pages[page];
-
+  const [refresh, setRefresh] = useState(0);
+  const allowed =
+    page === 'usb-events'
+      ? currentUser.is_super_admin
+      : currentUser.is_super_admin ||
+        currentUser.permissions.includes(monitoringPermission(page));
   useEffect(() => {
-    const onHash = () => setContext(contextFromHash());
-    window.addEventListener('hashchange', onHash);
-    return () => window.removeEventListener('hashchange', onHash);
-  }, []);
-  useEffect(() => {
-    let current = true;
-    setState('loading');
+    const service = new MonitoringClient();
+    const controller = new AbortController();
+    let active = true;
+    setClient(service);
+    setCapabilities(null);
     setError('');
-    Promise.all([
-      context.employeeId
-        ? api.getEmployeeById(context.employeeId)
-        : Promise.resolve(null),
-      page === 'live-view' || context.deviceId
-        ? api.devices()
-        : Promise.resolve([]),
-    ])
-      .then(([employeeRecord, inventory]) => {
-        if (!current) return;
-        setEmployee(employeeRecord);
-        setDevice(
-          inventory.find((item) => item.id === context.deviceId) ?? null,
-        );
-        setInventoryCount(inventory.length);
-        setState('ready');
-      })
-      .catch((requestError) => {
-        if (!current) return;
-        setEmployee(null);
-        setDevice(null);
-        setInventoryCount(null);
-        setError(apiErrorMessage(requestError));
-        setState('error');
-      });
+    const timer = window.setTimeout(() => {
+      if (!allowed) return;
+      service
+        .capabilities(controller.signal)
+        .then((value) => {
+          if (active) setCapabilities(value);
+        })
+        .catch((reason) => {
+          if (active) setError(monitoringError(reason));
+        });
+    }, 0);
     return () => {
-      current = false;
+      active = false;
+      window.clearTimeout(timer);
+      controller.abort();
+      service.dispose();
     };
-  }, [context.employeeId, context.deviceId, page]);
-
-  const unavailableContext = Boolean(
-    (context.employeeId && !employee) || (context.deviceId && !device),
-  );
-  const mismatch = Boolean(
-    employee && device && device.employee_id !== employee.id,
-  );
+  }, [allowed, currentUser.id, page, refresh]);
+  const module = moduleForPage(page);
+  const permissionDenied =
+    !allowed ||
+    (capabilities && page !== 'live-view' && !capabilities.modules[module]);
+  const enabled =
+    capabilities &&
+    (page === 'live-view'
+      ? capabilities.live_view.control_status === 'available'
+      : capabilities.modules[module]?.read_status === 'available');
   return (
-    <div className="ops">
+    <div className="ops monitoring-page">
       <div className="ops__heading">
         <div>
           <p className="page__eyebrow">
-            {detail.group.toUpperCase()} / {detail.label.toUpperCase()}
+            {pages[page].group.toUpperCase()} /{' '}
+            {pages[page].label.toUpperCase()}
           </p>
           <h1 ref={headingRef} tabIndex={-1}>
-            {detail.label}
+            {pages[page].label}
           </h1>
-          <p className="page__description">{detail.description}</p>
+          <p className="page__description">
+            {page === 'attendance'
+              ? 'Recorded manual attendance and auditable corrections.'
+              : page === 'live-view'
+                ? 'Authorized session requests. Streaming and endpoint consent transport are unavailable.'
+                : 'Authorized stored observations. Agent collection is not implemented.'}
+          </p>
+        </div>
+        <div className="ops-actions">
+          <button onClick={() => setRefresh((v) => v + 1)}>
+            Check availability
+          </button>
         </div>
       </div>
-      <section className="ops-panel" aria-busy={state === 'loading'}>
-        <h2>Selected context</h2>
-        {state === 'loading' ? (
-          <p>Checking authorized employee and device records…</p>
-        ) : null}
-        {state === 'error' ? (
-          <p role="alert">
-            Permission denied or selected context unavailable: {error}
+      {permissionDenied ? (
+        <AvailabilityState title="Permission denied" icon="lock">
+          <p>This monitoring module is restricted to authorized accounts.</p>
+        </AvailabilityState>
+      ) : error ? (
+        <AvailabilityState
+          title={`${pages[page].label} availability could not be confirmed`}
+          icon={pages[page].icon}
+        >
+          <p role="alert" className="ops-error">
+            {error}
           </p>
-        ) : null}
-        {state === 'ready' ? (
-          <>
-            <p>
-              Employee:{' '}
-              {employee
-                ? `${employee.display_name} · ${employee.employee_code}`
-                : context.employeeId
-                  ? 'Unavailable'
-                  : 'All authorized employees'}
-            </p>
-            <p>
-              Device:{' '}
-              {device
-                ? `${device.hostname} · ${device.device_uid}`
-                : context.deviceId
-                  ? 'Unavailable'
-                  : 'No device selected'}
-            </p>
-            {unavailableContext ? (
-              <p role="alert">
-                Selected context is unavailable. No monitoring data is shown.
-              </p>
-            ) : null}
-            {mismatch ? (
-              <p role="alert">
-                This device is not assigned to the selected employee. No
-                monitoring data is shown.
-              </p>
-            ) : null}
-          </>
-        ) : null}
-      </section>
-      {state === 'ready' && !mismatch && !unavailableContext ? (
-        <section className="ops-empty">
-          <span className="ops-empty__icon" aria-hidden="true">
-            ◇
-          </span>
-          <h2>
-            {page === 'live-view' &&
-            (inventoryCount === 0 || (employee && !employee.devices.length))
-              ? 'No enrolled device assigned'
-              : page === 'live-view' && device?.connection_status === 'offline'
-                ? 'Device offline'
-                : 'Feature unavailable'}
-          </h2>
           <p>
-            {availability[page] ??
-              'This monitoring feature is not implemented.'}
+            No monitoring records have been loaded. Use Check availability to
+            retry.
           </p>
-          {employee ? (
-            <a href={`#/employees/${encodeURIComponent(employee.id)}/overview`}>
-              Back to employee profile
-            </a>
-          ) : null}
-        </section>
-      ) : null}
+        </AvailabilityState>
+      ) : !capabilities || !client ? (
+        <AvailabilityState
+          title="Checking availability"
+          icon={pages[page].icon}
+          busy
+        >
+          <p role="status">Checking monitoring availability…</p>
+        </AvailabilityState>
+      ) : !enabled ? (
+        <AvailabilityState
+          title="Monitoring foundation disabled"
+          icon={pages[page].icon}
+        >
+          <p className="ops-kicker">{pages[page].label} · FEATURE DISABLED</p>
+          <p>
+            This environment requires separately approved migration and feature
+            activation. No monitoring data read or mutation has been requested.
+            This is not an empty collected dataset.
+          </p>
+          <p>
+            {page === 'attendance'
+              ? 'Authorized manual records and corrections require the attendance foundation. Device heartbeats never imply attendance.'
+              : page === 'live-view'
+                ? 'Only approved session contracts are supported. Streaming, remote control and endpoint consent transport are unavailable.'
+                : page === 'screenshots'
+                  ? 'Private image access requires authorization and auditing. This console does not capture screens.'
+                  : page === 'productivity'
+                    ? 'Aggregates require validated observations. Missing data is not an employee productivity score.'
+                    : page === 'apps-urls'
+                      ? 'Application and domain summaries require approved stored observations. Browser history collection is unavailable.'
+                      : page === 'usb-events'
+                        ? 'Only authorized, masked USB observations can be displayed. Device-side collection is unavailable.'
+                        : 'Timelines require validated stored observations. Active and idle collection is unavailable.'}
+          </p>
+          <p className="ops-hint">
+            Ask your administrator to review availability. Opening this page
+            does not activate monitoring.
+          </p>
+        </AvailabilityState>
+      ) : page === 'live-view' ? (
+        <LiveView
+          client={client}
+          canRequest={
+            capabilities.live_view.can_request && currentUser.is_super_admin
+          }
+        />
+      ) : (
+        <>
+          <section
+            className="product-callout monitoring-notice"
+            aria-label="Data availability"
+          >
+            <strong>
+              {page === 'attendance'
+                ? 'Manual source only'
+                : 'Stored observations only'}
+            </strong>
+            <p>
+              {page === 'attendance'
+                ? 'Attendance is entered explicitly by authorized operators. Device heartbeats never imply attendance.'
+                : 'Records originate from explicit operator imports, not verified endpoint collection. Missing data is not inactivity or poor performance.'}
+            </p>
+            <p>
+              {module === 'attendance'
+                ? 'Attendance and correction retention awaits an approved business policy.'
+                : 'Stored expiry is enforced on reads; purge is an authorized manual backend operation. No automatic retention job is installed.'}
+            </p>
+          </section>
+          <MonitoringDirectory
+            key={`${page}-${refresh}`}
+            page={page}
+            module={module}
+            client={client}
+            currentUser={currentUser}
+          />
+        </>
+      )}
     </div>
   );
 }

@@ -1,17 +1,17 @@
 # LingaaSys360 Agent Windows build script.
 # Run on a Windows build host from the repository root:
-#   powershell -ExecutionPolicy Bypass -File apps/agent/scripts/build_windows.ps1
+#   Run from an authorized PowerShell environment; do not change system policy.
 
 $ErrorActionPreference = "Stop"
 
-if ($IsWindows -ne $true) {
+if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
   throw "LingaaSys360 Windows Agent build must run on Windows."
 }
 
 $RepoRoot = Resolve-Path (Join-Path $PSScriptRoot "..\..\..")
 Set-Location $RepoRoot
 
-$Version = & python -c "import pathlib,re; text=pathlib.Path('apps/agent/src/lingaasys_agent/__init__.py').read_text(); print(re.search(r'__version__ = \"([^\"]+)\"', text).group(1))"
+$Version = & python -c "import pathlib,tomllib; print(tomllib.loads(pathlib.Path('apps/agent/pyproject.toml').read_text(encoding='utf-8'))['project']['version'])"
 if (-not $Version) { throw "Unable to determine agent version." }
 
 $PythonVersion = & python -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')"
@@ -24,13 +24,19 @@ if (-not (Test-Path $Venv)) {
 $Python = Join-Path $Venv "Scripts\python.exe"
 & $Python -m pip install --upgrade pip
 & $Python -m pip install -e "apps/agent[windows,build,dev]"
+if ($LASTEXITCODE -ne 0) { throw "Agent build dependencies failed." }
+# The existing agent integration test imports the API and its test dependencies.
+& $Python -m pip install -e "apps/api[dev]"
+if ($LASTEXITCODE -ne 0) { throw "Agent integration-test dependencies failed." }
 
 $env:PYTHONPATH = "apps/agent/src;apps/api"
 & $Python -m pytest apps/agent/tests
+if ($LASTEXITCODE -ne 0) { throw "Agent tests failed; no artifact will be built." }
 
 $OutputDir = Join-Path $RepoRoot "apps\agent\dist\windows"
 New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
 & $Python -m PyInstaller apps/agent/pyinstaller.spec --clean --noconfirm --distpath $OutputDir
+if ($LASTEXITCODE -ne 0) { throw "Agent executable build failed." }
 
 $ExeName = "LingaaSys360Agent-$Version-x64.exe"
 $BuiltExe = Join-Path $OutputDir "LingaaSys360Agent-$Version-x64.exe"
@@ -47,10 +53,10 @@ $Manifest = @{
       architecture = "x64"
       version = $Version
       filename = $ExeName
-      status = "published"
+      status = "draft"
       sha256 = $Hash
       created_at = (Get-Date).ToUniversalTime().ToString("o")
-      published_at = (Get-Date).ToUniversalTime().ToString("o")
+      published_at = $null
     }
   )
 }

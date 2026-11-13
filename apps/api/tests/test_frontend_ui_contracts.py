@@ -5,23 +5,22 @@ WEB = ROOT / "apps" / "web" / "src"
 
 
 def read(relative: str) -> str:
-    return (WEB / relative).read_text()
+    return (WEB / relative).read_text(encoding="utf-8")
 
 
 def test_dashboard_drill_down_links_are_shareable_and_specific():
     source = read("components/Dashboard.tsx")
     assert "#/devices?status=online" in source
     assert "#/devices?status=offline" in source
-    assert "#/devices?status=unassigned" in source
+    assert "#/employees" in source and "#/departments" in source
     assert "#/alerts?status=open" in source
-    assert "View online devices" in source
-    assert "View offline devices" in source
-    assert "View unassigned devices" in source
-    assert "View open alerts" in source
+    assert "Online devices" in source
+    assert "Offline devices" in source
+    assert "Open alerts" in source
     assert "Open {label.toLowerCase()}" not in source
 
 
-def test_devices_initialize_filters_and_unimplemented_monitoring_has_no_decorative_filters():
+def test_devices_initialize_filters_and_monitoring_gates_documented_controls():
     devices = read("components/Devices.tsx")
     dashboard = read("lib/device-dashboard.ts")
     monitoring = read("components/MonitoringPage.tsx")
@@ -33,11 +32,17 @@ def test_devices_initialize_filters_and_unimplemented_monitoring_has_no_decorati
     assert "return device.connectionStatus === view;" in dashboard
     assert "params.get('assignment') === 'unassigned'" in devices
     assert "setView(requestedView())" in devices
-    assert "function contextFromHash()" in monitoring
-    assert "query.get('employee')" in monitoring
-    assert "query.get('device')" in monitoring
-    assert "Feature unavailable" in monitoring
-    assert "<select" not in monitoring
+    directory = read("components/monitoring/MonitoringDirectory.tsx")
+    transport = read("lib/api/monitoring.ts")
+    assert "query.get('employee')" in directory
+    assert "query.get('device')" in directory
+    assert "Monitoring foundation disabled" in monitoring
+    assert "!capabilities || !client" in monitoring
+    assert "!enabled" in monitoring
+    assert "Permission denied" in monitoring
+    assert "X-Monitoring-Access" in transport
+    assert "this.assertSession()" in transport
+    assert "createObjectURL" not in transport
 
 
 def test_department_employee_list_requires_explicit_employee_click():
@@ -53,12 +58,25 @@ def test_employee_360_section_navigation_stays_employee_scoped_without_forced_sc
     source = read("components/EmployeeDetail.tsx")
     routes = read("lib/routes.ts")
     app = read("App.tsx")
-    assert "function scopedEmployeeHash(" in source
-    assert "window.location.hash = scopedEmployeeHash(" in source
+    # Navigation moved to shared route helpers; preserve employee, department
+    # and selected endpoint context instead of requiring a local helper name.
+    compact = " ".join(source.split())
+    assert (
+        "window.location.hash = employeeDetailHash( employeeId, next, departmentContext, selectedDevice?.id,"
+        in compact
+    )
+    assert (
+        "href={employeeDetailHash( employeeId, item.id, departmentContext, selectedDevice?.id,"
+        in compact
+    )
+    assert "employeeModuleHash(tab, employeeId, selectedDevice?.id)" in source
     assert (
         "#/employees/${encodeURIComponent(employeeId)}/${encodeURIComponent(tab)}${query}" in routes
     )
-    assert "const departmentContext = employeeContextDepartment()" in source
+    assert (
+        "const departmentContext = employee?.department_id ?? employeeContextDepartment();"
+        in compact
+    )
     assert "primaryNavPage(window.location.hash)" in app
     assert "const active = id === page" in app
     assert 'aria-label="Employee sections"' in source
@@ -80,21 +98,21 @@ def test_employee_360_uses_responsive_navigation_without_duplicate_desktop_contr
     assert ".emp360__rail nav {\n    display: none;" in css
 
 
-def test_settings_compact_sections_do_not_render_secret_configuration():
+def test_settings_transport_configuration_is_permission_gated_and_write_only():
     source = read("components/Settings.tsx")
-    assert "settings-capability-grid" in source
     assert "Open Agent Management" in source
-    assert "Email delivery is controlled by the backend configuration" in source
     assert "Current retention support is part of Monitoring & Privacy" in source
+    # Authorized SMTP metadata is editable now; stored secrets must stay hidden.
     assert "emailConfig?.host" not in source
     assert "emailConfig?.port" not in source
     assert "emailConfig?.sender" not in source
-    notifications = (
-        source.split("section === 'notifications' && canSee('notifications')")[1]
-        .split("section === 'retention'")[0]
-        .lower()
-    )
-    assert "password" not in notifications
+    assert "<EmailTransportForm" in source
+    assert "canConfigure={can('notification_settings:configure')}" in source
+    transport = read("components/EmailTransportForm.tsx")
+    assert "disabled={!canConfigure || busy || !config}" in transport
+    assert "if (!canConfigure || inFlight.current" in transport
+    assert "config.password" not in transport
+    assert "Stored secrets are never" in source
 
 
 def test_session_expiration_is_centralized_and_403_does_not_logout():
@@ -129,8 +147,11 @@ def test_dashboard_failure_cannot_render_zero_counts_as_a_successful_summary():
     assert "{summary &&" in source
     assert ".catch(() => undefined)" not in source
     assert "No agents connected" not in source
-    assert "Active and idle activity is not yet collected" in source
-    assert "Detailed agent health is not yet available" in source
+    assert "Active and idle activity collection is not available yet" in source
+    assert "No live activity feed" in source
+    assert "Reported diagnostics describe the latest received heartbeat" in read(
+        "components/DeviceDetailsDrawer.tsx"
+    )
 
 
 def test_settings_load_and_save_feedback_is_accessible_and_retryable():
@@ -146,13 +167,19 @@ def test_settings_load_and_save_feedback_is_accessible_and_retryable():
     assert "timeoutSelection(saved.session_timeout_minutes)" in source
 
 
-def test_settings_capabilities_do_not_claim_collection_or_deletion_is_operational():
+def test_settings_capabilities_do_not_claim_collection_or_deletion_is_operational(api):
     source = " ".join(read("components/Settings.tsx").split())
-    assert "Email OTP is disabled in this release" in source
+    assert "Email OTP and automatic alert delivery are not available in this release" in source
     assert "These switches do not start monitoring" in source
     assert "automatic deletion is not implemented" in source
-    assert "Detailed endpoint health" in source
+    assert "monitoring collection is not implemented" in source
     assert "Email OTP can use" not in source
+    # Verify the disabled authentication contract, not just explanatory copy.
+    client, _ = api
+    for method, path in [("GET", "status"), ("POST", "start"), ("POST", "verify")]:
+        response = client.request(method, f"/api/v1/auth/email-otp/{path}")
+        assert response.status_code == 404
+        assert response.json()["error"]["code"] == "email_otp_disabled"
 
 
 def test_mutation_controls_require_action_permissions():
@@ -164,9 +191,15 @@ def test_mutation_controls_require_action_permissions():
         ("Devices", "devices:edit"),
         ("Employees", "devices:edit"),
         ("Policies", "policies:edit"),
-        ("AdministrationPage", "agents:configure"),
     ]:
         assert f"!can('{permission}')" in read(f"components/{component}.tsx")
+    # Issuance moved from Administration to Employee 360. Keep its permission
+    # binding and the child component's action gate under test.
+    assert "canConfigure={can('agents:configure')}" in read("components/EmployeeDetail.tsx")
+    endpoint = read("components/EmployeeEndpointSecurity.tsx")
+    assert "{canConfigure ? (" in endpoint
+    assert "item.status === 'active' && canConfigure" in endpoint
+    assert "canRead={can('devices:view')}" in read("components/AdministrationPage.tsx")
     productivity = read("components/Productivity.tsx")
     assert "can('productivity:configure')" in productivity
     assert "scope !== 'organization' || isSuperAdmin" in productivity

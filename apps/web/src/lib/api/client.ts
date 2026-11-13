@@ -1,4 +1,7 @@
+import type { Ceremony } from '../webauthn';
+import type { PasswordPolicy } from '../password-policy';
 import { challengeExpired } from '../authentication';
+import { fallbackApiErrorMessage, parseApiError } from './errors';
 
 export type ApiDepartment = {
   id: string;
@@ -8,6 +11,7 @@ export type ApiDepartment = {
   manager_name: string;
   status: 'active' | 'inactive';
   employee_count: number;
+  device_count?: number;
 };
 
 export type ApiEmployee = {
@@ -24,6 +28,17 @@ export type ApiEmployee = {
 };
 
 export type ApiDevice = {
+  assignment_history?: {
+    id: string;
+    employee_code: string;
+    employee_name: string | null;
+    employee_ec_number: string | null;
+    department_id: string;
+    department_name: string;
+    assigned_at: string;
+    unassigned_at: string | null;
+  }[];
+  department_name?: string | null;
   id: string;
   device_uid: string;
   hostname: string;
@@ -54,10 +69,68 @@ export type ApiDevice = {
   department_id: string | null;
 };
 
+export type DeviceDirectory = {
+  items: ApiDevice[];
+  total: number;
+  page: number;
+  page_size: number;
+  counts: Record<string, number>;
+  as_of: string;
+};
+export type UserDirectory = {
+  items: AdminUser[];
+  total: number;
+  page: number;
+  page_size: number;
+};
+
+export type GovernancePageData = {
+  items: Record<string, unknown>[];
+  total: number;
+  page: number;
+  page_size: number;
+  columns?: string[];
+  scope_notice?: string;
+  notice?: string;
+  date_basis?: string;
+  export_formats?: ('csv' | 'pdf')[];
+};
+export type PermissionDescription = { key: string; description: string };
+
 export type AgentEnrollmentToken = {
   enrollment_token: string;
   expires_at: string;
   warning: string;
+};
+
+export type EmployeeEnrollmentToken = {
+  id: string;
+  enrollment_token: string;
+  expires_at: string;
+  max_uses: number;
+  used_count: number;
+  remaining_uses: number;
+};
+export type EmployeeEnrollmentMetadata = {
+  id: string;
+  created_at: string;
+  expires_at: string;
+  max_uses: number;
+  used_count: number;
+  remaining_uses: number;
+  status: 'active' | 'used' | 'expired' | 'revoked';
+};
+export type AgentUninstallAuthorization = {
+  id: string;
+  authorization_code: string;
+  expires_at: string;
+  warning: string;
+};
+export type AgentUninstallAuthorizationMetadata = {
+  id: string;
+  created_at: string;
+  expires_at: string;
+  status: 'active' | 'expired' | 'used' | 'revoked';
 };
 
 export type AgentArtifact = {
@@ -102,9 +175,10 @@ export type AuthResult = {
   authentication_state: AuthState;
   requires_second_factor: boolean;
   pending_token: string | null;
-  method: 'totp' | null;
+  method: 'totp' | 'webauthn' | null;
   expires_in_seconds: number;
   recovery_codes?: string[];
+  user?: AdminUser;
 };
 
 export type TotpStatus = {
@@ -162,6 +236,7 @@ export type EmailConfiguration = {
 };
 
 export type AdminRole = {
+  password_policy?: PasswordPolicy;
   id: string;
   name: string;
   description: string;
@@ -170,6 +245,7 @@ export type AdminRole = {
 };
 
 export type AdminUser = {
+  password_policy?: PasswordPolicy;
   id: string;
   username: string;
   display_name: string;
@@ -187,7 +263,7 @@ export type AdminUser = {
   last_login_at?: string | null;
   password_change_required: boolean;
   two_factor_required: boolean;
-  two_factor_method: 'totp' | null;
+  two_factor_method: 'totp' | 'webauthn' | null;
 };
 
 export type UserActivity = {
@@ -196,7 +272,7 @@ export type UserActivity = {
     last_successful_login_at: string | null;
     last_logout_at: string | null;
     active_session_count: number;
-    two_factor_method: 'totp' | null;
+    two_factor_method: 'totp' | 'webauthn' | null;
     two_factor_required: boolean;
     email_verified_at: string | null;
     account_status: AdminUser['account_status'];
@@ -289,6 +365,18 @@ export type EmployeeDetail = {
 
 export type { EmployeeActivity } from '../activity-timeline';
 
+export type DirectoryPage<T> = {
+  items: T[];
+  total: number;
+  page: number;
+  page_size: number;
+  counts: {
+    total: number;
+    active: number;
+    inactive: number;
+    assigned_devices?: number;
+  };
+};
 type Envelope<T> = { data: T };
 type ErrorEnvelope = {
   error?: { code?: string; message?: string; details?: unknown };
@@ -296,6 +384,7 @@ type ErrorEnvelope = {
 
 const API_ROOT = import.meta.env.VITE_API_BASE_URL ?? '/api/v1';
 let authGeneration = 0;
+let pendingUser: AdminUser | undefined;
 let pendingToken: string | null = null;
 let pendingState: AuthState | null = null;
 let pendingMethod: AuthResult['method'] = null;
@@ -328,6 +417,7 @@ export function hasAccessToken() {
 export function pendingAuthentication() {
   if (challengeExpired(pendingExpiresAt)) clearAccessToken();
   return {
+    user: pendingUser,
     token: pendingToken,
     state: pendingState,
     method: pendingMethod,
@@ -338,6 +428,7 @@ export function pendingAuthentication() {
 export function clearAccessToken() {
   authGeneration += 1;
   restoredSession = false;
+  pendingUser = undefined;
   pendingToken = null;
   pendingState = null;
   pendingMethod = null;
@@ -358,7 +449,11 @@ export function assetUrl(path: string | null) {
   return new URL(path, new URL(API_ROOT, window.location.origin)).toString();
 }
 
-async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+async function request<T>(
+  path: string,
+  init: RequestInit = {},
+  responseKind: 'json' | 'blob' = 'json',
+): Promise<T> {
   const headers = new Headers(init.headers);
   if (init.body && !(init.body instanceof FormData)) {
     headers.set('Content-Type', 'application/json');
@@ -374,6 +469,7 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
       cache: 'no-store',
     });
   } catch {
+    if (init.signal?.aborted) throw new DOMException('Cancelled', 'AbortError');
     if (import.meta.env.DEV) console.warn('LingaaSys360 API request failed');
     throw new ApiError(
       'Service temporarily unavailable. Please try again shortly.',
@@ -381,11 +477,21 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
       'service_unavailable',
     );
   }
+  if (response.ok && responseKind === 'blob') {
+    const blob = await response.blob();
+    if (generation !== authGeneration)
+      throw new ApiError(
+        'Session changed. Sign in again.',
+        401,
+        'session_changed',
+      );
+    return blob as T;
+  }
   if (response.status === 204) return undefined as T;
   const body = (await response.json().catch(() => ({}))) as
     Envelope<T> | ErrorEnvelope;
   if (!response.ok) {
-    const error = (body as ErrorEnvelope).error;
+    const error = parseApiError(body);
     if (
       path.startsWith('/auth/challenge/') &&
       ['challenge_invalid', 'challenge_locked'].includes(error?.code ?? '')
@@ -403,14 +509,51 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
       );
     }
     throw new ApiError(
-      error?.message ?? 'The request could not be completed.',
+      error?.message ?? fallbackApiErrorMessage(response.status, error?.code),
       response.status,
-      error?.code,
+      error?.code ?? `http_${response.status}`,
       error?.details,
     );
   }
   return (body as Envelope<T>).data;
 }
+
+/** Bound only reviewed, idempotent summary/directory reads, including body parsing. */
+export const READ_TIMEOUT_MS = 20000;
+function readRequest<T>(path: string, signal?: AbortSignal): Promise<T> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout>;
+  let cancel = () => {};
+  return new Promise<T>((resolve, reject) => {
+    cancel = () => {
+      controller.abort();
+      reject(new DOMException('Cancelled', 'AbortError'));
+    };
+    if (signal?.aborted) {
+      cancel();
+      return;
+    }
+    signal?.addEventListener('abort', cancel, { once: true });
+    timer = setTimeout(() => {
+      controller.abort();
+      reject(
+        new ApiError('Request timed out. Please retry.', 0, 'request_timeout'),
+      );
+    }, READ_TIMEOUT_MS);
+    request<T>(path, { signal: controller.signal }).then(resolve, reject);
+  }).finally(() => {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', cancel);
+  });
+}
+
+/** Monitoring uses the same cookie, CSRF and expiry handling as every other API. */
+export const monitoringTransport = {
+  json: request,
+  blob: (path: string, init: RequestInit = {}) =>
+    request<Blob>(path, init, 'blob'),
+  generation: () => authGeneration,
+};
 
 function acceptAuth(result: AuthResult) {
   if (result.authentication_state === 'authenticated' && result.access_token) {
@@ -418,6 +561,7 @@ function acceptAuth(result: AuthResult) {
     restoredSession = true;
     if (typeof window !== 'undefined')
       window.sessionStorage.removeItem('lingaasys-signed-out');
+    pendingUser = undefined;
     pendingToken = null;
     pendingState = null;
     pendingMethod = null;
@@ -425,6 +569,7 @@ function acceptAuth(result: AuthResult) {
   } else {
     authGeneration += 1;
     restoredSession = false;
+    pendingUser = result.user;
     pendingToken = result.pending_token;
     pendingState = result.authentication_state;
     pendingMethod = result.method;
@@ -434,8 +579,77 @@ function acceptAuth(result: AuthResult) {
 }
 
 export const api = {
+  governanceDirectory: (section: string, options: Record<string, string>) =>
+    request<GovernancePageData>(
+      `/governance/${section}?${new URLSearchParams(options)}`,
+    ),
+  permissionCatalog: () =>
+    request<PermissionDescription[]>('/admin/permissions'),
+  writeRole: (
+    id: string | undefined,
+    payload: { name: string; description: string; permission_keys: string[] },
+  ) =>
+    request<Record<string, unknown>>(
+      `/governance/roles${id ? `/${encodeURIComponent(id)}` : ''}`,
+      { method: id ? 'PUT' : 'POST', body: JSON.stringify(payload) },
+    ),
+  deleteRole: (id: string) =>
+    request<void>(`/governance/roles/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  transitionAlert: (id: string, status: 'acknowledged' | 'resolved') =>
+    request<Record<string, unknown>>(
+      `/governance/alerts/${encodeURIComponent(id)}`,
+      { method: 'PATCH', body: JSON.stringify({ status }) },
+    ),
+  alertHistory: (id: string) =>
+    request<
+      {
+        event_type: string;
+        occurred_at: string;
+        actor_user_id: string | null;
+      }[]
+    >(`/governance/alerts/${encodeURIComponent(id)}/history`),
+  evaluateAlerts: () =>
+    request<{ created: number }>('/governance/alerts/evaluate', {
+      method: 'POST',
+    }),
+  exportReport: (options: Record<string, string>) =>
+    request<{ csv: string; filename: string }>(
+      `/governance/reports?${new URLSearchParams({ ...options, format: 'csv_data' })}`,
+    ),
+  exportPdfReport: async (options: Record<string, string>) => {
+    const kind = options.kind ?? 'inventory';
+    if (!['inventory', 'assignments', 'alerts'].includes(kind))
+      throw new ApiError('This report does not support PDF export.', 422);
+    const blob = await request<Blob>(
+      '/governance/reports/pdf',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          kind,
+          q: options.q ?? '',
+          ...(options.date_from ? { date_from: options.date_from } : {}),
+          ...(options.date_to ? { date_to: options.date_to } : {}),
+        }),
+      },
+      'blob',
+    );
+    if (blob.type !== 'application/pdf')
+      throw new ApiError('The server did not return a PDF report.', 502);
+    return { blob, filename: `lingaasys360-${kind}.pdf` };
+  },
+  policyDirectory: (options: Record<string, string>) =>
+    request<{
+      items: ApiPolicy[];
+      total: number;
+      page: number;
+      page_size: number;
+    }>(`/policies/directory?${new URLSearchParams(options)}`),
   bootstrapStatus: () =>
-    request<{ bootstrap_required: boolean }>('/bootstrap/status'),
+    request<{ bootstrap_required: boolean; password_policy?: PasswordPolicy }>(
+      '/bootstrap/status',
+    ),
   publicOrganization: () =>
     request<OrganizationProfile>('/public/organization'),
   bootstrap: (payload: {
@@ -463,6 +677,60 @@ export const api = {
       body: JSON.stringify({ pending_token: pendingToken, code }),
     }).then(acceptAuth);
   },
+  passkeyLoginOptions: () =>
+    request<Ceremony>('/auth/challenge/webauthn/options', {
+      method: 'POST',
+      body: JSON.stringify({ pending_token: pendingAuthentication().token }),
+    }),
+  passkeyLoginVerify: (
+    challenge_id: string,
+    credential: Record<string, unknown>,
+  ) =>
+    request<AuthResult>('/auth/challenge/webauthn/verify', {
+      method: 'POST',
+      body: JSON.stringify({
+        pending_token: pendingAuthentication().token,
+        challenge_id,
+        credential,
+      }),
+    }).then(acceptAuth),
+  passkeyProof: (code: string) =>
+    request<{ proof_id: string }>('/auth/webauthn/proof/code', {
+      method: 'POST',
+      body: JSON.stringify({ code }),
+    }),
+  passkeyProofOptions: () =>
+    request<Ceremony>('/auth/webauthn/proof/options', { method: 'POST' }),
+  passkeyProofVerify: (
+    challenge_id: string,
+    credential: Record<string, unknown>,
+  ) =>
+    request<{ proof_id: string }>('/auth/webauthn/proof/verify', {
+      method: 'POST',
+      body: JSON.stringify({ challenge_id, credential }),
+    }),
+  passkeyRegisterOptions: (proof_id: string) =>
+    request<Ceremony>('/auth/webauthn/registration/options', {
+      method: 'POST',
+      body: JSON.stringify({ proof_id }),
+    }),
+  passkeyRegisterVerify: (
+    challenge_id: string,
+    credential: Record<string, unknown>,
+  ) =>
+    request<{
+      method: 'webauthn';
+      sessions_revoked: true;
+      recovery_codes: string[];
+    }>('/auth/webauthn/registration/verify', {
+      method: 'POST',
+      body: JSON.stringify({ challenge_id, credential }),
+    }),
+  passkeySwitchTotp: (proof_id: string) =>
+    request<TotpStart>('/auth/webauthn/totp/start', {
+      method: 'POST',
+      body: JSON.stringify({ proof_id }),
+    }),
   resendChallenge: () => {
     if (!pendingAuthentication().token)
       throw new ApiError(
@@ -555,6 +823,7 @@ export const api = {
     request<{ timeout_seconds: number; remaining_seconds: number }>(
       '/auth/session',
     ),
+  passwordPolicy: () => request<PasswordPolicy>('/auth/password-policy'),
   activity: () =>
     request<{ timeout_seconds: number; remaining_seconds: number }>(
       '/auth/activity',
@@ -599,7 +868,7 @@ export const api = {
       body: JSON.stringify({ code }),
     }),
   twoFactorMethods: () =>
-    request<{ totp: boolean }>('/auth/two-factor/methods'),
+    request<{ totp: boolean; webauthn: boolean }>('/auth/two-factor/methods'),
 
   changePassword: async (payload: {
     current_password: string;
@@ -614,6 +883,18 @@ export const api = {
       },
     );
     clearAccessToken();
+    return result;
+  },
+  updateProfile: async (payload: {
+    username: string;
+    display_name: string;
+    current_password?: string;
+  }) => {
+    const result = await request<{
+      user: AdminUser;
+      sessions_revoked: boolean;
+    }>('/auth/profile', { method: 'PATCH', body: JSON.stringify(payload) });
+    if (result.sessions_revoked) clearAccessToken();
     return result;
   },
   organization: () => request<OrganizationProfile>('/settings/organization'),
@@ -680,7 +961,42 @@ export const api = {
       body: JSON.stringify(payload),
     }),
   departments: () => request<ApiDepartment[]>('/departments'),
-  employees: () => request<ApiEmployee[]>('/employees'),
+  departmentDirectory: (
+    options: { q?: string; status?: string; page?: number } = {},
+  ) =>
+    request<DirectoryPage<ApiDepartment>>(
+      `/departments/directory?${new URLSearchParams({ q: options.q ?? '', status: options.status ?? 'all', page: String(options.page ?? 1), page_size: '20' })}`,
+    ),
+  departmentDependencies: (id: string) =>
+    request<{
+      can_delete: boolean;
+      dependencies: { name: string; count: number }[];
+    }>(`/departments/${encodeURIComponent(id)}/dependencies`),
+  employeeDirectory: (
+    options: {
+      q?: string;
+      departmentId?: string;
+      status?: string;
+      category?: string;
+      page?: number;
+    } = {},
+  ) => {
+    const query = new URLSearchParams({
+      q: options.q ?? '',
+      status: options.status ?? 'all',
+      page: String(options.page ?? 1),
+      page_size: '20',
+    });
+    if (options.departmentId && options.departmentId !== 'all')
+      query.set('department_id', options.departmentId);
+    if (options.category && options.category !== 'all')
+      query.set('category', options.category);
+    return request<DirectoryPage<ApiEmployee>>(`/employees/directory?${query}`);
+  },
+  employees: (options: { departmentId?: string } = {}) =>
+    request<ApiEmployee[]>(
+      `/employees${options.departmentId ? `?department_id=${encodeURIComponent(options.departmentId)}` : ''}`,
+    ),
   createEmployee: (
     payload: Pick<
       ApiEmployee,
@@ -730,6 +1046,33 @@ export const api = {
     }),
   deleteDepartment: (id: string) =>
     request<void>(`/departments/${id}`, { method: 'DELETE' }),
+  deviceDirectory: (
+    options: {
+      q?: string;
+      departmentId?: string;
+      employeeId?: string;
+      view?: string;
+      page?: number;
+    } = {},
+    signal?: AbortSignal,
+  ) => {
+    const query = new URLSearchParams({
+      q: options.q ?? '',
+      view: options.view ?? 'All Devices',
+      page: String(options.page ?? 1),
+      page_size: '20',
+    });
+    if (options.departmentId) query.set('department_id', options.departmentId);
+    if (options.employeeId) query.set('employee_id', options.employeeId);
+    return readRequest<DeviceDirectory>(`/devices/directory?${query}`, signal);
+  },
+  deviceById: (id: string) =>
+    request<ApiDevice>(`/devices/${encodeURIComponent(id)}`),
+  revokeAgentCredential: (id: string) =>
+    request<void>(
+      `/devices/${encodeURIComponent(id)}/agent-credential/revoke`,
+      { method: 'POST' },
+    ),
   devices: (filters?: {
     employeeId?: string | null;
     departmentId?: string | null;
@@ -743,8 +1086,49 @@ export const api = {
       `/devices${query.size ? `?${query.toString()}` : ''}`,
     );
   },
-  createAgentEnrollment: () =>
-    request<AgentEnrollmentToken>('/agent-enrollments', { method: 'POST' }),
+  createAgentEnrollment: (replacementDeviceId?: string) =>
+    request<AgentEnrollmentToken>('/agent-enrollments', {
+      method: 'POST',
+      ...(replacementDeviceId
+        ? {
+            body: JSON.stringify({
+              replacement_device_id: replacementDeviceId,
+            }),
+          }
+        : {}),
+    }),
+  employeeAgentEnrollments: (employeeId: string) =>
+    request<EmployeeEnrollmentMetadata[]>(
+      `/employees/id/${encodeURIComponent(employeeId)}/agent-enrollments`,
+    ),
+  createEmployeeAgentEnrollment: (employeeId: string) =>
+    request<EmployeeEnrollmentToken>(
+      `/employees/id/${encodeURIComponent(employeeId)}/agent-enrollments`,
+      { method: 'POST' },
+    ),
+  revokeEmployeeAgentEnrollment: (employeeId: string, enrollmentId: string) =>
+    request<void>(
+      `/employees/id/${encodeURIComponent(employeeId)}/agent-enrollments/${encodeURIComponent(enrollmentId)}/revoke`,
+      { method: 'POST' },
+    ),
+  agentUninstallAuthorizations: (employeeId: string, deviceId: string) =>
+    request<AgentUninstallAuthorizationMetadata[]>(
+      `/employees/id/${encodeURIComponent(employeeId)}/devices/${encodeURIComponent(deviceId)}/agent-uninstall-authorizations`,
+    ),
+  createAgentUninstallAuthorization: (employeeId: string, deviceId: string) =>
+    request<AgentUninstallAuthorization>(
+      `/employees/id/${encodeURIComponent(employeeId)}/devices/${encodeURIComponent(deviceId)}/agent-uninstall-authorizations`,
+      { method: 'POST' },
+    ),
+  revokeAgentUninstallAuthorization: (
+    employeeId: string,
+    deviceId: string,
+    authorizationId: string,
+  ) =>
+    request<void>(
+      `/employees/id/${encodeURIComponent(employeeId)}/devices/${encodeURIComponent(deviceId)}/agent-uninstall-authorizations/${encodeURIComponent(authorizationId)}/revoke`,
+      { method: 'POST' },
+    ),
   agentArtifacts: () => request<AgentArtifact[]>('/agent-artifacts'),
   downloadAgentArtifact: async (id: string) => {
     const headers = new Headers();
@@ -829,6 +1213,23 @@ export const api = {
     }),
   deletePolicy: (id: string) =>
     request<void>(`/policies/${id}`, { method: 'DELETE' }),
+  adminUserDirectory: (
+    options: {
+      q?: string;
+      status?: string;
+      roleId?: string;
+      page?: number;
+    } = {},
+  ) => {
+    const query = new URLSearchParams({
+      q: options.q ?? '',
+      status: options.status ?? 'all',
+      page: String(options.page ?? 1),
+      page_size: '20',
+    });
+    if (options.roleId) query.set('role_id', options.roleId);
+    return request<UserDirectory>(`/admin/users/directory?${query}`);
+  },
   adminUsers: () => request<AdminUser[]>('/admin/users'),
   adminUserDepartments: (id: string) =>
     request<{ department_ids: string[] }>(`/admin/users/${id}/departments`),
@@ -866,8 +1267,13 @@ export const api = {
   auditLogs: () => request<AuditRecord[]>('/admin/audit'),
   adminUserActivity: (id: string) =>
     request<UserActivity>(`/admin/users/${id}/activity`),
-  monitoringSummary: () =>
-    request<{
+  monitoringSummary: (dateFrom = '', dateTo = '', signal?: AbortSignal) =>
+    readRequest<{
+      assigned_devices: number;
+      unassigned_devices: number;
+      employees: number;
+      departments: number;
+      as_of: string;
       managed_devices: number;
       online_devices: number;
       offline_devices: number;
@@ -877,7 +1283,10 @@ export const api = {
       usage_observations: number;
       telemetry_available: boolean;
       agent_collection: 'not_implemented';
-    }>('/monitoring/summary'),
+    }>(
+      `/monitoring/summary?${new URLSearchParams({ ...(dateFrom ? { date_from: dateFrom } : {}), ...(dateTo ? { date_to: dateTo } : {}) })}`,
+      signal,
+    ),
   search: (query: string) =>
     request<SearchResult[]>(`/search?q=${encodeURIComponent(query)}`),
   /** Employee 360 profile keyed by the stable database primary key. */

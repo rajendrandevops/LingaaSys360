@@ -17,17 +17,18 @@
 }
 .org-dept__primary {
   padding: 0.72rem 1rem;
-  border: 1px solid #116f62;
+  border: 1px solid var(--brand-action);
   border-radius: 0.65rem;
-  background: linear-gradient(135deg, #168b77, #116b61);
-  color: white;
+  background: var(--brand-action);
+  color: var(--brand-on-action);
   font-weight: 750 !important;
-  box-shadow: 0 6px 18px #12685828;
+  box-shadow: var(--shadow-sm);
   white-space: nowrap;
 }
-.org-dept__primary:hover {
+.org-dept__primary:hover:not(:disabled) {
   transform: translateY(-2px);
-  box-shadow: 0 11px 25px #12685838;
+  box-shadow: var(--shadow-md);
+  background: var(--brand-action-hover);
 }
 .org-dept__summary,
 .org-dept__metrics {
@@ -77,8 +78,8 @@
   height: 66px;
   place-items: center;
   border-radius: 1.1rem;
-  background: #dcf4e8;
-  color: #166e5c;
+  background: var(--brand-orange-soft);
+  color: var(--brand-action);
   box-shadow:
     inset 0 2px 4px #ffffff80,
     0 9px 18px #137b651d;
@@ -106,7 +107,7 @@
 .org-dept__detail,
 .org-dept__hero {
   min-width: 0;
-  padding: 1.25rem;
+  padding: var(--people-panel-padding, 1.25rem);
   border: 1px solid var(--line);
   border-radius: 1rem;
   background: var(--surface);
@@ -315,9 +316,9 @@
   font-weight: 700;
 }
 .org-dept__dialog-actions .org-dept__primary {
-  background: linear-gradient(135deg, #168b77, #116b61);
-  border-color: #116f62;
-  color: #fff;
+  background: var(--brand-action);
+  border-color: var(--brand-action);
+  color: var(--brand-on-action);
 }
 .org-dept__dialog-actions .org-dept__danger {
   border-color: #d58b82;
@@ -600,4 +601,25 @@
   .org-dept__employee-card:hover {
     transform: none;
   }
+}
+
+.org-dept.people-workspace .org-dept__directory > label {
+  display: grid;
+  gap: 0.35rem;
+  margin-top: 1rem;
+  color: var(--muted);
+  font-size: var(--font-size-label);
+  font-weight: var(--font-weight-label);
+}
+.org-dept.people-workspace .org-dept__hero :is(h2, p),
+.org-dept.people-workspace .org-dept__employee-name small {
+  overflow-wrap: anywhere;
+}
+.org-dept.people-workspace .org-dept__employee-heading > div {
+  flex: 1 1 16rem;
+}
+
+/* Seven columns plus three visible actions need more room than the employee list. */
+.org-dept.people-workspace {
+  --people-table-width: 60rem;
 }

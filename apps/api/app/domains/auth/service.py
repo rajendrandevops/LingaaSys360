@@ -20,6 +20,7 @@ from app.core.security import (
     password_policy_errors,
     protect_secret,
     reveal_secret,
+    user_password_policy,
     verify_password,
 )
 from app.domains.auth.state import invalidate_security, lock_user
@@ -112,6 +113,7 @@ def bootstrap_admin(
         email=email.lower() if email else None,
         password_hash=hash_password(password),
         is_super_admin=True,
+        two_factor_required=True,
         roles=[role],
     )
     user.password_expires_at = password_expiry_for(db, user)
@@ -176,6 +178,36 @@ def session_expiry_for(db: Session) -> datetime:
     return datetime.now(UTC) + timedelta(minutes=session_timeout_minutes(db))
 
 
+def absolute_session_deadline(user: User, session: AuthSession) -> datetime | None:
+    """Opt-in Windows loopback development cap; created_at is never renewed."""
+    import platform
+
+    from sqlalchemy.engine import make_url
+
+    cfg = get_settings()
+    if (
+        not cfg.windows_local_absolute_sessions
+        or cfg.environment != "development"
+        or platform.system() != "Windows"
+    ):
+        return None
+    url = make_url(cfg.database_url)
+    if (
+        (url.get_backend_name(), url.host, url.port, url.database, url.username)
+        != ("postgresql", "127.0.0.1", 5432, "lingaasys360", "lingaasys360_app")
+        or url.query
+        or not cfg.allowed_origins
+        or not set(cfg.allowed_origins).issubset({"http://127.0.0.1:5173", "http://localhost:5173"})
+    ):
+        return None
+    from app.core.security import roles_are_privileged
+
+    hours = cfg.absolute_session_hours
+    if user.is_super_admin or roles_are_privileged(user.roles):
+        hours = min(hours, cfg.privileged_absolute_session_hours)
+    return utc_aware(session.created_at) + timedelta(hours=hours)
+
+
 def create_session(
     db: Session,
     user: User,
@@ -187,16 +219,21 @@ def create_session(
     db.flush()
     user = lock_user(db, user.id)
     action = authentication_action(db, user)
-    if action not in {"password", "second_factor"} or (
-        action == "second_factor" and strength != "mfa"
+    if (
+        password_change_needed(user)
+        or action not in {"password", "second_factor"}
+        or (action == "second_factor" and strength != "mfa")
     ):
         raise recovery_error()
     token, token_hash = new_session_token()
+    now = datetime.now(UTC)
     session = AuthSession(
         user_id=user.id,
         token_hash=token_hash,
         security_generation=user.security_generation,
         authentication_strength=strength,
+        created_at=now,
+        last_activity_at=now,
         expires_at=session_expiry_for(db),
         source_ip=source_ip,
         user_agent=(user_agent or "")[:500] or None,
@@ -245,9 +282,10 @@ def user_payload(user: User) -> dict:
         "is_super_admin": user.is_super_admin,
         "roles": sorted(role.name for role in user.roles),
         "permissions": sorted(user_permissions(user)),
+        "password_policy": user_password_policy(user),
         "account_status": account_status(user),
         "password_change_required": user.password_change_required,
-        "two_factor_required": user.two_factor_required,
+        "two_factor_required": user.is_super_admin or user.two_factor_required,
         "two_factor_method": user.two_factor_method,
     }
 
@@ -343,7 +381,18 @@ def recovery_error() -> HTTPException:
     )
 
 
-def authentication_action(db: Session, user: User) -> str:
+def password_change_needed(user: User) -> bool:
+    return bool(
+        user.password_change_required
+        or (
+            user.password_expires_at
+            and not user.password_never_expires
+            and utc_aware(user.password_expires_at) <= datetime.now(UTC)
+        )
+    )
+
+
+def authentication_action(db: Session, user: User, *, password_mfa_verified: bool = False) -> str:
     if (
         not user
         or not user.is_active
@@ -351,12 +400,18 @@ def authentication_action(db: Session, user: User) -> str:
         or (user.locked_until and utc_aware(user.locked_until) > datetime.now(UTC))
     ):
         raise recovery_error()
-    if user.password_change_required or (
-        user.password_expires_at
-        and not user.password_never_expires
-        and utc_aware(user.password_expires_at) <= datetime.now(UTC)
-    ):
+    # Root recovery must verify its factor before allowing a password mutation.
+    # The verified continuation is issued only by the MFA endpoints, never from
+    # a client-supplied flag, and is bound to the account security generation.
+    if password_change_needed(user) and (not user.is_super_admin or password_mfa_verified):
         return "password_change"
+    if user.two_factor_method == "webauthn":
+        from app.domains.auth.webauthn_service import active_credentials, enabled
+
+        enabled()
+        if not active_credentials(db, user):
+            raise recovery_error()
+        return "second_factor"
     enrollment = db.scalar(select(TotpEnrollment).where(TotpEnrollment.user_id == user.id))
     active = bool(enrollment and enrollment.verified_at and not enrollment.disabled_at)
     if user.two_factor_method not in {None, "totp"}:
@@ -371,11 +426,13 @@ def authentication_action(db: Session, user: User) -> str:
         return "second_factor"
     if user.two_factor_method is not None:
         raise recovery_error()
-    return "two_factor_enrollment" if user.two_factor_required else "password"
+    return (
+        "two_factor_enrollment" if (user.is_super_admin or user.two_factor_required) else "password"
+    )
 
 
 def session_satisfies_policy(db: Session, user: User, session: AuthSession) -> bool:
-    if session.security_generation != user.security_generation:
+    if session.security_generation != user.security_generation or password_change_needed(user):
         return False
     try:
         action = authentication_action(db, user)
@@ -402,7 +459,10 @@ def start_totp_enrollment(
     pending: PendingAuthentication | None = None,
     session: AuthSession | None = None,
     restart: bool = False,
+    verified_method_switch: bool = False,
 ) -> dict:
+    if user.two_factor_method == "webauthn" and not verified_method_switch:
+        raise recovery_error()
     if not pending and not session:
         raise recovery_error()
     if session and session.verification_attempt_count >= 5:
@@ -500,7 +560,8 @@ def cancel_totp_enrollment(
         _clear_setup(enrollment)
         if not enrollment.verified_at:
             enrollment.disabled_at = datetime.now(UTC)
-            user.two_factor_method = None
+            if user.two_factor_method != "webauthn":
+                user.two_factor_method = None
     if pending:
         pending.consumed_at = datetime.now(UTC)
     record_audit(
@@ -620,6 +681,10 @@ def verify_totp_enrollment(
     enrollment.disabled_at = None
     enrollment.last_accepted_step = step
     _clear_setup(enrollment)
+    if user.two_factor_method == "webauthn":
+        from app.domains.auth.webauthn_service import revoke_credentials
+
+        revoke_credentials(db, user, source_ip)
     user.two_factor_method = "totp"
     # The administrator's requirement is independent of voluntary enrollment.
     invalidate_security(db, user, preserve_session=session, strength="mfa")
@@ -641,7 +706,7 @@ def verify_totp_enrollment(
 def disable_totp_enrollment(
     db: Session, user: User, code: str, source_ip: str | None, *, session: AuthSession
 ) -> dict:
-    if user.two_factor_required:
+    if user.is_super_admin or user.two_factor_required:
         raise HTTPException(
             409,
             {
@@ -718,6 +783,7 @@ def create_pending_authentication(
         security_generation=user.security_generation,
         required_action=required_action,
         method=method,
+        created_at=now,
         otp_hash=hash_token(otp) if otp else None,
         expires_at=now + timedelta(minutes=settings.pending_auth_ttl_minutes),
         resend_available_at=(
@@ -783,7 +849,22 @@ def require_pending_authentication(
             status.HTTP_401_UNAUTHORIZED,
             {"code": "challenge_invalid", "message": "Verification expired. Sign in again."},
         )
-    if authentication_action(db, account) != pending.required_action:
+    verified_password_change = (
+        pending.required_action == "password_change" and pending.method == "mfa"
+    )
+    if (
+        (
+            account.is_super_admin
+            and pending.required_action == "password_change"
+            and not verified_password_change
+        )
+        or (
+            verified_password_change
+            and not 0 <= (now - utc_aware(pending.created_at)).total_seconds() <= 300
+        )
+        or authentication_action(db, account, password_mfa_verified=verified_password_change)
+        != pending.required_action
+    ):
         raise HTTPException(
             401,
             {"code": "challenge_invalid", "message": "Account security changed. Sign in again."},
@@ -808,7 +889,12 @@ def verify_login_totp(db: Session, pending: PendingAuthentication, code: str) ->
             TotpEnrollment.disabled_at.is_(None),
         )
     )
-    valid = bool(enrollment and _consume_totp(db, enrollment, code))
+    valid = bool(
+        user
+        and user.two_factor_method == "totp"
+        and enrollment
+        and _consume_totp(db, enrollment, code)
+    )
     if not valid:
         recovery = db.scalar(
             select(RecoveryCode).where(
@@ -824,6 +910,15 @@ def verify_login_totp(db: Session, pending: PendingAuthentication, code: str) ->
                 .values(used_at=datetime.now(UTC))
             )
             valid = result.rowcount == 1
+            if valid:
+                record_audit(
+                    db,
+                    action="auth.mfa_recovery_code_used",
+                    actor=user,
+                    target_type="user",
+                    target_id=str(user.id),
+                    source_ip=pending.source_ip,
+                )
     if not valid or not user:
         pending.attempt_count += 1
         record_audit(

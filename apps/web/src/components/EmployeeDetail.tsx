@@ -7,10 +7,17 @@ import {
   type EmployeeDetail,
   type EmployeeDetailDevice,
 } from '../lib/api/client';
-import { employeeDetailHash, employeeRoute } from '../lib/routes';
+import {
+  employeeDetailHash,
+  employeeRoute,
+  employeeModuleHash,
+} from '../lib/routes';
+import DeviceDetailsDrawer from './DeviceDetailsDrawer';
+import EmployeeEndpointSecurity from './EmployeeEndpointSecurity';
 import { formatIstTimestamp } from '../lib/date-time';
 import EmployeeActivityTimeline from './EmployeeActivityTimeline';
 import { useToast } from './Toast';
+import { cacheOperationalEmployee } from '../data/operational';
 import { Icon } from './ui';
 import Skeleton from './Skeleton';
 import './employee-detail.css';
@@ -24,6 +31,8 @@ export type EmployeeDetailTab =
   | 'usb-events'
   | 'attendance'
   | 'alerts'
+  | 'productivity'
+  | 'history'
   | 'agent';
 
 type TabDefinition = {
@@ -110,12 +119,30 @@ const TABS: readonly TabDefinition[] = [
   },
   {
     id: 'agent',
-    label: 'Agent',
+    label: 'Security / Agent',
     icon: 'settings',
     permission: 'agents:view',
     emptyTitle: 'No endpoint agent status is available for this employee yet.',
     emptyBody:
       'Agent health appears after a managed device is enrolled and assigned to this employee.',
+  },
+  {
+    id: 'productivity',
+    label: 'Productivity',
+    icon: 'productivity',
+    permission: 'productivity:view',
+    emptyTitle: 'Review validated observation coverage',
+    emptyBody:
+      'Productivity requires verified observations. No employee score is inferred from connectivity.',
+  },
+  {
+    id: 'history',
+    label: 'History',
+    icon: 'reports',
+    permission: 'devices:view',
+    emptyTitle: 'No assigned endpoint history available',
+    emptyBody:
+      'Open an assigned endpoint to review the assignment history returned in your authorized scope.',
   },
 ];
 
@@ -137,14 +164,6 @@ function statusLabel(status: string | null | undefined) {
 
 function employeeContextDepartment() {
   return employeeRoute(window.location.hash).department;
-}
-
-function scopedEmployeeHash(
-  employeeId: string,
-  tab: EmployeeDetailTab,
-  departmentId: string | null,
-) {
-  return employeeDetailHash(employeeId, tab, departmentId);
 }
 
 export default function EmployeeDetail({
@@ -177,6 +196,17 @@ export default function EmployeeDetail({
   const [editError, setEditError] = useState('');
   const [editDraft, setEditDraft] = useState<Partial<ApiEmployee>>({});
   const [categories, setCategories] = useState<string[]>([]);
+  const [revision, setRevision] = useState(0);
+  const [drawer, setDrawer] = useState<{
+    id: string;
+    section: 'Overview' | 'Security' | 'History';
+  } | null>(null);
+  const requestedDevice = new URLSearchParams(
+    window.location.hash.split('?')[1],
+  ).get('device');
+  const selectedDevice =
+    devices.find((item) => item.id === requestedDevice) ??
+    (!requestedDevice ? devices[0] : undefined);
   const [departments, setDepartments] = useState<
     { id: string; name: string; status: string }[]
   >([]);
@@ -218,11 +248,16 @@ export default function EmployeeDetail({
           currentUser?.permissions.includes(permission),
         );
 
-  const visibleTabs = TABS.filter((item) => can(item.permission));
+  const group = (id: EmployeeDetailTab) =>
+    id === 'overview' ? 0 : id === 'agent' ? 2 : id === 'history' ? 3 : 1;
+  const visibleTabs = TABS.filter((item) => can(item.permission)).sort(
+    (a, b) => group(a.id) - group(b.id),
+  );
 
   useEffect(() => {
     let current = true;
     setState('loading');
+    setDrawer(null);
     setErrorMessage('');
     setEmployee(null);
     setDevices([]);
@@ -255,7 +290,7 @@ export default function EmployeeDetail({
     return () => {
       current = false;
     };
-  }, [employeeId]);
+  }, [employeeId, revision]);
 
   useEffect(() => {
     setTab(
@@ -271,13 +306,14 @@ export default function EmployeeDetail({
     setEditError('');
     setEditPending(true);
     try {
-      await api.updateEmployee(employeeId, {
+      const saved = await api.updateEmployee(employeeId, {
         employee_code: editDraft.employee_code ?? undefined,
         display_name: editDraft.display_name ?? undefined,
         category: editDraft.category ?? undefined,
         department_id: editDraft.department_id ?? undefined,
         status: editDraft.status ?? undefined,
       });
+      cacheOperationalEmployee(saved);
       // Refetch to get full EmployeeDetail (including assignment, devices, timestamps)
       const refreshed = await api.getEmployeeById(employeeId);
       setEmployee(refreshed);
@@ -319,7 +355,7 @@ export default function EmployeeDetail({
 
   function renderOverview() {
     if (!employee) return null;
-    const assigned = devices[0];
+    const assigned = selectedDevice;
     return (
       <div className="emp360__overview">
         <section className="emp360__overview-section">
@@ -367,7 +403,19 @@ export default function EmployeeDetail({
                     <Icon name="devices" size={19} />
                   </span>
                   <span>
-                    <strong>{device.hostname || device.device_uid}</strong>
+                    {can('devices:view') ? (
+                      <button
+                        type="button"
+                        className="nav-action"
+                        onClick={() =>
+                          setDrawer({ id: device.id, section: 'Overview' })
+                        }
+                      >
+                        {device.hostname || device.device_uid}
+                      </button>
+                    ) : (
+                      <strong>{device.hostname || device.device_uid}</strong>
+                    )}
                     <small>{device.device_uid}</small>
                   </span>
                   <span className="emp360__device-status">
@@ -403,6 +451,10 @@ export default function EmployeeDetail({
                 <dd>{formatTimestamp(assigned.last_seen_at)}</dd>
               </div>
               <div>
+                <dt>Operating system</dt>
+                <dd>{assigned.operating_system || 'Not reported'}</dd>
+              </div>
+              <div>
                 <dt>Agent version</dt>
                 <dd>{assigned.agent_version ?? 'Not available'}</dd>
               </div>
@@ -418,7 +470,7 @@ export default function EmployeeDetail({
               <h3>Monitoring readiness</h3>
               <p>
                 {devices.length
-                  ? 'No monitoring data collected yet. Activity, screenshots, attendance, and application observations appear only when an authorized endpoint agent reports them.'
+                  ? 'Open a monitoring section to check authorized stored data and availability. Connectivity is not evidence of employee activity or attendance.'
                   : 'Assign an endpoint before monitoring can begin. No activity or connectivity is inferred for this employee.'}
               </p>
             </div>
@@ -459,7 +511,24 @@ export default function EmployeeDetail({
           <tbody>
             {devices.map((device) => (
               <tr key={device.id}>
-                <th>{device.hostname || '—'}</th>
+                <th>
+                  {can('devices:view') ? (
+                    <button
+                      type="button"
+                      className="nav-action"
+                      onClick={() =>
+                        setDrawer({
+                          id: device.id,
+                          section: tab === 'history' ? 'History' : 'Security',
+                        })
+                      }
+                    >
+                      {device.hostname || device.device_uid}
+                    </button>
+                  ) : (
+                    device.hostname || '—'
+                  )}
+                </th>
                 <td>{device.device_uid}</td>
                 <td>{device.operating_system ?? '—'}</td>
                 <td>{statusLabel(device.assignment_status)}</td>
@@ -508,16 +577,64 @@ export default function EmployeeDetail({
       case 'overview':
         return renderOverview();
       case 'agent':
-        return renderDevices();
+        if (deviceState !== 'ready') return renderDevices();
+        return (
+          <EmployeeEndpointSecurity
+            key={`${employeeId}:${selectedDevice?.id ?? 'none'}:${revision}`}
+            employee={employee}
+            deviceId={selectedDevice?.id ?? null}
+            canRead={can('devices:view')}
+            canViewAgentManagement={can('agents:view')}
+            canConfigure={can('agents:configure')}
+            isRoot={currentUser?.is_super_admin === true}
+            onInspect={(section) =>
+              selectedDevice && setDrawer({ id: selectedDevice.id, section })
+            }
+          />
+        );
+      case 'history':
+        return (
+          <>
+            <p>
+              Review assignment history for a currently assigned endpoint.
+              Employee-wide historical assignments and audit events are not
+              available through this workspace API.
+            </p>
+            {renderDevices()}
+          </>
+        );
       case 'activity':
         return <EmployeeActivityTimeline employeeId={employeeId} />;
       default:
-        return renderEmpty(activeTab);
+        return (
+          <div className="emp360__empty">
+            <Icon name={activeTab.icon} size={26} />
+            <h3>{activeTab.label} workspace</h3>
+            <p>
+              Check authorized records and capability availability in the
+              existing workspace. Opening it does not activate monitoring.
+            </p>
+            {tab === 'alerts' ? (
+              <p>
+                Employee-filtered alert lookup is unavailable; no unrelated
+                alerts are shown here.
+              </p>
+            ) : (
+              <a
+                className="nav-action"
+                href={employeeModuleHash(tab, employeeId, selectedDevice?.id)}
+              >
+                Open {activeTab.label} for this employee
+              </a>
+            )}
+          </div>
+        );
     }
   }
 
   const departmentName = employee?.department_name;
-  const departmentContext = employeeContextDepartment();
+  const departmentContext =
+    employee?.department_id ?? employeeContextDepartment();
   const backHref = departmentContext
     ? `#/departments?department=${encodeURIComponent(departmentContext)}&section=employees`
     : '#/employees';
@@ -528,14 +645,22 @@ export default function EmployeeDetail({
     <aside className="emp360__rail" aria-label="Employee workspace navigation">
       <div className="emp360__rail-heading">
         <span>WORKSPACE</span>
-        <strong>Monitoring sections</strong>
+        <strong>Employee operations</strong>
       </div>
       {employee?.assignment ? (
         <div className="emp360__device-chip">
           <strong>Endpoint assignment</strong>
-          <span>{employee.assignment.device_hostname}</span>
           <span>
-            Assigned {formatTimestamp(employee.assignment.assigned_at)}
+            {selectedDevice?.hostname ||
+              (requestedDevice
+                ? 'Endpoint selection unavailable'
+                : employee.assignment.device_hostname)}
+          </span>
+          <span>
+            Assigned{' '}
+            {formatTimestamp(
+              selectedDevice?.assigned_at || employee.assignment.assigned_at,
+            )}
           </span>
         </div>
       ) : (
@@ -561,10 +686,11 @@ export default function EmployeeDetail({
         value={tab}
         onChange={(event) => {
           const next = event.target.value as EmployeeDetailTab;
-          window.location.hash = scopedEmployeeHash(
+          window.location.hash = employeeDetailHash(
             employeeId,
             next,
             departmentContext,
+            selectedDevice?.id,
           );
           setTab(next);
         }}
@@ -577,13 +703,24 @@ export default function EmployeeDetail({
       </select>
       <nav aria-label="Employee sections">
         <ul className="emp360__nav">
-          {visibleTabs.map((item) => (
+          {visibleTabs.map((item, index) => (
             <li key={item.id}>
+              {(index === 0 ||
+                group(visibleTabs[index - 1].id) !== group(item.id)) && (
+                <span className="employee-nav-group">
+                  {
+                    ['Overview', 'Monitoring', 'Security / Agent', 'History'][
+                      group(item.id)
+                    ]
+                  }
+                </span>
+              )}
               <a
-                href={scopedEmployeeHash(
+                href={employeeDetailHash(
                   employeeId,
                   item.id,
                   departmentContext,
+                  selectedDevice?.id,
                 )}
                 aria-current={tab === item.id ? 'page' : undefined}
               >
@@ -601,7 +738,24 @@ export default function EmployeeDetail({
     <div className="emp360">
       <div className="emp360__top">
         <div className="emp360__top-content">
-          <p className="page__eyebrow">ORGANIZATION / EMPLOYEE DETAIL</p>
+          <nav
+            className="workspace-breadcrumbs"
+            aria-label="Employee hierarchy"
+          >
+            <a href="#/departments">Organization</a>
+            <span>/</span>
+            {employee?.department_id && can('departments:view') ? (
+              <a
+                href={`#/departments?department=${encodeURIComponent(employee.department_id)}&section=employees`}
+              >
+                {departmentName}
+              </a>
+            ) : (
+              <span>{departmentName || 'Department'}</span>
+            )}
+            <span>/</span>
+            <a href={backHref}>Employees</a>
+          </nav>
           <div className="emp360__header-identity">
             <span className="emp360__avatar" aria-hidden="true">
               {employee
@@ -678,8 +832,73 @@ export default function EmployeeDetail({
           </div>
           <span className="emp360__scope-note">This employee only</span>
         </div>
-        {renderContent()}
+        {state === 'ready' && devices.length > 0 && (
+          <label className="employee-endpoint-select">
+            Selected endpoint
+            <select
+              value={selectedDevice?.id ?? ''}
+              onChange={(event) => {
+                setDrawer(null);
+                window.location.hash = employeeDetailHash(
+                  employeeId,
+                  tab,
+                  departmentContext,
+                  event.target.value,
+                );
+              }}
+            >
+              <option value="" disabled>
+                Select endpoint
+              </option>
+              {devices.map((device) => (
+                <option key={device.id} value={device.id}>
+                  {device.hostname} · {device.device_uid}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+        {state === 'ready' &&
+        deviceState === 'ready' &&
+        requestedDevice &&
+        !selectedDevice ? (
+          <p role="alert">
+            The requested endpoint is not assigned to this employee. Select an
+            assigned endpoint or return to the employee overview.
+          </p>
+        ) : (
+          renderContent()
+        )}
       </section>
+      <DeviceDetailsDrawer
+        deviceId={
+          can('devices:view') &&
+          drawer &&
+          devices.some((item) => item.id === drawer.id)
+            ? drawer.id
+            : null
+        }
+        expectedEmployeeId={employeeId}
+        assignmentHref={
+          drawer
+            ? `#/devices?device=${encodeURIComponent(drawer.id)}`
+            : undefined
+        }
+        initialSection={drawer?.section}
+        revision={revision}
+        can={can}
+        onClose={() => setDrawer(null)}
+        onChanged={() => {
+          notify('Agent credential revoked. Refreshing endpoint details.');
+          setRevision((value) => value + 1);
+        }}
+        onAssign={(device) => {
+          window.location.hash = `#/devices?device=${encodeURIComponent(device.id)}`;
+        }}
+        onUnassign={(device) => {
+          window.location.hash = `#/devices?device=${encodeURIComponent(device.id)}`;
+        }}
+      />
       <dialog
         ref={editRef}
         className="ops-dialog"

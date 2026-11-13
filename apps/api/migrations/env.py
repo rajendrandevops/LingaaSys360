@@ -5,6 +5,8 @@ from sqlalchemy import engine_from_config, pool
 
 from app.core.config import get_settings
 from app.core.database import Base
+from app.domains.auth import webauthn_models  # noqa: F401
+from app.domains.monitoring import models as monitoring_models  # noqa: F401
 from app.models import entities  # noqa: F401
 
 config = context.config

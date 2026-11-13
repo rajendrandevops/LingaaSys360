@@ -3,7 +3,7 @@ from collections import defaultdict, deque
 from datetime import UTC, datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
-from sqlalchemy import select
+from sqlalchemy import func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -16,13 +16,20 @@ from app.domains.auth.department_scope import (
     require_root_for_unassigned,
 )
 from app.domains.auth.dependencies import request_ip, require_permissions, require_super_admin
+from app.domains.auth.freshness import require_recent_mfa
 from app.domains.devices import repository, service
 from app.domains.devices.schemas import (
     AgentHeartbeatIn,
     AgentHeartbeatRead,
+    AgentUninstallAuthorizationConsume,
+    AgentUninstallAuthorizationConsumeRead,
+    AgentUninstallAuthorizationMetadata,
+    AgentUninstallAuthorizationRead,
     AssignmentCreate,
     EmployeeCategoriesUpdate,
     EmployeeCreate,
+    EmployeeEnrollmentMetadata,
+    EmployeeEnrollmentRead,
     EmployeeUpdate,
     EnrollmentAuthorizationCreate,
     EnrollmentAuthorizationRead,
@@ -30,7 +37,9 @@ from app.domains.devices.schemas import (
     EnrollmentConsumeRead,
 )
 from app.models.entities import (
+    AgentEnrollment,
     AgentHeartbeat,
+    AgentUninstallAuthorization,
     Department,
     Device,
     DeviceAssignment,
@@ -89,7 +98,9 @@ def latest_platform_metadata(db: Session, device_id: uuid.UUID) -> dict:
         "observed_source_ip": metadata.get("source_ip"),
         "inventory_updated_at": latest.received_at if latest else None,
         "inventory_status": metadata.get("inventory_status", "unknown"),
-        "agent_health": latest.health_status if latest and "inventory_status" in metadata else "unknown",
+        "agent_health": latest.health_status
+        if latest and "inventory_status" in metadata
+        else "unknown",
         "service_status": metadata.get("service_status", "unknown"),
         "policy_sync_status": metadata.get("policy_sync_status", "not_supported"),
         "queue_depth": metadata.get("queue_depth"),
@@ -216,7 +227,11 @@ def serialize_employee_detail(employee: Employee, db: Session) -> dict:
     }
 
 
-@router.post("/agent-enrollments", status_code=status.HTTP_201_CREATED)
+@router.post(
+    "/agent-enrollments",
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_recent_mfa)],
+)
 def create_enrollment(
     request: Request,
     payload: EnrollmentAuthorizationCreate | None = None,
@@ -250,7 +265,11 @@ def create_enrollment(
     return {"data": response.model_dump()}
 
 
-@router.post("/devices/{device_id}/agent-credential/revoke", status_code=status.HTTP_204_NO_CONTENT)
+@router.post(
+    "/devices/{device_id}/agent-credential/revoke",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(require_recent_mfa)],
+)
 def revoke_agent_credential(
     device_id: uuid.UUID,
     request: Request,
@@ -285,8 +304,62 @@ def consume_enrollment(payload: EnrollmentConsume, db: Session = Depends(get_db)
         device_id=device.id,
         device_uid=device.device_uid,
         agent_credential=raw_credential,
+        enrollment_status=device.enrollment_status,
     )
     return {"data": response.model_dump()}
+
+
+_uninstall_attempts: defaultdict[uuid.UUID, deque[datetime]] = defaultdict(deque)
+
+
+def check_uninstall_authorization_rate_limit(device_id: uuid.UUID) -> None:
+    now = datetime.now(UTC)
+    attempts = _uninstall_attempts[device_id]
+    while attempts and attempts[0] < now - HEARTBEAT_RATE_LIMIT_WINDOW:
+        attempts.popleft()
+    if len(attempts) >= HEARTBEAT_RATE_LIMIT_MAX:
+        raise HTTPException(
+            status.HTTP_429_TOO_MANY_REQUESTS,
+            {"code": "authorization_rate_limited", "message": "Too many authorization attempts"},
+            headers={"Retry-After": "30"},
+        )
+    attempts.append(now)
+
+
+@router.post("/agent/uninstall-authorizations/consume")
+def consume_agent_uninstall_authorization(
+    payload: AgentUninstallAuthorizationConsume,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    device = service.authenticate_agent_credential(
+        db, agent_credential_from_request(request)
+    )
+    check_uninstall_authorization_rate_limit(device.id)
+    if not service.consume_uninstall_authorization(
+        db, device=device, authorization_code=payload.authorization_code
+    ):
+        record_audit(
+            db,
+            action="agent.uninstall_authorization_rejected",
+            target_type="device",
+            target_id=str(device.id),
+            source_ip=request_ip(request),
+        )
+        db.commit()
+        raise HTTPException(
+            status.HTTP_401_UNAUTHORIZED,
+            {"code": "authorization_invalid", "message": "Uninstall authorization is invalid or expired"},
+        )
+    record_audit(
+        db,
+        action="agent.uninstall_authorization_consumed",
+        target_type="device",
+        target_id=str(device.id),
+        source_ip=request_ip(request),
+    )
+    db.commit()
+    return {"data": AgentUninstallAuthorizationConsumeRead(authorized=True).model_dump()}
 
 
 # Per-device heartbeat rate limiting (sliding window, in-memory per worker)
@@ -365,6 +438,56 @@ def devices(
     }
 
 
+@router.get("/devices/directory")
+def device_directory(
+    q: str = Query(default="", max_length=120),
+    department_id: uuid.UUID | None = None,
+    employee_id: uuid.UUID | None = None,
+    view: str = Query(default="All Devices"),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
+    db: Session = Depends(get_db),
+    user: User = Depends(require_permissions("devices:view")),
+):
+    from app.domains.devices.directory import (
+        category_predicates,
+        inventory_counts,
+        inventory_filters,
+    )
+
+    allowed = allowed_departments(db, user)
+    if department_id:
+        require_department_scope(db, user, department_id)
+    predicates = category_predicates()
+    if view not in predicates:
+        raise HTTPException(422, "Choose a supported device view")
+    filters = inventory_filters(allowed, department_id=department_id, employee_id=employee_id, q=q)
+    counts = inventory_counts(db, filters)
+    total = counts[view]
+    records = (
+        db.scalars(
+            select(Device)
+            .options(*repository.device_options())
+            .where(*filters, predicates[view])
+            .order_by(func.lower(Device.hostname), Device.id)
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+        )
+        .unique()
+        .all()
+    )
+    return {
+        "data": {
+            "items": [serialize_device(item, db, allowed) for item in records],
+            "total": total,
+            "counts": counts,
+            "page": page,
+            "page_size": page_size,
+            "as_of": datetime.now(UTC),
+        }
+    }
+
+
 @router.get("/devices/{device_id}")
 def device(
     device_id: uuid.UUID,
@@ -406,6 +529,9 @@ def assign(
     record_audit(
         db,
         action="device.assigned",
+        department_id=assignment.department_id
+        if not existing or existing.department_id == assignment.department_id
+        else None,
         actor=user,
         target_type="device",
         target_id=str(device.id),
@@ -441,6 +567,7 @@ def unassign(
     record_audit(
         db,
         action="device.unassigned",
+        department_id=assignment.department_id,
         actor=user,
         target_type="device",
         target_id=str(device.id),
@@ -450,12 +577,108 @@ def unassign(
     db.commit()
 
 
+@router.get("/employees/directory")
+def employee_directory(
+    q: str = Query(default="", max_length=120),
+    department_id: uuid.UUID | None = None,
+    status_filter: str = Query(default="all", alias="status", pattern="^(all|active|inactive)$"),
+    category: str | None = Query(default=None, max_length=80),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
+    db: Session = Depends(get_db),
+    user: User = Depends(require_permissions("employees:view")),
+):
+    allowed = allowed_departments(db, user)
+    filters = [] if allowed is None else [Employee.department_id.in_(allowed)]
+    if department_id is not None:
+        require_department_scope(db, user, department_id)
+        filters.append(Employee.department_id == department_id)
+    total_all = db.scalar(select(func.count()).select_from(Employee).where(*filters)) or 0
+    active = (
+        db.scalar(
+            select(func.count()).select_from(Employee).where(*filters, Employee.status == "active")
+        )
+        or 0
+    )
+    assigned_devices = (
+        db.scalar(
+            select(func.count())
+            .select_from(DeviceAssignment)
+            .where(
+                DeviceAssignment.unassigned_at.is_(None),
+                DeviceAssignment.employee_id.in_(select(Employee.id).where(*filters)),
+            )
+        )
+        or 0
+    )
+    if status_filter != "all":
+        filters.append(Employee.status == status_filter)
+    if category:
+        filters.append(Employee.category == category)
+    if q.strip():
+        pattern = (
+            "%" + q.strip().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        )
+        device_matches = (
+            select(DeviceAssignment.employee_id)
+            .join(Device)
+            .where(
+                DeviceAssignment.unassigned_at.is_(None),
+                or_(
+                    *(
+                        column.ilike(pattern, escape="\\")
+                        for column in (Device.hostname, Device.device_uid, Device.ip_address)
+                    )
+                ),
+            )
+        )
+        filters.append(
+            or_(
+                *(
+                    column.ilike(pattern, escape="\\")
+                    for column in (
+                        Employee.employee_code,
+                        Employee.display_name,
+                        Employee.ec_number,
+                    )
+                ),
+                Employee.id.in_(device_matches),
+            )
+        )
+    total = db.scalar(select(func.count()).select_from(Employee).where(*filters)) or 0
+    statement = (
+        select(Employee)
+        .where(*filters)
+        .order_by(func.lower(Employee.employee_code), Employee.id)
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+    )
+    return {
+        "data": {
+            "items": [serialize_employee(item) for item in db.scalars(statement).unique()],
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+            "counts": {
+                "total": total_all,
+                "active": active,
+                "inactive": total_all - active,
+                "assigned_devices": assigned_devices,
+            },
+        }
+    }
+
+
 @router.get("/employees")
 def employees(
+    department_id: uuid.UUID | None = None,
     db: Session = Depends(get_db),
     user: User = Depends(require_permissions("employees:view")),
 ):
     records = repository.list_employees(db, allowed_departments(db, user))
+    if department_id is not None:
+        require_department_scope(db, user, department_id)
+        records = [item for item in records if item.department_id == department_id]
     return {"data": [serialize_employee(item) for item in records]}
 
 
@@ -555,6 +778,7 @@ def create_employee(
         record_audit(
             db,
             action="employee.created",
+            department_id=employee.department_id,
             actor=user,
             target_type="employee",
             target_id=str(employee.id),
@@ -589,6 +813,22 @@ def update_employee(
 
     # Check source department scope (employee's current department)
     require_department_scope(db, user, employee.department_id)
+    if payload.category is not None and payload.category not in employee_categories(db):
+        raise HTTPException(
+            422,
+            {
+                "code": "employee_category_invalid",
+                "message": "Choose an available employee category",
+            },
+        )
+    if payload.status == "inactive" and repository.active_assigned_device_count(db, employee.id):
+        raise HTTPException(
+            409,
+            {
+                "code": "employee_has_assignments",
+                "message": "Unassign this employee's devices before deactivation. Device identity and history will be preserved.",
+            },
+        )
 
     # If changing department, validate destination department
     if payload.department_id is not None and payload.department_id != employee.department_id:
@@ -606,6 +846,7 @@ def update_employee(
         # Check destination department scope
         require_department_scope(db, user, destination_dept.id)
 
+    previous_department_id = employee.department_id
     # Update employee
     try:
         employee = repository.update_employee(
@@ -617,7 +858,14 @@ def update_employee(
             category=payload.category,
             department_id=payload.department_id,
             status=payload.status,
+            display_name_set="display_name" in payload.model_fields_set,
+            ec_number_set="ec_number" in payload.model_fields_set,
         )
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            409, {"code": "employee_conflict", "message": "Employee ID or EC number already exists"}
+        ) from None
     except ValueError as exc:
         msg = str(exc)
         if "already exists" in msg:
@@ -633,12 +881,12 @@ def update_employee(
         raise
 
     # Collect changed fields for audit logging
-    changes: dict[str, str] = {}
+    changes: dict[str, str | None] = {}
     if payload.employee_code is not None:
         changes["employee_code"] = payload.employee_code
-    if payload.display_name is not None:
+    if "display_name" in payload.model_fields_set:
         changes["display_name"] = payload.display_name
-    if payload.ec_number is not None:
+    if "ec_number" in payload.model_fields_set:
         changes["ec_number"] = payload.ec_number
     if payload.category is not None:
         changes["category"] = payload.category
@@ -651,6 +899,9 @@ def update_employee(
         record_audit(
             db,
             action="employee.updated",
+            department_id=employee.department_id
+            if employee.department_id == previous_department_id
+            else None,
             actor=user,
             target_type="employee",
             target_id=str(employee.id),
@@ -723,6 +974,258 @@ def employee_devices_by_id(
     }
 
 
+def scoped_employee(db: Session, user: User, employee_id: uuid.UUID) -> Employee:
+    employee = repository.get_employee_by_id(db, employee_id)
+    if not employee:
+        raise HTTPException(
+            status.HTTP_404_NOT_FOUND,
+            {"code": "employee_not_found", "message": "Employee was not found"},
+        )
+    require_department_scope(db, user, employee.department_id)
+    return employee
+
+
+@router.get("/employees/id/{employee_id}/agent-enrollments")
+def employee_agent_enrollments(
+    employee_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_permissions("agents:view")),
+):
+    employee = scoped_employee(db, user, employee_id)
+    rows = db.scalars(
+        select(AgentEnrollment)
+        .where(AgentEnrollment.employee_id == employee.id)
+        .order_by(AgentEnrollment.created_at.desc())
+        .limit(10)
+    ).all()
+    now = datetime.now(UTC)
+    return {
+        "data": [
+            EmployeeEnrollmentMetadata(
+                id=row.id,
+                created_at=row.created_at,
+                expires_at=row.expires_at,
+                max_uses=row.max_uses,
+                used_count=row.used_count,
+                remaining_uses=max(0, row.max_uses - row.used_count),
+                status=service.employee_enrollment_status(row, now=now),
+            ).model_dump()
+            for row in rows
+        ]
+    }
+
+
+@router.post(
+    "/employees/id/{employee_id}/agent-enrollments",
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_recent_mfa)],
+)
+def create_employee_agent_enrollment(
+    employee_id: uuid.UUID,
+    request: Request,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_permissions("agents:configure")),
+):
+    employee = scoped_employee(db, user, employee_id)
+    enrollment, raw_token = service.create_employee_enrollment(
+        db, user, employee_id=employee.id
+    )
+    record_audit(
+        db,
+        action="agent.employee_enrollment_created",
+        actor=user,
+        target_type="employee",
+        target_id=str(employee.id),
+        department_id=employee.department_id,
+        source_ip=request_ip(request),
+        metadata={"authorization_id": str(enrollment.id), "max_uses": enrollment.max_uses},
+    )
+    db.commit()
+    return {
+        "data": EmployeeEnrollmentRead(
+            id=enrollment.id,
+            enrollment_token=raw_token,
+            expires_at=enrollment.expires_at,
+            max_uses=enrollment.max_uses,
+            used_count=enrollment.used_count,
+            remaining_uses=enrollment.max_uses - enrollment.used_count,
+        ).model_dump()
+    }
+
+
+@router.post(
+    "/employees/id/{employee_id}/agent-enrollments/{enrollment_id}/revoke",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(require_recent_mfa)],
+)
+def revoke_employee_agent_enrollment(
+    employee_id: uuid.UUID,
+    enrollment_id: uuid.UUID,
+    request: Request,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_permissions("agents:configure")),
+):
+    employee = scoped_employee(db, user, employee_id)
+    enrollment = db.scalar(
+        select(AgentEnrollment)
+        .where(
+            AgentEnrollment.id == enrollment_id,
+            AgentEnrollment.employee_id == employee.id,
+        )
+        .with_for_update()
+    )
+    if not enrollment:
+        raise HTTPException(
+            status.HTTP_404_NOT_FOUND,
+            {"code": "enrollment_not_found", "message": "Enrollment was not found"},
+        )
+    service.revoke_employee_enrollment(db, enrollment)
+    record_audit(
+        db,
+        action="agent.employee_enrollment_revoked",
+        actor=user,
+        target_type="employee",
+        target_id=str(employee.id),
+        department_id=employee.department_id,
+        source_ip=request_ip(request),
+        metadata={"authorization_id": str(enrollment.id)},
+    )
+    db.commit()
+
+
+def scoped_employee_device(
+    db: Session, user: User, employee_id: uuid.UUID, device_id: uuid.UUID
+) -> tuple[Employee, Device]:
+    employee = scoped_employee(db, user, employee_id)
+    device = require_device(db, device_id, for_update=True)
+    assignment = repository.active_assignment(device)
+    if (
+        employee.status != "active"
+        or not assignment
+        or assignment.employee_id != employee.id
+        or assignment.department_id != employee.department_id
+    ):
+        raise HTTPException(
+            status.HTTP_404_NOT_FOUND,
+            {"code": "not_found", "message": "Endpoint was not found for this employee"},
+        )
+    return employee, device
+
+
+@router.get("/employees/id/{employee_id}/devices/{device_id}/agent-uninstall-authorizations")
+def list_agent_uninstall_authorizations(
+    employee_id: uuid.UUID,
+    device_id: uuid.UUID,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_permissions("devices:view")),
+):
+    _, device = scoped_employee_device(db, user, employee_id, device_id)
+    rows = db.scalars(
+        select(AgentUninstallAuthorization)
+        .where(AgentUninstallAuthorization.device_id == device.id)
+        .order_by(AgentUninstallAuthorization.created_at.desc())
+        .limit(10)
+    ).all()
+    now = datetime.now(UTC)
+    return {
+        "data": [
+            AgentUninstallAuthorizationMetadata(
+                id=row.id,
+                created_at=row.created_at,
+                expires_at=row.expires_at,
+                status=(
+                    "revoked" if row.revoked_at else
+                    "used" if row.used_at else
+                    "expired" if service.utc_aware(row.expires_at) <= now else "active"
+                ),
+            ).model_dump()
+            for row in rows
+        ]
+    }
+
+
+@router.post(
+    "/employees/id/{employee_id}/devices/{device_id}/agent-uninstall-authorizations",
+    status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(require_recent_mfa)],
+)
+def create_agent_uninstall_authorization(
+    employee_id: uuid.UUID,
+    device_id: uuid.UUID,
+    request: Request,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_super_admin),
+):
+    employee, device = scoped_employee_device(db, user, employee_id, device_id)
+    grant, code = service.create_uninstall_authorization(db, device=device, user=user)
+    record_audit(
+        db,
+        action="agent.uninstall_authorization_issued",
+        actor=user,
+        target_type="device",
+        target_id=str(device.id),
+        department_id=employee.department_id,
+        source_ip=request_ip(request),
+        metadata={"authorization_id": str(grant.id), "expires_at": grant.expires_at.isoformat()},
+    )
+    db.commit()
+    return {
+        "data": AgentUninstallAuthorizationRead(
+            id=grant.id, authorization_code=code, expires_at=grant.expires_at
+        ).model_dump()
+    }
+
+
+@router.post(
+    "/employees/id/{employee_id}/devices/{device_id}/agent-uninstall-authorizations/{authorization_id}/revoke",
+    status_code=status.HTTP_204_NO_CONTENT,
+    dependencies=[Depends(require_recent_mfa)],
+)
+def revoke_agent_uninstall_authorization(
+    employee_id: uuid.UUID,
+    device_id: uuid.UUID,
+    authorization_id: uuid.UUID,
+    request: Request,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_super_admin),
+):
+    employee, device = scoped_employee_device(db, user, employee_id, device_id)
+    grant = db.scalar(
+        select(AgentUninstallAuthorization)
+        .where(
+            AgentUninstallAuthorization.id == authorization_id,
+            AgentUninstallAuthorization.device_id == device.id,
+        )
+        .with_for_update()
+    )
+    if not grant:
+        raise HTTPException(
+            status.HTTP_404_NOT_FOUND,
+            {"code": "authorization_not_found", "message": "Authorization was not found"},
+        )
+    if (
+        grant.used_at
+        or grant.revoked_at
+        or service.utc_aware(grant.expires_at) <= datetime.now(UTC)
+    ):
+        raise HTTPException(
+            status.HTTP_409_CONFLICT,
+            {"code": "authorization_not_active", "message": "Authorization is no longer active"},
+        )
+    grant.revoked_at = datetime.now(UTC)
+    record_audit(
+        db,
+        action="agent.uninstall_authorization_revoked",
+        actor=user,
+        target_type="device",
+        target_id=str(device.id),
+        department_id=employee.department_id,
+        source_ip=request_ip(request),
+        metadata={"authorization_id": str(grant.id)},
+    )
+    db.commit()
+
+
 @router.put("/devices/{device_id}/assignment")
 def update_assignment(
     device_id: uuid.UUID,
@@ -749,6 +1252,9 @@ def update_assignment(
     record_audit(
         db,
         action="device.assignment_updated",
+        department_id=assignment.department_id
+        if not current or current.department_id == assignment.department_id
+        else None,
         actor=user,
         target_type="device",
         target_id=str(device.id),

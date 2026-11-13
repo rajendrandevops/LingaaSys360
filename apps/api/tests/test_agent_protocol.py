@@ -3,6 +3,7 @@ from uuid import UUID
 
 from sqlalchemy import select
 
+from app.core.config import get_settings
 from app.core.security import hash_password, hash_token
 from app.domains.auth.service import BASE_PERMISSIONS, utc_aware
 from app.models.entities import AgentEnrollment, AgentHeartbeat, Device, Permission, Role, User
@@ -393,7 +394,11 @@ def test_online_offline_status_uses_server_last_seen(authenticated):
 
     with session_factory() as db:
         device = db.get(Device, UUID(consumed["device_id"]))
-        device.last_seen_at = datetime.now(UTC) - timedelta(minutes=10)
+        # Stay beyond the offline boundary instead of depending on clock jitter
+        # around exactly two configured threshold windows.
+        device.last_seen_at = datetime.now(UTC) - timedelta(
+            seconds=2 * get_settings().agent_offline_threshold_seconds + 60
+        )
         device.connection_status = "online"
         db.commit()
 
@@ -410,6 +415,32 @@ def test_online_offline_status_uses_server_last_seen(authenticated):
     assert refreshed.json()["data"]["connection_status"] == "online"
 
 
+def test_same_clock_tick_heartbeats_preserve_latest_health(authenticated, monkeypatch):
+    from app.domains.devices import service
+
+    client, sessions, headers = authenticated
+    consumed = consume_enrollment(client, create_enrollment_token(client, headers))
+    fixed = datetime.now(UTC)
+
+    class FixedClock:
+        @staticmethod
+        def now(tz):
+            return fixed
+
+    monkeypatch.setattr(service, "datetime", FixedClock)
+    payload = heartbeat_payload(inventory_status="current", service_status="running",
+                                policy_sync_status="not_supported", queue_depth=0)
+    agent = agent_headers(consumed["agent_credential"])
+    assert client.post("/api/v1/agent/heartbeat", headers=agent, json=payload).status_code == 200
+    payload["inventory_status"] = "error"
+    assert client.post("/api/v1/agent/heartbeat", headers=agent, json=payload).status_code == 200
+    with sessions() as db:
+        receipts = list(db.scalars(select(AgentHeartbeat).order_by(AgentHeartbeat.received_at)))
+        assert len(receipts) == 2 and receipts[1].received_at > receipts[0].received_at
+    detail = client.get(f"/api/v1/devices/{consumed['device_id']}", headers=headers)
+    assert detail.json()["data"]["agent_health"] == "error"
+
+
 def test_device_reads_do_not_write_status_and_distinguish_missing_heartbeat(authenticated):
     client, session_factory, headers = authenticated
     consumed = consume_enrollment(client, create_enrollment_token(client, headers))
@@ -421,7 +452,8 @@ def test_device_reads_do_not_write_status_and_distinguish_missing_heartbeat(auth
     summary = client.get("/api/v1/monitoring/summary", headers=headers)
     assert summary.status_code == 200
     assert summary.json()["data"]["never_connected_devices"] == 1
-    assert summary.json()["data"]["offline_devices"] == 0
+    # The Offline card consistently includes every non-online device, including never connected.
+    assert summary.json()["data"]["offline_devices"] == 1
 
     with session_factory() as db:
         device = db.get(Device, device_id)

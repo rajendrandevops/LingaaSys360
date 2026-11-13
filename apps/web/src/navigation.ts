@@ -35,8 +35,8 @@ export const pages: Record<PageId, PageDefinition> = {
   },
   'live-view': {
     label: 'Live View',
-    group: 'Overview',
-    icon: 'devices',
+    group: 'Monitoring',
+    icon: 'live',
     description:
       'Open a secure session with a managed device when the service is connected.',
   },
@@ -67,7 +67,7 @@ export const pages: Record<PageId, PageDefinition> = {
   screenshots: {
     label: 'Screenshots',
     group: 'Monitoring',
-    icon: 'layers',
+    icon: 'image',
     description: 'Captured images under an approved screenshot policy.',
   },
   'apps-urls': {
@@ -79,7 +79,7 @@ export const pages: Record<PageId, PageDefinition> = {
   'usb-events': {
     label: 'USB Events',
     group: 'Monitoring',
-    icon: 'devices',
+    icon: 'usb',
     description: 'USB connection and removal events.',
   },
   attendance: {
@@ -116,20 +116,20 @@ export const pages: Record<PageId, PageDefinition> = {
   'user-management': {
     label: 'Users',
     group: 'Administration',
-    icon: 'people',
+    icon: 'user',
     description: 'Administrative user accounts.',
   },
   'roles-permissions': {
     label: 'Roles & Permissions',
     group: 'Administration',
-    icon: 'policies',
+    icon: 'roles',
     description: 'Role-based access design.',
   },
   'agent-management': {
     label: 'Agent Management',
     group: 'Administration',
-    icon: 'devices',
-    description: 'Enrollment, deployment, versions, and health.',
+    icon: 'agent',
+    description: 'Agent releases, enrollment and deployment readiness.',
   },
   settings: {
     label: 'Settings',
@@ -140,22 +140,23 @@ export const pages: Record<PageId, PageDefinition> = {
   'audit-logs': {
     label: 'Audit Log',
     group: 'Administration',
-    icon: 'reports',
+    icon: 'audit',
     description: 'Administrative and monitoring access history.',
   },
   account: {
     label: 'Account Security',
     group: 'Administration',
-    icon: 'settings',
+    icon: 'lock',
     description: 'Account, password, second factor, and sessions.',
   },
 };
 export const navigation: { label: string; items: PageId[] }[] = [
-  { label: 'Overview', items: ['dashboard', 'live-view'] },
+  { label: 'Overview', items: ['dashboard'] },
   { label: 'Organization', items: ['departments', 'employees', 'devices'] },
   {
     label: 'Monitoring',
     items: [
+      'live-view',
       'activity',
       'screenshots',
       'apps-urls',

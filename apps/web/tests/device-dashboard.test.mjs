@@ -14,9 +14,8 @@ const { outputText } = ts.transpileModule(source, {
     target: ts.ScriptTarget.ES2022,
   },
 });
-const { countDeviceViews, deviceMatchesView, deviceViews } = await import(
-  `data:text/javascript,${encodeURIComponent(outputText)}`
-);
+const { countDeviceViews, deviceMatchesView, deviceViews, dashboardViews } =
+  await import(`data:text/javascript,${encodeURIComponent(outputText)}`);
 
 const device = (assignment, connectionStatus, extra = {}) => ({
   assignment,
@@ -30,6 +29,12 @@ const device = (assignment, connectionStatus, extra = {}) => ({
 });
 
 test('assignment and server connectivity categories classify independently', () => {
+  assert.deepEqual(dashboardViews, [
+    'All Devices',
+    'Assigned',
+    'Online',
+    'Offline',
+  ]);
   const devices = [
     device({ employeeId: 'one' }, 'Online'),
     device(null, 'Offline'),
@@ -39,12 +44,13 @@ test('assignment and server connectivity categories classify independently', () 
   const counts = countDeviceViews(devices);
   assert.deepEqual(
     deviceViews.map((view) => counts[view]),
-    [4, 2, 2, 1, 1, 1, 1, 0],
+    [4, 2, 2, 1, 3, 1, 1, 0],
   );
   assert.equal(deviceMatchesView(devices[3], 'Never Connected'), true);
-  assert.equal(deviceMatchesView(devices[3], 'Offline'), false);
+  assert.equal(deviceMatchesView(devices[3], 'Offline'), true);
   assert.equal(countDeviceViews([])['All Devices'], 0);
-  assert.equal(deviceMatchesView(device(null, 'Unknown'), 'Offline'), false);
+  assert.equal(deviceMatchesView(device(null, 'Unknown'), 'Offline'), true);
+  assert.equal(counts.Online + counts.Offline, counts['All Devices']);
 });
 
 test('attention may overlap assignment and connectivity and needs no heartbeat calculation', () => {

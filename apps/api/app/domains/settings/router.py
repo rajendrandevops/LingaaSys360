@@ -11,6 +11,7 @@ from app.core.audit import record_audit
 from app.core.database import get_db
 from app.core.security import protect_secret
 from app.domains.auth.dependencies import get_current_session, request_ip, require_permissions
+from app.domains.auth.freshness import require_recent_mfa_for_mutation
 from app.domains.auth.service import session_expiry_for, session_timeout_minutes
 from app.domains.notifications.service import (
     EffectiveSmtpConfiguration,
@@ -33,7 +34,7 @@ from app.models.entities import (
     User,
 )
 
-router = APIRouter(tags=["settings"])
+router = APIRouter(tags=["settings"], dependencies=[Depends(require_recent_mfa_for_mutation)])
 ALLOWED_LOGOS = {
     "image/png": (b"\x89PNG\r\n\x1a\n",),
     "image/jpeg": (b"\xff\xd8\xff",),
@@ -42,13 +43,13 @@ ALLOWED_LOGOS = {
 MAX_LOGO_BYTES = 5 * 1024 * 1024
 
 
-def organization(db: Session) -> OrganizationProfile:
+def organization(db: Session, *, create: bool = False) -> OrganizationProfile:
     profile = db.scalar(select(OrganizationProfile).limit(1))
     if not profile:
-        profile = OrganizationProfile()
-        db.add(profile)
-        db.commit()
-        db.refresh(profile)
+        profile = OrganizationProfile(name="LingaaSys360", timezone="Asia/Kolkata")
+        if create:
+            db.add(profile)
+            db.flush()
     return profile
 
 
@@ -96,7 +97,7 @@ def update_organization(
     db: Session = Depends(get_db),
     user: User = Depends(require_permissions("organization_settings:configure")),
 ):
-    profile = organization(db)
+    profile = organization(db, create=True)
     profile.name = payload.name.strip()
     profile.contact_email = str(payload.contact_email).lower() if payload.contact_email else None
     profile.timezone = payload.timezone.strip()
@@ -144,7 +145,7 @@ async def upload_logo(
             {"code": "logo_content_invalid", "message": "The image content is invalid."},
         )
     filename = re.sub(r"[^A-Za-z0-9._-]", "_", image.filename or "logo")[:180]
-    profile = organization(db)
+    profile = organization(db, create=True)
     profile.logo_content = content
     profile.logo_content_type = content_type
     profile.logo_filename = filename
@@ -171,7 +172,7 @@ def delete_logo(
 ):
     if not user.is_super_admin:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "Only a Super Admin can change branding")
-    profile = organization(db)
+    profile = organization(db, create=True)
     profile.logo_content = None
     profile.logo_content_type = None
     profile.logo_filename = None

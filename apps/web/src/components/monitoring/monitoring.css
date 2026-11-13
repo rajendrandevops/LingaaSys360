@@ -1,0 +1,357 @@
+.monitoring-page {
+  min-width: 0;
+}
+.monitoring-page .ops-panel {
+  min-width: 0;
+}
+.monitoring-page button:not(.ops-primary):not(.ops-danger),
+.monitoring-dialog button:not(.ops-primary):not(.ops-danger) {
+  min-height: 40px;
+  padding: 0.5rem 0.8rem;
+  border: 1px solid var(--line);
+  border-radius: 0.65rem;
+  background: var(--surface);
+  color: var(--ink);
+  font: inherit;
+  cursor: pointer;
+}
+.monitoring-page button:disabled,
+.monitoring-dialog button:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+.monitoring-page :is(button, input, select, textarea, a):focus-visible,
+.monitoring-dialog :is(button, input, select, textarea, a):focus-visible {
+  outline: 3px solid var(--teal);
+  outline-offset: 3px;
+}
+.monitoring-page .ops-tabs {
+  margin-bottom: 1rem;
+}
+.monitoring-page .ops-tabs button[aria-pressed='true'] {
+  border-bottom: 3px solid var(--teal);
+  color: var(--teal);
+}
+.monitoring-productivity-views button[aria-pressed='true'] {
+  border-bottom: 3px solid var(--teal);
+  color: var(--teal);
+}
+.monitoring-page .ops-filters {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr));
+}
+.monitoring-page .ops-filters label {
+  min-width: 0;
+}
+.monitoring-toolbar {
+  margin-block: 1rem;
+}
+.monitoring-notice {
+  margin-block: 1rem;
+}
+.monitoring-page .product-callout p {
+  margin: 0;
+  line-height: 1.5;
+}
+.monitoring-page .monitoring-table {
+  width: 100%;
+}
+.monitoring-table table {
+  table-layout: fixed;
+  white-space: normal;
+}
+.monitoring-table :is(td, th) {
+  overflow-wrap: anywhere;
+  vertical-align: top;
+}
+.monitoring-table caption {
+  text-align: left;
+  padding-block: 0.75rem;
+  color: var(--muted);
+}
+.monitoring-table small {
+  display: block;
+  margin-top: 0.4rem;
+  color: var(--muted);
+}
+.monitoring-id {
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+.monitoring-row-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+.monitoring-timeline {
+  list-style: none;
+  margin: 1rem 0;
+  padding: 0 0 0 1rem;
+  border-left: 2px solid var(--line);
+}
+.monitoring-timeline li {
+  position: relative;
+  padding: 0.4rem 0.8rem 1rem;
+  overflow-wrap: anywhere;
+  border-bottom: 1px solid var(--line);
+}
+.monitoring-timeline li::before {
+  content: '';
+  position: absolute;
+  width: 0.6rem;
+  height: 0.6rem;
+  border-radius: 50%;
+  background: var(--teal);
+  left: -1.35rem;
+  top: 0.9rem;
+}
+.monitoring-timeline h3 {
+  font-size: 1rem;
+}
+.monitoring-gallery {
+  list-style: none;
+  padding: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 270px), 1fr));
+  gap: 1rem;
+}
+.monitoring-gallery li {
+  padding: 1rem;
+  border: 1px solid var(--line);
+  border-radius: 0.8rem;
+  min-width: 0;
+}
+.monitoring-gallery h3 {
+  font-size: 0.95rem;
+}
+.monitoring-gallery p {
+  font-size: 0.85rem;
+}
+.monitoring-media-placeholder {
+  display: grid;
+  place-items: center;
+  min-height: 100px;
+  border-radius: 0.6rem;
+  background: color-mix(in srgb, var(--teal) 7%, var(--surface));
+  color: var(--muted);
+}
+.monitoring-image {
+  display: block;
+  max-width: 100%;
+  max-height: 65vh;
+  object-fit: contain;
+  margin: 1rem auto;
+}
+.monitoring-dialog {
+  width: min(720px, calc(100vw - 2rem));
+}
+.monitoring-dialog__heading {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 1rem;
+  margin-bottom: 1rem;
+}
+.monitoring-dialog p {
+  line-height: 1.5;
+}
+.monitoring-details {
+  display: grid;
+  grid-template-columns: minmax(100px, 1fr) minmax(0, 2fr);
+  gap: 0.7rem;
+}
+.monitoring-details dt {
+  color: var(--muted);
+}
+.monitoring-details dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.monitoring-chart {
+  margin: 1rem 0;
+  padding: 1rem;
+  border: 1px solid var(--line);
+  border-radius: 0.8rem;
+}
+.monitoring-chart figcaption {
+  font-weight: 700;
+  margin-bottom: 1rem;
+}
+.monitoring-chart > div {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+  align-items: center;
+  gap: 1rem;
+  padding-block: 0.5rem;
+}
+.monitoring-chart meter {
+  width: 100%;
+  height: 1.3rem;
+  accent-color: var(--teal);
+}
+.monitoring-chart meter::-webkit-meter-bar {
+  background: var(--surface-soft);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+}
+.monitoring-chart meter::-webkit-meter-optimum-value {
+  background: var(--tone-teal);
+  border-radius: 999px;
+}
+.monitoring-chart meter::-moz-meter-bar {
+  background: var(--tone-teal);
+  border-radius: 999px;
+}
+.monitoring-sort {
+  display: grid;
+  gap: 0.5rem;
+  max-width: 32rem;
+  margin-block: 1rem;
+}
+.monitoring-form {
+  display: grid;
+  gap: 1rem;
+  margin-block: 1rem;
+}
+.monitoring-form label {
+  display: grid;
+  gap: 0.5rem;
+  font-size: var(--font-size-label);
+  font-weight: var(--font-weight-label);
+}
+.monitoring-page textarea,
+.monitoring-dialog textarea {
+  width: 100%;
+  min-height: 90px;
+  resize: vertical;
+  border: 1px solid var(--line);
+  border-radius: 0.6rem;
+  padding: 0.7rem;
+  background: var(--surface);
+  color: var(--ink);
+  font: var(--font-control);
+}
+.monitoring-dialog fieldset {
+  min-width: 0;
+  border: 1px solid var(--line);
+  border-radius: 0.6rem;
+  padding: 0.8rem;
+  display: grid;
+  gap: 0.8rem;
+}
+.monitoring-limitations {
+  margin-block: 1rem;
+  overflow-wrap: anywhere;
+}
+.monitoring-page .ops-check,
+.monitoring-dialog .ops-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.6rem;
+}
+.monitoring-page .ops-check input,
+.monitoring-dialog .ops-check input {
+  width: 18px;
+  height: 18px;
+  min-height: 18px;
+  flex-shrink: 0;
+}
+@media (max-width: 700px) {
+  .monitoring-table table,
+  .monitoring-table tbody,
+  .monitoring-table tr,
+  .monitoring-table td,
+  .monitoring-table tbody th {
+    display: block;
+    width: 100%;
+  }
+  .monitoring-table thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  .monitoring-table tr {
+    padding-block: 0.5rem;
+    border-bottom: 2px solid var(--line);
+  }
+  .monitoring-table :is(td, th) {
+    padding: 0.5rem;
+    border: 0;
+  }
+  .monitoring-details {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0.3rem;
+  }
+  .monitoring-details dd {
+    margin-bottom: 0.7rem;
+  }
+  .monitoring-chart > div {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+/* Keep observation summaries readable without changing their values or aggregation. */
+.monitoring-page .ops-metrics {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.monitoring-page .ops-metrics > div {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.monitoring-page .ops-metrics strong {
+  font-variant-numeric: tabular-nums;
+}
+.monitoring-page .monitoring-analytics-table table {
+  min-width: 42rem;
+  display: table;
+}
+.monitoring-page .monitoring-analytics-table thead {
+  position: static;
+  display: table-header-group;
+  width: auto;
+  height: auto;
+  overflow: visible;
+  clip-path: none;
+}
+.monitoring-page .monitoring-analytics-table tbody {
+  display: table-row-group;
+}
+.monitoring-page .monitoring-analytics-table tr {
+  display: table-row;
+}
+.monitoring-page .monitoring-analytics-table :is(th, td) {
+  display: table-cell;
+  width: auto;
+  padding: 0.8rem;
+}
+.monitoring-page .monitoring-analytics-table th:nth-child(2) {
+  width: 55%;
+}
+.monitoring-page .monitoring-analytics-table:focus-visible {
+  outline: 3px solid var(--teal);
+  outline-offset: 3px;
+}
+.monitoring-chart {
+  min-width: 0;
+}
+@media (min-width: 1100px) {
+  .monitoring-page .ops-metrics {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+@media (max-width: 480px) {
+  .monitoring-page .ops-metrics {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.monitoring-productivity-views {
+  flex-wrap: wrap;
+  overflow: visible;
+  gap: 0.5rem;
+}
+.monitoring-productivity-views button {
+  min-height: 42px;
+}

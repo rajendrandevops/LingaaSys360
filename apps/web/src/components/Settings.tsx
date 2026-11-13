@@ -1,9 +1,11 @@
+import { Icon } from './ui';
 import QRCode from 'qrcode';
+import PasskeySecurity from './PasskeySecurity';
+import EmailTransportForm from './EmailTransportForm';
 import { useEffect, useRef, useState, type FormEvent, type Ref } from 'react';
 import {
   api,
   apiErrorMessage,
-  assetUrl,
   type AdminUser,
   type EmailConfiguration,
 } from '../lib/api/client';
@@ -19,7 +21,6 @@ import { useToast } from './Toast';
 import './operations.css';
 type Section =
   | 'organization'
-  | 'branding'
   | 'security'
   | 'privacy'
   | 'agent'
@@ -27,7 +28,6 @@ type Section =
   | 'retention';
 const sections: { id: Section; label: string }[] = [
   { id: 'organization', label: 'Organization' },
-  { id: 'branding', label: 'Branding' },
   { id: 'security', label: 'Security' },
   { id: 'privacy', label: 'Monitoring & Privacy' },
   { id: 'agent', label: 'Agent' },
@@ -46,25 +46,22 @@ function SettingsSection({
   section,
   headingRef,
   currentUser,
-  logo,
-  onLogoChange,
   onOrganizationNameChange,
   theme,
   onThemeChange,
+  onSessionsRevoked,
 }: {
   section: Section;
   headingRef: Ref<HTMLHeadingElement>;
   currentUser: AdminUser | null;
-  logo: string | null;
-  onLogoChange: (logo: string | null) => void;
   onOrganizationNameChange: (name: string) => void;
   theme: 'light' | 'dark';
   onThemeChange: (theme: 'light' | 'dark') => void;
+  onSessionsRevoked: (codes: string[]) => void;
 }) {
   const can = (permission: string) => canPerform(currentUser, permission);
   const canSee = (item: Section) => {
     if (item === 'security') return true;
-    if (item === 'branding') return Boolean(currentUser?.is_super_admin);
     if (item === 'notifications') return can('notification_settings:view');
     if (item === 'agent') return can('agents:view');
     return can('organization_settings:view');
@@ -86,7 +83,12 @@ function SettingsSection({
     factorMethod: '' as '' | 'Authenticator App',
     factorCode: '',
   });
+  const mandatoryMfa = Boolean(
+    currentUser?.is_super_admin || currentUser?.two_factor_required,
+  );
+  const passkeyActive = currentUser?.two_factor_method === 'webauthn';
   const [securityBusy, setSecurityBusy] = useState(false);
+  const [totpActive, setTotpActive] = useState(false);
   const [totpQr, setTotpQr] = useState('');
   const [recoveryCodes, setRecoveryCodes] = useState<string[]>([]);
   const [disableTotpRequested, setDisableTotpRequested] = useState(false);
@@ -98,7 +100,6 @@ function SettingsSection({
     usbMonitoring: false,
     retention: '90',
   });
-  const [logoError, setLogoError] = useState('');
   const [emailConfig, setEmailConfig] = useState<EmailConfiguration | null>(
     null,
   );
@@ -141,15 +142,11 @@ function SettingsSection({
   const viewSecurity = can('security_settings:view');
   const viewNotifications = can('notification_settings:view');
   const viewAgent = can('agents:view');
-  const rootUser = Boolean(currentUser?.is_super_admin);
   useEffect(() => {
     let current = true;
     async function load() {
       try {
-        if (
-          (section === 'organization' && viewOrganization) ||
-          (section === 'branding' && rootUser)
-        ) {
+        if (section === 'organization' && viewOrganization) {
           const profile = await api.organization();
           if (!current) return;
           setOrganization({
@@ -157,14 +154,6 @@ function SettingsSection({
             contactEmail: profile.contact_email ?? '',
             timezone: profile.timezone,
           });
-          if (section === 'branding')
-            onLogoChange(
-              profile.logo_url
-                ? assetUrl(profile.logo_url) +
-                    '?v=' +
-                    encodeURIComponent(profile.updated_at)
-                : null,
-            );
         }
         if (
           (section === 'privacy' || section === 'retention') &&
@@ -191,6 +180,7 @@ function SettingsSection({
             api.totpStatus(),
           ]);
           if (!current) return;
+          setTotpActive(status.status === 'enabled');
           setSecurity((value) => ({
             ...value,
             ...(saved
@@ -223,52 +213,8 @@ function SettingsSection({
     viewSecurity,
     viewNotifications,
     viewAgent,
-    rootUser,
     loadAttempt,
   ]);
-  async function upload(file?: File) {
-    if (!file || !rootUser || !can('organization_settings:configure')) return;
-    if (file.size > 5 * 1024 * 1024) {
-      setLogoError('Logo exceeds 5 MB.');
-      return;
-    }
-    if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) {
-      setLogoError('Choose a PNG, JPEG, or WEBP image.');
-      return;
-    }
-    if (!beginSave()) return;
-    setLogoError('');
-    try {
-      const profile = await api.uploadLogo(file);
-      onLogoChange(
-        profile.logo_url
-          ? assetUrl(profile.logo_url) +
-              '?v=' +
-              encodeURIComponent(profile.updated_at)
-          : null,
-      );
-      setLogoError('');
-      message('Branding saved securely for all authorized sessions.');
-    } catch (error) {
-      setLogoError(apiErrorMessage(error));
-      message(apiErrorMessage(error), 'error');
-    } finally {
-      endSave();
-    }
-  }
-  async function removeLogo() {
-    if (!rootUser || !can('organization_settings:configure') || !beginSave())
-      return;
-    try {
-      await api.deleteLogo();
-      onLogoChange(null);
-      message('Default branding restored.');
-    } catch (error) {
-      message(apiErrorMessage(error), 'error');
-    } finally {
-      endSave();
-    }
-  }
   async function saveOrganization(event: FormEvent) {
     event.preventDefault();
     if (!can('organization_settings:configure')) return;
@@ -346,13 +292,14 @@ function SettingsSection({
     if (!currentUser || !beginSave()) return;
     setSecurityBusy(true);
     try {
-      await api.cancelTotp();
+      const result = await api.cancelTotp();
+      setTotpActive(result.status === 'enabled');
       setTotpQr('');
       setRecoveryCodes([]);
       setSecurity((value) => ({
         ...value,
-        factorState: 'Not configured',
-        factorMethod: '',
+        factorState: totpStatusLabel(result.status),
+        factorMethod: result.status === 'enabled' ? 'Authenticator App' : '',
         factorCode: '',
       }));
       message('Authenticator setup canceled.');
@@ -373,6 +320,7 @@ function SettingsSection({
     setSecurityBusy(true);
     try {
       const result = await api.verifyTotp(security.factorCode);
+      setTotpActive(true);
       setRecoveryCodes(result.recovery_codes);
       setSecurity((value) => ({
         ...value,
@@ -399,6 +347,7 @@ function SettingsSection({
     setSecurityBusy(true);
     try {
       await api.disableTotp(disableTotpCode);
+      setTotpActive(false);
       setDisableTotpRequested(false);
       setDisableTotpCode('');
       setTotpQr('');
@@ -484,14 +433,11 @@ function SettingsSection({
     }
   }
   const canEditSection =
-    section === 'organization' ||
-    section === 'privacy' ||
-    section === 'branding'
-      ? can('organization_settings:configure') &&
-        (section !== 'branding' || rootUser)
+    section === 'organization' || section === 'privacy'
+      ? can('organization_settings:configure')
       : true;
   return (
-    <div className="ops">
+    <div className="ops settings-workspace">
       <div className="ops__heading">
         <div>
           <p className="page__eyebrow">ADMINISTRATION / SETTINGS</p>
@@ -573,7 +519,6 @@ function SettingsSection({
                 <legend className="sr-only">Settings controls</legend>
                 {section === 'organization' && canSee('organization') && (
                   <form className="product-form" onSubmit={saveOrganization}>
-                    <h2>Organization Profile</h2>
                     <label>
                       Organization Name
                       <input
@@ -603,6 +548,7 @@ function SettingsSection({
                     <label>
                       Timezone
                       <select
+                        aria-label="Timezone"
                         value={organization.timezone}
                         onChange={(event) =>
                           setOrganization({
@@ -611,7 +557,18 @@ function SettingsSection({
                           })
                         }
                       >
-                        <option>Asia/Kolkata</option>
+                        {[
+                          ...new Set([
+                            'Asia/Kolkata',
+                            'UTC',
+                            'America/Los_Angeles',
+                            'America/New_York',
+                            'Europe/London',
+                            organization.timezone,
+                          ]),
+                        ].map((timezone) => (
+                          <option key={timezone}>{timezone}</option>
+                        ))}
                       </select>
                     </label>
                     <label>
@@ -634,158 +591,199 @@ function SettingsSection({
                     </button>
                   </form>
                 )}
-                {section === 'branding' && canSee('branding') && (
-                  <div className="product-form">
-                    <h2>Branding</h2>
-                    <p>Use a logo in the sidebar and future sign-in screen.</p>
-                    <div className="product-logo">
-                      {logo ? (
-                        <img src={logo} alt="Configured LingaaSys360 logo" />
-                      ) : (
-                        <span>LingaaSys360</span>
-                      )}
-                    </div>
-                    <label>
-                      Logo image (PNG, JPEG, or WEBP · max 5 MB)
-                      <input
-                        type="file"
-                        accept="image/png,image/jpeg,image/webp"
-                        onChange={(event) => upload(event.target.files?.[0])}
-                      />
-                    </label>
-                    {logoError && (
-                      <p role="alert" className="ops-error">
-                        {logoError}
-                      </p>
-                    )}
-                    <button type="button" onClick={() => void removeLogo()}>
-                      Restore default branding
-                    </button>
-                  </div>
-                )}
                 {section === 'security' && (
-                  <div className="product-form">
-                    <h2>Two-Factor Authentication</h2>
-                    <p>
-                      Status: <strong>{security.factorState}</strong>
-                    </p>
-                    <div
-                      className="product-choice"
-                      role="group"
-                      aria-label="Authenticator App"
-                    >
-                      <strong>Authenticator App</strong>
-                      <span>
-                        Use Google Authenticator, Microsoft Authenticator,
-                        1Password, Bitwarden, or another compatible TOTP app.
-                      </span>
-                      <span>
+                  <div className="product-form security-workspace">
+                    <div className="security-overview">
+                      <div>
+                        <h2>Two-Factor Authentication</h2>
+                        <p>
+                          Protect your account with a verified second factor.
+                        </p>
+                      </div>
+                      <p className="security-status">
                         Status:{' '}
                         <strong>
-                          {security.factorState === 'Enabled'
+                          {passkeyActive || totpActive
                             ? 'Enabled'
-                            : security.factorState === 'Verification required'
-                              ? 'Verification pending'
-                              : security.factorState === 'Setup incomplete'
-                                ? 'Setup incomplete'
-                                : 'Not configured'}
+                            : security.factorState}
                         </strong>
-                      </span>
-                      {security.factorState !== 'Enabled' &&
+                        {mandatoryMfa &&
+                          (currentUser?.is_super_admin
+                            ? ' - Required for Super Admin'
+                            : ' - Required by account policy')}
+                      </p>
+                    </div>
+                    <p className="mfa-policy-note">
+                      {mandatoryMfa
+                        ? 'Direct disabling is restricted by policy. At least one verified authentication method must remain active. Replace your authenticator or switch to an available method.'
+                        : 'Manage your selected verification method and recovery options.'}
+                    </p>
+                    <div className="authentication-methods">
+                      {!passkeyActive && (
+                        <div
+                          className="product-choice mfa-method"
+                          role="group"
+                          aria-label="Authenticator App"
+                        >
+                          <span className="method-symbol" aria-hidden="true">
+                            <Icon name="devices" />
+                          </span>
+                          {totpActive && (
+                            <span className="endpoint-badge endpoint-badge--online method-state">
+                              Active
+                            </span>
+                          )}
+                          <h3>
+                            {totpActive
+                              ? 'Current method: Authenticator App'
+                              : 'Authenticator App'}
+                          </h3>
+                          <p>
+                            Use a rotating verification code from a compatible
+                            authenticator.
+                          </p>
+                          {currentUser?.two_factor_method !== 'webauthn' &&
+                            security.factorState === 'Not configured' && (
+                              <button
+                                type="button"
+                                className="ops-primary"
+                                disabled={securityBusy}
+                                onClick={() => void startAuthenticatorSetup()}
+                              >
+                                Enable Authenticator App
+                              </button>
+                            )}
+                          {security.factorState === 'Enabled' && (
+                            <div className="mfa-method-actions">
+                              <button
+                                type="button"
+                                className="ops-primary"
+                                disabled={securityBusy}
+                                onClick={() => void startAuthenticatorSetup()}
+                              >
+                                Replace authenticator
+                              </button>
+                              <p>
+                                Sign in with MFA within the last five minutes
+                                before replacing your authenticator. Your
+                                current method stays active until the
+                                replacement is verified.
+                              </p>
+                              {!disableTotpRequested ? (
+                                <>
+                                  {!mandatoryMfa && (
+                                    <button
+                                      type="button"
+                                      className="ops-danger"
+                                      disabled={securityBusy}
+                                      onClick={() => {
+                                        setDisableTotpRequested(true);
+                                        setDisableTotpCode('');
+                                      }}
+                                    >
+                                      Disable Authenticator App
+                                    </button>
+                                  )}
+                                </>
+                              ) : (
+                                <>
+                                  <h3>Disable Authenticator App</h3>
+                                  <p>
+                                    Enter the current six-digit code from your
+                                    authenticator app to confirm.
+                                  </p>
+                                  <label>
+                                    Current code
+                                    <input
+                                      inputMode="numeric"
+                                      maxLength={6}
+                                      value={disableTotpCode}
+                                      onChange={(event) =>
+                                        setDisableTotpCode(
+                                          event.target.value.replace(/\D/g, ''),
+                                        )
+                                      }
+                                    />
+                                  </label>
+                                  <div className="ops-actions">
+                                    <button
+                                      type="button"
+                                      disabled={securityBusy}
+                                      onClick={() => {
+                                        setDisableTotpRequested(false);
+                                        setDisableTotpCode('');
+                                      }}
+                                    >
+                                      Cancel
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="ops-danger"
+                                      disabled={securityBusy}
+                                      onClick={() =>
+                                        void disableAuthenticatorApp()
+                                      }
+                                    >
+                                      Verify and Disable
+                                    </button>
+                                  </div>
+                                </>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      )}
+                      {!totpQr &&
                         security.factorState !== 'Verification required' && (
-                          <button
-                            type="button"
-                            className="ops-primary"
-                            disabled={securityBusy}
-                            onClick={() => void startAuthenticatorSetup()}
-                          >
-                            {security.factorState === 'Setup incomplete'
-                              ? 'Restart Setup'
-                              : 'Enable Authenticator App'}
-                          </button>
+                          <PasskeySecurity
+                            onSessionsRevoked={onSessionsRevoked}
+                            method={
+                              passkeyActive
+                                ? 'webauthn'
+                                : security.factorState === 'Enabled'
+                                  ? 'totp'
+                                  : null
+                            }
+                          />
                         )}
                     </div>
-                    {security.factorState === 'Enabled' && (
-                      <div className="product-callout">
-                        <h3>Authenticator App</h3>
-                        <button
-                          type="button"
-                          disabled={securityBusy}
-                          onClick={() => void startAuthenticatorSetup()}
-                        >
-                          Replace authenticator
-                        </button>
-                        {!disableTotpRequested ? (
-                          <>
-                            <p>
-                              Sign-in now requires a valid authenticator code
-                              before an application session is created.
-                            </p>
-                            {currentUser?.two_factor_required && (
-                              <p>
-                                Your administrator requires MFA. Contact your
-                                administrator for factor recovery.
-                              </p>
-                            )}
-                            <button
-                              type="button"
-                              className="ops-danger"
-                              disabled={
-                                securityBusy ||
-                                Boolean(currentUser?.two_factor_required)
-                              }
-                              onClick={() => {
-                                setDisableTotpRequested(true);
-                                setDisableTotpCode('');
-                              }}
-                            >
-                              Disable Authenticator App
-                            </button>
-                          </>
-                        ) : (
-                          <>
-                            <h3>Disable Authenticator App</h3>
-                            <p>
-                              Enter the current six-digit code from your
-                              authenticator app to confirm.
-                            </p>
-                            <label>
-                              Current code
-                              <input
-                                inputMode="numeric"
-                                maxLength={6}
-                                value={disableTotpCode}
-                                onChange={(event) =>
-                                  setDisableTotpCode(
-                                    event.target.value.replace(/\D/g, ''),
-                                  )
-                                }
-                              />
-                            </label>
-                            <div className="ops-actions">
-                              <button
-                                type="button"
-                                disabled={securityBusy}
-                                onClick={() => {
-                                  setDisableTotpRequested(false);
-                                  setDisableTotpCode('');
-                                }}
-                              >
-                                Cancel
-                              </button>
-                              <button
-                                type="button"
-                                className="ops-danger"
-                                disabled={securityBusy}
-                                onClick={() => void disableAuthenticatorApp()}
-                              >
-                                Verify and Disable
-                              </button>
-                            </div>
-                          </>
-                        )}
-                      </div>
-                    )}
+                    <p className="ops-hint security-recovery-note">
+                      Recovery codes appear only after successful verification.
+                      Store them privately. A successful method switch retires
+                      the previous method and revokes previous recovery codes
+                      and sessions.
+                    </p>
+                    <details
+                      className="method-switching"
+                      aria-label="How switching works"
+                    >
+                      <summary>How switching works</summary>
+                      <ol>
+                        <li>
+                          <strong>Verify your identity</strong>
+                          <span>
+                            Confirm your current method with recent MFA.
+                          </span>
+                        </li>
+                        <li>
+                          <strong>Register the new method</strong>
+                          <span>
+                            Set up and verify the replacement authenticator or
+                            security key.
+                          </span>
+                        </li>
+                        <li>
+                          <strong>Confirm switch</strong>
+                          <span>
+                            Only one primary MFA method is active at a time. The
+                            previous method stays active until the replacement
+                            is verified, then is retired. Previous recovery
+                            codes and sessions are revoked after a successful
+                            switch.
+                          </span>
+                        </li>
+                      </ol>
+                    </details>
                     {security.factorState === 'Setup incomplete' && (
                       <div className="product-callout">
                         <h3>Authenticator App Setup Incomplete</h3>
@@ -806,12 +804,21 @@ function SettingsSection({
                     )}
                     {security.factorState === 'Verification required' &&
                       totpQr && (
-                        <div className="product-callout">
+                        <div className="product-callout totp-setup">
                           <h3>Authenticator App Setup</h3>
+                          {totpActive && (
+                            <p role="status">
+                              Replacement in progress. Your current
+                              authenticator remains active; canceling keeps it
+                              unchanged.
+                            </p>
+                          )}
                           <p>
                             Scan this QR code with your authenticator app, then
                             enter the current six-digit code. TOTP becomes
                             enabled only after backend verification succeeds.
+                            This is a TOTP setup QR, separate from any browser
+                            passkey phone-pairing prompt.
                           </p>
                           {totpQr && (
                             <img
@@ -873,11 +880,19 @@ function SettingsSection({
                     {can('security_settings:view') && (
                       <>
                         <fieldset
-                          className="settings-fields product-form"
+                          className="settings-fields product-form security-session-fields"
                           disabled={!can('security_settings:configure')}
                         >
-                          <legend>Session and password policy</legend>
-                          <h2>Session Timeout</h2>
+                          <legend className="sr-only">
+                            Session and password policy
+                          </legend>
+                          <h2>Session and password policy</h2>
+                          <p>
+                            The Windows-local absolute lifetime is a separate
+                            operator-managed opt-in. This form changes the
+                            existing idle timeout only; it does not activate or
+                            extend an absolute deadline.
+                          </p>
                           <label>
                             Inactivity timeout
                             <select
@@ -1012,7 +1027,9 @@ function SettingsSection({
                       auditing before release.
                     </p>
                     {can('audit_logs:view') && (
-                      <a href="#/audit-logs">Open Audit Logs →</a>
+                      <a className="nav-action" href="#/audit-logs">
+                        Open Audit Logs →
+                      </a>
                     )}
                   </div>
                 )}
@@ -1023,10 +1040,7 @@ function SettingsSection({
                         <p className="ops-kicker">AVAILABLE NOW</p>
                         <h2>Agent Configuration</h2>
                       </div>
-                      <a
-                        className="ops-primary auth-link-button"
-                        href="#/agent-management"
-                      >
+                      <a className="nav-action" href="#/agent-management">
                         Open Agent Management
                       </a>
                     </div>
@@ -1037,96 +1051,75 @@ function SettingsSection({
                       from heartbeat records; monitoring collection is not
                       implemented.
                     </p>
-                    <div className="settings-capability-grid">
-                      <article className="settings-capability-card">
-                        <span className="ops-status">Managed surface</span>
-                        <h3>Enrollment & Distribution</h3>
-                        <p>
-                          Use Agent Management to create enrollment tokens and
-                          review published Windows artifacts.
-                        </p>
-                      </article>
-                      <article className="settings-capability-card">
-                        <span className="ops-status">
-                          Heartbeat connectivity only
-                        </span>
-                        <h3>Connectivity & Health</h3>
-                        <p>
-                          Devices shows stored heartbeat connectivity. Detailed
-                          endpoint health and monitoring telemetry are not yet
-                          available.
-                        </p>
-                      </article>
-                      <article className="settings-capability-card settings-capability-card--muted">
-                        <span className="ops-status">Not yet available</span>
-                        <h3>Runtime Monitoring Policies</h3>
-                        <p>
-                          Collection controls will appear only after the
-                          authorized agent collection model is implemented and
-                          tested.
-                        </p>
-                      </article>
-                    </div>
+                    <dl className="settings-status-list">
+                      <div>
+                        <dt>Device assignment & security</dt>
+                        <dd>
+                          Managed in the contextual Device Details drawer.
+                          Heartbeat status reflects the last received report.
+                        </dd>
+                      </div>
+                      <div>
+                        <dt>Runtime monitoring</dt>
+                        <dd>
+                          Unavailable. Saving a policy does not start endpoint
+                          collection.
+                        </dd>
+                      </div>
+                    </dl>
                   </div>
                 )}
                 {section === 'notifications' && canSee('notifications') && (
                   <div className="product-form settings-capability">
                     <div className="settings-section-head">
                       <div>
-                        <p className="ops-kicker">TRANSPORT STATUS</p>
+                        <p className="ops-kicker">EMAIL CONFIGURATION</p>
                         <h2>Notifications</h2>
                       </div>
-                      <a
-                        className="ops-primary auth-link-button"
-                        href="#/settings?section=security"
-                      >
-                        Review Security Settings
-                      </a>
                     </div>
                     <p>
-                      Email delivery is controlled by the backend configuration.
-                      This page shows safe capability status only and never
-                      renders SMTP credentials or secret values.
+                      Configure transport below. Stored secrets are never
+                      displayed. Email OTP and automatic alert delivery are not
+                      available in this release.
                     </p>
-                    <div className="settings-capability-grid">
-                      <article className="settings-capability-card">
-                        <span className="ops-status">
-                          {emailConfig?.source === 'server'
-                            ? 'Server managed'
-                            : 'Database managed'}
-                        </span>
-                        <h3>Email Transport</h3>
-                        <p>
-                          {emailConfig?.configured
-                            ? 'An email transport is configured. This does not enable alert delivery or email sign-in.'
-                            : 'No active email transport is available yet.'}
-                        </p>
-                      </article>
-                      <article className="settings-capability-card">
-                        <span className="ops-status">
-                          Not available in this release
-                        </span>
-                        <h3>Authentication Email</h3>
-                        <p>
-                          Email OTP is disabled in this release. Authenticator
-                          App is the supported second factor.
-                        </p>
-                      </article>
-                      <article className="settings-capability-card">
-                        <span className="ops-status">
-                          {emailConfig?.test_status
-                            ? emailConfig.test_status.replace('_', ' ')
+                    <dl className="settings-status-list">
+                      <div>
+                        <dt>Configuration source</dt>
+                        <dd>
+                          {emailConfig
+                            ? emailConfig.source === 'server'
+                              ? 'Server managed'
+                              : 'Database managed'
                             : 'Not loaded'}
-                        </span>
-                        <h3>Delivery Test</h3>
-                        <p>
+                        </dd>
+                      </div>
+                      <div>
+                        <dt>Email transport</dt>
+                        <dd>
+                          {emailConfig?.configured
+                            ? 'Configured; this does not enable alert delivery or email sign-in.'
+                            : 'No active email transport available.'}
+                        </dd>
+                      </div>
+                      <div>
+                        <dt>Delivery test</dt>
+                        <dd>
+                          {emailConfig?.test_status?.replaceAll('_', ' ') ??
+                            'Not loaded'}
                           {emailConfig?.last_tested_at
-                            ? `Last tested ${formatIstTimestamp(emailConfig.last_tested_at)}.`
-                            : 'No successful delivery test is recorded. Environment-managed test results are not persisted in this status.'}
-                        </p>
-                      </article>
-                    </div>
+                            ? ` ? ${formatIstTimestamp(emailConfig.last_tested_at)}`
+                            : '. No persisted delivery test timestamp. Environment-managed test results are not persisted.'}
+                        </dd>
+                      </div>
+                    </dl>
                   </div>
+                )}
+                {section === 'notifications' && canSee('notifications') && (
+                  <EmailTransportForm
+                    config={emailConfig}
+                    canConfigure={can('notification_settings:configure')}
+                    onSaved={() => setLoadAttempt((value) => value + 1)}
+                  />
                 )}
                 {section === 'retention' && canSee('retention') && (
                   <div className="product-form settings-capability">
@@ -1136,7 +1129,7 @@ function SettingsSection({
                         <h2>Data & Retention</h2>
                       </div>
                       <a
-                        className="ops-primary auth-link-button"
+                        className="nav-action"
                         href="#/settings?section=privacy"
                       >
                         Open Monitoring & Privacy
@@ -1147,32 +1140,22 @@ function SettingsSection({
                       The saved period is a policy value; automatic deletion is
                       not implemented.
                     </p>
-                    <div className="settings-capability-grid">
-                      <article className="settings-capability-card">
-                        <span className="ops-status">Configuration only</span>
-                        <h3>Saved Retention Policy</h3>
-                        <p>
-                          {privacy.retention} days configured. Saving this value
-                          does not delete monitoring records.
-                        </p>
-                      </article>
-                      <article className="settings-capability-card settings-capability-card--muted">
-                        <span className="ops-status">Not yet available</span>
-                        <h3>Legal Holds</h3>
-                        <p>
-                          Legal hold and lifecycle automation are intentionally
-                          not simulated in this portal.
-                        </p>
-                      </article>
-                      <article className="settings-capability-card settings-capability-card--muted">
-                        <span className="ops-status">Not yet available</span>
-                        <h3>Export Lifecycle</h3>
-                        <p>
-                          Report export retention and scheduled deletion
-                          controls require future backend support.
-                        </p>
-                      </article>
-                    </div>
+                    <dl className="settings-status-list">
+                      <div>
+                        <dt>Saved retention policy</dt>
+                        <dd>
+                          {privacy.retention} days. Saving this value does not
+                          delete records.
+                        </dd>
+                      </div>
+                    </dl>
+                    <details className="settings-limitations">
+                      <summary>Unavailable lifecycle controls</summary>
+                      <p>
+                        Legal holds, automatic deletion and scheduled
+                        report-export cleanup require future backend support.
+                      </p>
+                    </details>
                   </div>
                 )}
               </fieldset>

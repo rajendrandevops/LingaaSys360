@@ -629,3 +629,10 @@
   outline: 2px solid var(--ink);
   outline-offset: 2px;
 }
+
+/* A long department breadcrumb must shrink inside the profile header flex row. */
+.emp360 .workspace-breadcrumbs > * {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}

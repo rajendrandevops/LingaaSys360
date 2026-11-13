@@ -33,21 +33,16 @@ class WindowsDpapiCredentialStore(CredentialStore):
 
 The credential file is stored at: `%ProgramData%\LingaaSys360\Agent\state\device.credential.dpapi`
 
-Default Windows ACLs on `%ProgramData%`:
-
-- `SYSTEM`: Full Control
-- `Administrators`: Full Control
-- `LocalService`: Read (inherited)
-- `Users`: Read (inherited, but file created with restrictive permissions)
-
-**Recommendation**: Explicitly set ACLs during installation:
-
-```powershell
-icacls "C:\ProgramData\LingaaSys360\Agent\state\device.credential.dpapi" /inheritance:r
-icacls "C:\ProgramData\LingaaSys360\Agent\state\device.credential.dpapi" /grant "SYSTEM:(OI)(CI)F"
-icacls "C:\ProgramData\LingaaSys360\Agent\state\device.credential.dpapi" /grant "Administrators:(OI)(CI)F"
-icacls "C:\ProgramData\LingaaSys360\Agent\state\device.credential.dpapi" /grant "LocalService:(OI)(CI)R"
-```
+Do not assume safe permissions are inherited from ProgramData, and do not rely
+on Python `chmod` for Windows ACL protection. The V1 WiX source creates protected
+state/log folders granting SYSTEM and Administrators full control and LocalService
+modify (`0x1301bf`) rights. Users/Everyone receive no access. Modify permits
+atomic file replacement and log rotation but does not permit DACL/owner changes.
+Service startup checks the directories and existing state/credential files,
+refusing unknown principals or missing rights. See `windows-agent-v1-readiness.md`.
+These declarations still require real MSI and cross-account Windows VM testing.
+Any local account that obtains a machine-scope blob can potentially decrypt it;
+the file ACL is therefore a required part of the security boundary.
 
 ## Alternatives Considered
 
@@ -61,7 +56,7 @@ icacls "C:\ProgramData\LingaaSys360\Agent\state\device.credential.dpapi" /grant 
 
 ## Credential Lifecycle
 
-1. **Enrollment**: Administrator runs `lingaasys360-agent enroll --token <token>` (interactive, elevated).
+1. **Enrollment**: Administrator runs `lingaasys360-agent --server-url https://<authorized-lab-api>/api/v1 enroll` and supplies the authorization in the hidden prompt. Do not put tokens on the command line.
    - Agent generates `device_uid`, sends enrollment request with token.
    - Server returns per-device `agent_credential` (cryptographically random).
    - Agent stores credential via `WindowsDpapiCredentialStore.save_device_credential()` → DPAPI machine-scope blob.
@@ -71,14 +66,25 @@ icacls "C:\ProgramData\LingaaSys360\Agent\state\device.credential.dpapi" /grant 
    - Calls `WindowsDpapiCredentialStore.load_device_credential()` → DPAPI unprotect.
    - Uses credential for heartbeat `Authorization: LingaaSys360-Agent <credential>`.
 
-3. **Credential Rotation**: Administrator triggers replacement enrollment.
+3. **Credential Rotation**: The backend supports administrator-authorized replacement enrollment.
    - Server issues new enrollment token with `replacement_device_id`.
    - Agent consumes token, receives new credential.
    - Old credential revoked on server; new credential stored via DPAPI.
+   - The current foreground client's already-enrolled guard does not yet expose
+     a deliberate replacement workflow. This remains a V1 blocker; do not delete
+     state/credentials or reset device identity to work around it.
 
 4. **Credential Revocation**: Administrator revokes credential via API.
    - Server clears `agent_credential_hash` on device record.
-   - Next heartbeat fails with 401; agent stops (requires re-enrollment).
+   - Next heartbeat fails with 401. Foreground retries stop; service mode retains
+     identity and waits until a different credential is provided through an
+     explicitly authorized recovery workflow.
+
+DPAPI calls use `CRYPTPROTECT_UI_FORBIDDEN`, preventing interactive prompts in
+service context. Corrupt/undecryptable files produce fixed diagnostics and bounded
+waits; there is no plaintext fallback. Copying the blob to another computer is
+not a supported recovery operation. Same-account native round trips have passed;
+LocalService interoperability still requires VM evidence.
 
 ## Deployment Checklist
 

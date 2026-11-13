@@ -1,5 +1,7 @@
 import { useEffect, useState } from 'react';
-import { api, apiErrorMessage } from '../lib/api/client';
+import { ApiError } from '../lib/api/client';
+import { MonitoringClient } from '../lib/api/monitoring';
+import { monitoringError } from '../lib/monitoring';
 import { formatIstTimestamp } from '../lib/date-time';
 import {
   calculateTimeline,
@@ -37,32 +39,58 @@ export default function EmployeeActivityTimeline({
   const [error, setError] = useState('');
   useEffect(() => {
     let current = true;
+    const client = new MonitoringClient();
+    const controller = new AbortController();
     setStatus('loading');
     setError('');
     setRecord(null);
-    void api
-      .employeeActivity(employeeId, date)
-      .then((result) => {
-        if (!current) return;
-        // Never render a response for another employee or day.
-        if (
-          result.employee_id !== employeeId ||
-          result.date !== date ||
-          result.time_zone !== 'UTC'
-        )
-          throw new Error(
-            'Activity response did not match the selected employee and date.',
+    const timer = window.setTimeout(() => {
+      void client
+        .capabilities(controller.signal)
+        .then(async (capabilities) => {
+          if (!current) return;
+          const capability = capabilities.modules.activity;
+          if (!capability)
+            throw new ApiError(
+              'Activity access is restricted.',
+              403,
+              'forbidden',
+            );
+          if (capability.read_status !== 'available')
+            throw new ApiError(
+              'Monitoring is disabled.',
+              409,
+              'capability_unavailable',
+            );
+          const result = await client.employeeActivity(
+            employeeId,
+            date,
+            controller.signal,
           );
-        setRecord(result);
-        setStatus('ready');
-      })
-      .catch((requestError) => {
-        if (!current) return;
-        setStatus('error');
-        setError(apiErrorMessage(requestError));
-      });
+          if (!current) return;
+          // Never render a response for another employee or day.
+          if (
+            result.employee_id !== employeeId ||
+            result.date !== date ||
+            result.time_zone !== 'UTC'
+          )
+            throw new Error(
+              'Activity response did not match the selected employee and date.',
+            );
+          setRecord(result);
+          setStatus('ready');
+        })
+        .catch((requestError) => {
+          if (!current) return;
+          setStatus('error');
+          setError(monitoringError(requestError));
+        });
+    }, 0);
     return () => {
       current = false;
+      window.clearTimeout(timer);
+      controller.abort();
+      client.dispose();
     };
   }, [employeeId, date]);
 
