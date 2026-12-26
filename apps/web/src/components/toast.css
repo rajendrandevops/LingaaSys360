@@ -35,13 +35,25 @@
   height: 24px;
   place-items: center;
   border-radius: 50%;
-  background: #d5f3e4;
+  background: var(--ds-success-bg, #d5f3e4);
+  color: var(--ds-success, #124b3e);
   font-weight: 800;
 }
 .toast--error .toast__symbol {
-  background: #ffe0db;
+  background: var(--ds-danger-bg, #ffe0db);
+  color: var(--ds-danger, #8e2e29);
+}
+.toast > span:not(.toast__symbol) {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 .toast button {
+  flex: 0 0 auto;
+  min-width: 32px;
+  min-height: 32px;
+  padding: 0;
+  border-radius: var(--ds-radius-control, 0.5rem);
   margin-left: auto;
   border: 0;
   background: transparent;
@@ -49,6 +61,9 @@
   font: inherit;
   font-size: 1.3rem;
   cursor: pointer;
+}
+.toast button:hover {
+  background: var(--ds-hover, #e2ece8);
 }
 :root[data-theme='dark'] .toast {
   border-color: #4f8a75;

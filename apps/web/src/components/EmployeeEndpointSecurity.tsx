@@ -282,19 +282,22 @@ export default function EmployeeEndpointSecurity({
       )}
 
       <section className="ops-panel" aria-label="Agent enrollment for employee">
-        <h3>Agent Enrollment</h3>
-        <p>
-          {employee.display_name || employee.employee_code} ·{' '}
-          {employee.employee_code} ·{' '}
-          {employee.department_name || 'Department not reported'}
-        </p>
-        <p>
-          Enrollment credentials are bound to this employee and department. Each
-          credential expires after 20 minutes and permits only the remaining
-          device capacity (maximum five assigned endpoints). Issuing a new
-          credential revokes the previous active credential. The raw value is
-          shown once.
-        </p>
+        <h3>Enrollment Credential</h3>
+        <p>Employee-bound enrollment. Recent MFA is required; shown once.</p>
+        <details className="endpoint-action-help">
+          <summary>Enrollment limits and replacement</summary>
+          <p>
+            {employee.display_name || employee.employee_code} ·{' '}
+            {employee.employee_code} ·{' '}
+            {employee.department_name || 'Department not reported'}
+          </p>
+          <p>
+            Credentials expire after 20 minutes and permit only remaining device
+            capacity (maximum five assigned endpoints). Issuing a new credential
+            revokes the previous active credential for this employee and
+            department.
+          </p>
+        </details>
         {canConfigure ? (
           <button
             type="button"
@@ -469,9 +472,7 @@ export default function EmployeeEndpointSecurity({
           <h3>Authorized Endpoint Removal</h3>
           <p>
             A Super Admin with recent MFA can issue a five-minute, single-use
-            code bound to this endpoint’s current credential. The supported
-            Agent CLI requires the matching device credential and consumes the
-            code online before removing its Windows Service and local identity.
+            code bound to this endpoint's current credential.
           </p>
           <p role="note">
             <strong>Enforcement limitation:</strong> the current MSI/Apps &amp;
@@ -479,6 +480,15 @@ export default function EmployeeEndpointSecurity({
             Windows administrator can also remove the service by other OS-level
             means. This workflow therefore does not provide tamper protection.
           </p>
+          <details className="endpoint-action-help">
+            <summary>Supported removal workflow</summary>
+            <p>
+              The Agent CLI requires the matching device credential and consumes
+              the code online before removing its Windows Service and local
+              identity. Authorization consumption does not prove removal
+              completed.
+            </p>
+          </details>
           {isRoot ? (
             <button
               type="button"

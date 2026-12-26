@@ -99,7 +99,7 @@ export type Observation = {
   rule_source: string;
   classification_version: string;
   serial_display: '[redacted]' | null;
-  source: 'operator_import';
+  source: 'operator_import' | 'device_agent';
   expires_at: string;
 };
 export type StoredScreenshot = {

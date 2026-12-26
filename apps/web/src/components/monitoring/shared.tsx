@@ -298,7 +298,7 @@ export function ScopeFilters({
             >
               <option value="">All states</option>
               {(module === 'activity'
-                ? ['ACTIVE', 'IDLE', 'BREAK', 'OFFLINE', 'UNKNOWN']
+                ? ['ACTIVE', 'IDLE', 'LOCKED', 'BREAK', 'OFFLINE', 'UNKNOWN']
                 : ['attached', 'detached']
               ).map((v) => (
                 <option key={v}>{v}</option>

@@ -13,6 +13,7 @@ import {
 const labels: Record<ActivityState, string> = {
   ACTIVE: 'Active',
   IDLE: 'Idle',
+  LOCKED: 'Locked',
   BREAK: 'Break',
   OFFLINE: 'Offline',
   UNKNOWN: 'Unobserved',
@@ -203,14 +204,21 @@ export default function EmployeeActivityTimeline({
             ))}
           </div>
           <div className="emp360__timeline-summary">
-            {(['ACTIVE', 'IDLE', 'BREAK', 'OFFLINE', 'UNKNOWN'] as const).map(
-              (state) => (
-                <div key={state}>
-                  <span>{labels[state]}</span>
-                  <strong>{duration(timeline.durationMs[state])}</strong>
-                </div>
-              ),
-            )}
+            {(
+              [
+                'ACTIVE',
+                'IDLE',
+                'LOCKED',
+                'BREAK',
+                'OFFLINE',
+                'UNKNOWN',
+              ] as const
+            ).map((state) => (
+              <div key={state}>
+                <span>{labels[state]}</span>
+                <strong>{duration(timeline.durationMs[state])}</strong>
+              </div>
+            ))}
             <div>
               <span>Total observed</span>
               <strong>{duration(timeline.observedMs)}</strong>

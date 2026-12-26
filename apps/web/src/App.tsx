@@ -1,5 +1,6 @@
 import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import AuthPreview from './components/AuthPreview';
+import { PRODUCT_NAME, displayOrganizationName } from './lib/branding';
 import GlobalSearch from './components/GlobalSearch';
 import Skeleton from './components/Skeleton';
 import { canPerform } from './lib/settings';
@@ -150,7 +151,7 @@ export default function App() {
       : 'light',
   );
   const [logo, setLogo] = useState<string | null>(null);
-  const [organizationName, setOrganizationName] = useState('LingaaSys360');
+  const [organizationName, setOrganizationName] = useState(PRODUCT_NAME);
   const [serviceState, setServiceState] = useState<
     'auth' | 'loading' | 'online' | 'error'
   >('loading');
@@ -177,7 +178,7 @@ export default function App() {
       .publicOrganization()
       .then((profile) => {
         if (!current) return;
-        setOrganizationName(profile.name);
+        setOrganizationName(displayOrganizationName(profile.name));
         setLogo(
           profile.logo_url
             ? assetUrl(profile.logo_url) +
@@ -752,6 +753,13 @@ export default function App() {
                   headingRef={headingRef}
                   currentUser={currentUser}
                   onOrganizationNameChange={setOrganizationName}
+                  onOrganizationLogoSaved={(profile) =>
+                    setLogo(
+                      profile.logo_url
+                        ? `${assetUrl(profile.logo_url)}?v=${encodeURIComponent(profile.updated_at)}`
+                        : null,
+                    )
+                  }
                   theme={theme}
                   onThemeChange={setTheme}
                   onSessionsRevoked={showRevokedRecoveryCodes}

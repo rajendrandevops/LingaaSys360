@@ -1,0 +1,36 @@
+{
+  "schema": 1,
+  "lab_id": "9776109a-fc13-446d-a0af-b292764fe052",
+  "owner": "REPLACE lab owner",
+  "approval": {
+    "approved": false,
+    "reference": "",
+    "issued_utc": "",
+    "expires_utc": ""
+  },
+  "target": {
+    "hostname": "REPLACE-GUEST",
+    "machine_fingerprint": "0000000000000000000000000000000000000000000000000000000000000000",
+    "operator_sid": "S-1-5-21-0-0-0-1001",
+    "vm_or_machine_id": "REPLACE independently recorded target ID",
+    "recovery_id": "REPLACE clean snapshot or recovery image ID"
+  },
+  "protected_hosts": [
+    "983b37a40254a8bc342250cc004985d2952b829c63c90ad975a8e078efb9edce"
+  ],
+  "protected_networks": ["172.16.48.0/21"],
+  "artifact": {
+    "path": "C:\\Program Files\\LingaaSys360\\Agent\\LingaaSys360Agent-0.1.0-service-2g.1-x64.exe",
+    "sha256": "443bf50e2f59afb67eb551fb4f010a0eec9aa1ee48df26bb6dd639dc394c9474",
+    "unsigned_lab_exception_reference": ""
+  },
+  "backend": {
+    "api_base_url": "https://192.168.247.10/api/v1",
+    "network_cidr": "192.168.247.0/24",
+    "instance_id": "f322487a-a3bc-4901-a076-d9e231a9a619",
+    "postgres_system_identifier": "0",
+    "synthetic_only": true,
+    "isolation_approved": false,
+    "tls_qualified": false
+  }
+}

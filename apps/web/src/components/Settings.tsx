@@ -2,12 +2,14 @@ import { Icon } from './ui';
 import QRCode from 'qrcode';
 import PasskeySecurity from './PasskeySecurity';
 import EmailTransportForm from './EmailTransportForm';
+import OrganizationLogoForm from './OrganizationLogoForm';
 import { useEffect, useRef, useState, type FormEvent, type Ref } from 'react';
 import {
   api,
   apiErrorMessage,
   type AdminUser,
   type EmailConfiguration,
+  type OrganizationProfile,
 } from '../lib/api/client';
 import {
   canPerform,
@@ -47,6 +49,7 @@ function SettingsSection({
   headingRef,
   currentUser,
   onOrganizationNameChange,
+  onOrganizationLogoSaved,
   theme,
   onThemeChange,
   onSessionsRevoked,
@@ -55,6 +58,7 @@ function SettingsSection({
   headingRef: Ref<HTMLHeadingElement>;
   currentUser: AdminUser | null;
   onOrganizationNameChange: (name: string) => void;
+  onOrganizationLogoSaved?: (profile: OrganizationProfile) => void;
   theme: 'light' | 'dark';
   onThemeChange: (theme: 'light' | 'dark') => void;
   onSessionsRevoked: (codes: string[]) => void;
@@ -71,6 +75,7 @@ function SettingsSection({
     contactEmail: '',
     timezone: 'Asia/Kolkata',
   });
+  const savedOrganization = useRef(organization);
   const [security, setSecurity] = useState({
     timeout: '15',
     customTimeout: '45',
@@ -138,6 +143,9 @@ function SettingsSection({
     mutationInFlight.current = false;
     if (mounted.current) setSaveBusy(false);
   }
+  const [logoProfile, setLogoProfile] = useState<OrganizationProfile | null>(
+    null,
+  );
   const viewOrganization = can('organization_settings:view');
   const viewSecurity = can('security_settings:view');
   const viewNotifications = can('notification_settings:view');
@@ -149,11 +157,13 @@ function SettingsSection({
         if (section === 'organization' && viewOrganization) {
           const profile = await api.organization();
           if (!current) return;
-          setOrganization({
+          setLogoProfile(profile);
+          savedOrganization.current = {
             name: profile.name,
             contactEmail: profile.contact_email ?? '',
             timezone: profile.timezone,
-          });
+          };
+          setOrganization(savedOrganization.current);
         }
         if (
           (section === 'privacy' || section === 'retention') &&
@@ -236,11 +246,12 @@ function SettingsSection({
         contact_email: organization.contactEmail.trim() || null,
         timezone: organization.timezone,
       });
-      setOrganization({
+      savedOrganization.current = {
         name: saved.name,
         contactEmail: saved.contact_email ?? '',
         timezone: saved.timezone,
-      });
+      };
+      setOrganization(savedOrganization.current);
       onOrganizationNameChange(saved.name);
       message('Organization settings saved to the server.');
     } catch (error) {
@@ -589,7 +600,30 @@ function SettingsSection({
                     >
                       Save Settings
                     </button>
+                    <button
+                      type="button"
+                      disabled={!can('organization_settings:configure')}
+                      onClick={() => {
+                        setOrganization(savedOrganization.current);
+                        setSaveState({ status: 'idle', message: '' });
+                      }}
+                    >
+                      Cancel organization edits
+                    </button>
                   </form>
+                )}
+                {section === 'organization' && canSee('organization') && (
+                  <OrganizationLogoForm
+                    profile={logoProfile}
+                    canUpload={Boolean(
+                      currentUser?.is_super_admin &&
+                      can('organization_settings:configure'),
+                    )}
+                    onSaved={(profile) => {
+                      setLogoProfile(profile);
+                      onOrganizationLogoSaved?.(profile);
+                    }}
+                  />
                 )}
                 {section === 'security' && (
                   <div className="product-form security-workspace">

@@ -5,6 +5,22 @@ import {
   type EmailConfiguration,
 } from '../lib/api/client';
 
+function configurationDraft(config: EmailConfiguration) {
+  return {
+    host: config.host,
+    port: String(config.port),
+    security_mode: config.security_mode,
+    sender_address: config.sender_address,
+    sender_display_name: config.sender_display_name,
+    auth_username: '',
+    password: '',
+    test_recipient: config.test_recipient ?? '',
+    timeout_seconds: String(config.timeout_seconds),
+    is_enabled: config.is_enabled,
+    use_auth: config.authentication_configured,
+  };
+}
+
 export default function EmailTransportForm({
   config,
   canConfigure,
@@ -33,23 +49,13 @@ export default function EmailTransportForm({
   const inFlight = useRef(false);
   useEffect(() => {
     if (!config) return;
-    setDraft({
-      host: config.host,
-      port: String(config.port),
-      security_mode: config.security_mode,
-      sender_address: config.sender_address,
-      sender_display_name: config.sender_display_name,
-      auth_username: '',
-      password: '',
-      test_recipient: config.test_recipient ?? '',
-      timeout_seconds: String(config.timeout_seconds),
-      is_enabled: config.is_enabled,
-      use_auth: config.authentication_configured,
-    });
+    setDraft(configurationDraft(config));
   }, [config]);
   async function save(event: FormEvent) {
     event.preventDefault();
     if (!canConfigure || inFlight.current || !config) return;
+    setMessage('');
+    setError('');
     if (
       !draft.host.trim() ||
       !draft.sender_address.trim() ||
@@ -96,7 +102,9 @@ export default function EmailTransportForm({
     }
   }
   async function test() {
-    if (!canConfigure || inFlight.current) return;
+    if (!canConfigure || inFlight.current || !config) return;
+    setMessage('');
+    setError('');
     if (!draft.test_recipient.trim()) {
       setError('Enter an explicitly authorized test recipient.');
       return;
@@ -123,13 +131,26 @@ export default function EmailTransportForm({
     }
   }
   return (
-    <form className="product-form" onSubmit={save}>
+    <form
+      className="product-form"
+      onSubmit={save}
+      aria-busy={busy}
+      onChange={() => {
+        if (!inFlight.current) {
+          setError('');
+          setMessage('');
+        }
+      }}
+    >
       <h3>Email transport configuration</h3>
       <p>
         Saving is explicit and requires fresh MFA. A blank password preserves
         the stored secret; it is never returned. Tests use the saved
         configuration and send only after recipient confirmation.
       </p>
+      {!canConfigure && (
+        <p>You have view-only access to email transport configuration.</p>
+      )}
       <fieldset
         className="product-form"
         disabled={!canConfigure || busy || !config}
@@ -201,7 +222,12 @@ export default function EmailTransportForm({
             type="checkbox"
             checked={draft.use_auth}
             onChange={(event) =>
-              setDraft({ ...draft, use_auth: event.target.checked })
+              setDraft({
+                ...draft,
+                use_auth: event.target.checked,
+                auth_username: '',
+                password: '',
+              })
             }
           />
           Use SMTP authentication
@@ -274,6 +300,17 @@ export default function EmailTransportForm({
           </button>
           <button type="button" onClick={() => void test()}>
             Send confirmed test email
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              if (!config || inFlight.current) return;
+              setDraft(configurationDraft(config));
+              setError('');
+              setMessage('');
+            }}
+          >
+            Cancel email edits
           </button>
         </div>
       </fieldset>

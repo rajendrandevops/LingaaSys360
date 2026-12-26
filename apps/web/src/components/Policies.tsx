@@ -82,6 +82,7 @@ export default function Policies({
   } | null>(null);
   const [revision, setRevision] = useState(0);
   const mutationInFlight = useRef(false);
+  const [loadFailed, setLoadFailed] = useState(false);
   useEffect(() => {
     let current = true;
     if (can('departments:view'))
@@ -104,6 +105,7 @@ export default function Policies({
   useEffect(() => {
     let current = true;
     setLoading(true);
+    setLoadFailed(false);
     setError('');
     const timer = window.setTimeout(() => {
       api
@@ -123,7 +125,12 @@ export default function Policies({
             setDirectory(result);
           }
         })
-        .catch((reason) => current && setError(apiErrorMessage(reason)))
+        .catch((reason) => {
+          if (current) {
+            setLoadFailed(true);
+            setError(apiErrorMessage(reason));
+          }
+        })
         .finally(() => current && setLoading(false));
     }, 180);
     return () => {
@@ -332,11 +339,25 @@ export default function Policies({
         {error && !draft && (
           <p className="ops-error" role="alert">
             {error}
+            {loadFailed && (
+              <button
+                type="button"
+                onClick={(event) => {
+                  event.currentTarget
+                    .closest('.ops')
+                    ?.querySelector<HTMLHeadingElement>('h1')
+                    ?.focus();
+                  setRevision((value) => value + 1);
+                }}
+              >
+                Retry policies
+              </button>
+            )}
           </p>
         )}
         {loading ? (
           <Skeleton lines={5} />
-        ) : visible.length ? (
+        ) : loadFailed ? null : visible.length ? (
           <div className="ops-table">
             <table>
               <thead>
@@ -424,7 +445,7 @@ export default function Policies({
           </div>
         )}
       </section>
-      {directory && (
+      {directory && !loadFailed && (
         <nav className="directory-pagination" aria-label="Policy pages">
           <span>
             {directory.total} matching policies - Page {page} of{' '}

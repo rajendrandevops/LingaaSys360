@@ -63,12 +63,7 @@ def employee_categories(db: Session) -> list[str]:
 
 
 def agent_credential_from_request(request: Request) -> str | None:
-    value = request.headers.get("authorization", "")
-    parts = value.split(" ", 1)
-    if len(parts) != 2 or parts[0].lower() != service.AGENT_AUTH_SCHEME:
-        return None
-    credential = parts[1].strip()
-    return credential or None
+    return service.credential_from_authorization(request.headers.get("authorization", ""))
 
 
 def require_device(db: Session, device_id: uuid.UUID, *, for_update: bool = False) -> Device:
@@ -137,8 +132,8 @@ def serialize_device(
         "agent_version": device.agent_version,
         "enrollment_status": device.enrollment_status,
         "connection_status": service.observed_connection_status(device),
-        "first_seen_at": device.first_seen_at,
-        "last_seen_at": device.last_seen_at,
+        "first_seen_at": service.utc_aware(device.first_seen_at),
+        "last_seen_at": service.utc_aware(device.last_seen_at) if device.last_seen_at else None,
         "employee_id": assignment.employee_id if assignment else None,
         "employee_code": assignment.employee.employee_code if assignment else None,
         "employee_name": assignment.employee.display_name if assignment else None,
@@ -183,8 +178,8 @@ def serialize_employee_device(assignment: DeviceAssignment, db: Session) -> dict
         "agent_version": device.agent_version,
         "enrollment_status": device.enrollment_status,
         "connection_status": service.observed_connection_status(device),
-        "first_seen_at": device.first_seen_at,
-        "last_seen_at": device.last_seen_at,
+        "first_seen_at": service.utc_aware(device.first_seen_at),
+        "last_seen_at": service.utc_aware(device.last_seen_at) if device.last_seen_at else None,
         "assigned_at": assignment.assigned_at,
         "assignment_status": "assigned",
     }
@@ -332,9 +327,7 @@ def consume_agent_uninstall_authorization(
     request: Request,
     db: Session = Depends(get_db),
 ):
-    device = service.authenticate_agent_credential(
-        db, agent_credential_from_request(request)
-    )
+    device = service.authenticate_agent_credential(db, agent_credential_from_request(request))
     check_uninstall_authorization_rate_limit(device.id)
     if not service.consume_uninstall_authorization(
         db, device=device, authorization_code=payload.authorization_code
@@ -349,7 +342,10 @@ def consume_agent_uninstall_authorization(
         db.commit()
         raise HTTPException(
             status.HTTP_401_UNAUTHORIZED,
-            {"code": "authorization_invalid", "message": "Uninstall authorization is invalid or expired"},
+            {
+                "code": "authorization_invalid",
+                "message": "Uninstall authorization is invalid or expired",
+            },
         )
     record_audit(
         db,
@@ -583,11 +579,15 @@ def employee_directory(
     department_id: uuid.UUID | None = None,
     status_filter: str = Query(default="all", alias="status", pattern="^(all|active|inactive)$"),
     category: str | None = Query(default=None, max_length=80),
+    assignment: str = Query(default="all", pattern="^(all|assigned|unassigned)$"),
+    include_devices: bool = False,
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=20, ge=1, le=100),
     db: Session = Depends(get_db),
     user: User = Depends(require_permissions("employees:view")),
 ):
+    if include_devices:
+        require_permissions("devices:view")(user)
     allowed = allowed_departments(db, user)
     filters = [] if allowed is None else [Employee.department_id.in_(allowed)]
     if department_id is not None:
@@ -611,6 +611,17 @@ def employee_directory(
         )
         or 0
     )
+    if assignment != "all":
+        has_device = (
+            select(DeviceAssignment.id)
+            .where(
+                DeviceAssignment.employee_id == Employee.id,
+                DeviceAssignment.department_id == Employee.department_id,
+                DeviceAssignment.unassigned_at.is_(None),
+            )
+            .exists()
+        )
+        filters.append(has_device if assignment == "assigned" else ~has_device)
     if status_filter != "all":
         filters.append(Employee.status == status_filter)
     if category:
@@ -640,6 +651,7 @@ def employee_directory(
                         Employee.employee_code,
                         Employee.display_name,
                         Employee.ec_number,
+                        Employee.category,
                     )
                 ),
                 Employee.id.in_(device_matches),
@@ -653,9 +665,31 @@ def employee_directory(
         .offset((page - 1) * page_size)
         .limit(page_size)
     )
+    items = []
+    for employee in db.scalars(statement).unique():
+        item = serialize_employee(employee)
+        if include_devices:
+            first = next(
+                (
+                    a.device
+                    for a in employee.assignments
+                    if a.unassigned_at is None and a.department_id == employee.department_id
+                ),
+                None,
+            )
+            item["device_summary"] = (
+                {
+                    "id": first.id,
+                    "hostname": first.hostname,
+                    "connection_status": service.observed_connection_status(first),
+                }
+                if first
+                else None
+            )
+        items.append(item)
     return {
         "data": {
-            "items": [serialize_employee(item) for item in db.scalars(statement).unique()],
+            "items": items,
             "total": total,
             "page": page,
             "page_size": page_size,
@@ -1027,9 +1061,7 @@ def create_employee_agent_enrollment(
     user: User = Depends(require_permissions("agents:configure")),
 ):
     employee = scoped_employee(db, user, employee_id)
-    enrollment, raw_token = service.create_employee_enrollment(
-        db, user, employee_id=employee.id
-    )
+    enrollment, raw_token = service.create_employee_enrollment(db, user, employee_id=employee.id)
     record_audit(
         db,
         action="agent.employee_enrollment_created",
@@ -1134,9 +1166,13 @@ def list_agent_uninstall_authorizations(
                 created_at=row.created_at,
                 expires_at=row.expires_at,
                 status=(
-                    "revoked" if row.revoked_at else
-                    "used" if row.used_at else
-                    "expired" if service.utc_aware(row.expires_at) <= now else "active"
+                    "revoked"
+                    if row.revoked_at
+                    else "used"
+                    if row.used_at
+                    else "expired"
+                    if service.utc_aware(row.expires_at) <= now
+                    else "active"
                 ),
             ).model_dump()
             for row in rows

@@ -38,19 +38,21 @@ export const pages: Record<PageId, PageDefinition> = {
     group: 'Monitoring',
     icon: 'live',
     description:
-      'Open a secure session with a managed device when the service is connected.',
+      'Session request records; streaming and remote control are unavailable.',
   },
   departments: {
     label: 'Departments',
     group: 'Organization',
     icon: 'departments',
-    description: 'Manage departments and their device assignments.',
+    description:
+      'Departments, employee membership and assigned-device summaries.',
   },
   employees: {
     label: 'Employees',
     group: 'Organization',
     icon: 'people',
-    description: 'Employees assigned to enrolled managed devices.',
+    description:
+      'Employee directory, department membership and device assignments.',
   },
   devices: {
     label: 'Devices',
@@ -62,38 +64,42 @@ export const pages: Record<PageId, PageDefinition> = {
     label: 'Activity',
     group: 'Monitoring',
     icon: 'activity',
-    description: 'Activity received from authorized managed devices.',
+    description:
+      'Stored activity observations; endpoint collection is unavailable.',
   },
   screenshots: {
     label: 'Screenshots',
     group: 'Monitoring',
     icon: 'image',
-    description: 'Captured images under an approved screenshot policy.',
+    description: 'Authorized stored images; endpoint capture is unavailable.',
   },
   'apps-urls': {
     label: 'Apps & URLs',
     group: 'Monitoring',
     icon: 'globe',
-    description: 'Application and domain-level usage.',
+    description:
+      'Stored application and domain observations; endpoint collection is unavailable.',
   },
   'usb-events': {
     label: 'USB Events',
     group: 'Monitoring',
     icon: 'usb',
-    description: 'USB connection and removal events.',
+    description:
+      'Root-authorized stored USB observations; device-side detection is unavailable.',
   },
   attendance: {
     label: 'Attendance',
     group: 'Monitoring',
     icon: 'attendance',
-    description: 'Attendance records received from approved sources.',
+    description:
+      'Manual attendance records; automatic endpoint collection is unavailable.',
   },
   productivity: {
     label: 'Productivity',
     group: 'Monitoring',
     icon: 'productivity',
     description:
-      'Transparent analysis of categorized activity, when available.',
+      'Summaries of approved stored observations, not live performance measurements.',
   },
   alerts: {
     label: 'Alerts',
@@ -126,10 +132,10 @@ export const pages: Record<PageId, PageDefinition> = {
     description: 'Role-based access design.',
   },
   'agent-management': {
-    label: 'Agent Management',
+    label: 'Agent Downloads',
     group: 'Administration',
     icon: 'agent',
-    description: 'Agent releases, enrollment and deployment readiness.',
+    description: 'Approved Windows Agent software.',
   },
   settings: {
     label: 'Settings',
@@ -147,7 +153,7 @@ export const pages: Record<PageId, PageDefinition> = {
     label: 'Account Security',
     group: 'Administration',
     icon: 'lock',
-    description: 'Account, password, second factor, and sessions.',
+    description: 'Profile, password and current authentication method.',
   },
 };
 export const navigation: { label: string; items: PageId[] }[] = [

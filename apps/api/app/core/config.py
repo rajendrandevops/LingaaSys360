@@ -17,6 +17,8 @@ class Settings(BaseSettings):
     windows_local_absolute_sessions: bool = False
     monitoring_foundation_enabled: bool = False
     monitoring_import_enabled: bool = False
+    # Native/schema qualification is incomplete; device ingestion is test-only.
+    monitoring_device_ingestion_enabled: bool = False
     webauthn_enabled: bool = False
     webauthn_rp_id: str = "localhost"
     webauthn_origin: str = "https://localhost:5173"
@@ -44,6 +46,8 @@ class Settings(BaseSettings):
     agent_offline_threshold_seconds: int = Field(default=300, ge=60, le=86400)
     agent_artifact_storage_root: str = "apps/agent/dist/windows"
     agent_artifact_manifest_path: str = "apps/agent/dist/windows/manifest.json"
+    agent_release_approver_key_file: str = ""
+    agent_release_approver_key_sha256: str = ""
 
 
 @lru_cache

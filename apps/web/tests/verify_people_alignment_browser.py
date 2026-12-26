@@ -28,6 +28,9 @@ export const monitoringTransport=()=>{throw new Error("Unexpected monitoring req
 export const cacheOperationalEmployee=()=>{};
 export const apiErrorMessage=e=>e.message;
 export const api={getEmployeeById:async()=>({...raw[0],assignment:null,created_at:null}),employeeDevicesById:async()=>[],departments:async()=>empty?[]:[dep],employeeCategories:async()=>['Employee'],employeeDirectory:o=>read({items:raw,total:raw.length,page:o.page,page_size:20,counts:{total:raw.length,assigned_devices:empty?0:1}},o),departmentDirectory:o=>read({items:empty?[]:[dep],total:empty?0:1,page:o.page,page_size:20,counts:{total:empty?0:1,active:empty?0:1,inactive:0}},o),departmentDependencies:async()=>({dependencies:[{name:'employees',count:3},{name:'devices',count:1}],can_delete:false})};
+api.departmentById=async()=>read(dep,{detail:true});
+api.employeeDirectory=o=>{const filtered=raw.filter(e=>(!o.departmentId||o.departmentId==='all'||e.department_id===o.departmentId)&&(!o.q||[e.display_name,e.employee_code,e.category].join(' ').toLowerCase().includes(o.q.toLowerCase())));const size=o.pageSize||20;return read({items:filtered.slice(((o.page||1)-1)*size,(o.page||1)*size).map(e=>({...e,device_hostnames:e.device_ids.map(()=>device.hostname),device_summary:e.device_ids.length?{id:device.id,hostname:device.hostname,connection_status:'online'}:null})),total:filtered.length,page:o.page||1,page_size:size,counts:{total:raw.length,assigned_devices:empty?0:1}},o)};
+api.deviceDirectory=o=>read({items:empty?[]:[device],total:empty?0:1,page:o.page||1,page_size:20,counts:{}},o);
 for(const method of ['createDepartment','updateDepartment','createEmployee','assignDeviceEmployee','unassignDeviceEmployee'])api[method]=async(...args)=>{window.fixtureCalls.push({method,payload:args.at(-1)});if(window.rejectWrite)throw new Error('Synthetic save rejected');return method.includes('Department')?dep:raw[0]};
 `;
 require(path.join(root,'node_modules/esbuild')).build({stdin:{contents:`
@@ -184,9 +187,19 @@ def main():
                         and state == "normal"
                         and section != "profile"
                     ):
-                        check(
-                            name + " readable long table", layout["tableWidth"] >= 700
-                        )
+                        if width > 1000:
+                            check(
+                                name + " readable long table",
+                                layout["tableWidth"] >= 700,
+                            )
+                        else:
+                            region = page.locator("[data-directory-scroll]")
+                            check(
+                                name + " readable long cards",
+                                region.evaluate(
+                                    "e=>e.scrollWidth<=e.clientWidth+1 && [...e.querySelectorAll('tbody th,tbody td')].every(n=>n.getClientRects().length && getComputedStyle(n).textOverflow!=='ellipsis')"
+                                ),
+                            )
                 check(
                     name + " no render writes",
                     page.evaluate("fixtureCalls.length") == 0,

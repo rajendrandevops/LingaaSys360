@@ -1,3 +1,4 @@
+import { brandingModule } from './branding-fixture.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
@@ -88,6 +89,8 @@ function harness({
     exports,
     window,
     require(name) {
+      if (name === '../lib/branding' || name === './lib/branding')
+        return brandingModule;
       if (name === 'react') return react;
       if (name === 'react/jsx-runtime')
         return { jsx, jsxs: jsx, Fragment: 'fragment' };

@@ -5,6 +5,12 @@ pipeline {
         disableConcurrentBuilds()
     }
 
+    // Validation only. No release package, credentials or transfer path exists.
+    // Publication requires a separately reviewed qualified release pipeline.
+    environment {
+        VITE_API_BASE_URL = '/api/v1'
+    }
+
     stages {
         stage('Environment') {
             steps {
@@ -20,7 +26,7 @@ pipeline {
 
         stage('Frontend Dependencies') {
             steps {
-                sh 'npm ci'
+                sh 'npm ci --ignore-scripts --no-audit --no-fund'
             }
         }
 
@@ -52,76 +58,6 @@ pipeline {
             }
         }
 
-        stage('Build Test Frontend') {
-            environment {
-                VITE_API_BASE_URL = 'http://172.16.50.93/api/v1'
-            }
-            steps {
-                sh '''
-                    echo "===== BUILD TEST FRONTEND ====="
-                    echo "Target API: ${VITE_API_BASE_URL}"
-                    npm run build
-                '''
-            }
-        }
-
-        stage('Package Test Release') {
-            steps {
-                sh '''
-                    set -eu
-
-                    COMMIT_SHA="$(git rev-parse --short=12 HEAD)"
-                    PACKAGE="lingaasys360-${COMMIT_SHA}.tar.gz"
-
-                    echo "===== PACKAGE TEST RELEASE ====="
-                    echo "Commit: ${COMMIT_SHA}"
-
-                    rm -rf .release
-                    mkdir -p .release/apps/api
-                    mkdir -p .release/apps/web
-
-                    cp -a apps/api/app .release/apps/api/
-                    cp -a apps/api/migrations .release/apps/api/
-                    cp apps/api/alembic.ini .release/apps/api/
-                    cp apps/api/pyproject.toml .release/apps/api/
-
-                    cp -a apps/web/dist .release/apps/web/
-
-                    find .release -type d -name '__pycache__' -prune -exec rm -rf {} +
-                    find .release -type f -name '*.pyc' -delete
-
-                    tar -C .release -czf "${PACKAGE}" .
-
-                    echo "Package: ${PACKAGE}"
-                    tar -tzf "${PACKAGE}"
-                '''
-            }
-        }
-
-        stage('Transfer Test Release') {
-            steps {
-                sh '''
-                    set -eu
-
-                    COMMIT_SHA="$(git rev-parse --short=12 HEAD)"
-                    PACKAGE="lingaasys360-${COMMIT_SHA}.tar.gz"
-                    REMOTE="/opt/lingaasys360/releases/${PACKAGE}"
-                    KEY="/var/lib/jenkins/.ssh/lingaasys360_test_deploy"
-
-                    echo "===== TRANSFER TEST RELEASE ====="
-                    echo "Package: ${PACKAGE}"
-                    echo "Target: 172.16.50.93"
-
-                    test -f "${PACKAGE}"
-
-                    scp                       -i "${KEY}"                       -o BatchMode=yes                       -o StrictHostKeyChecking=yes                       "${PACKAGE}"                       "administrator@172.16.50.93:${REMOTE}"
-
-                    ssh                       -i "${KEY}"                       -o BatchMode=yes                       -o StrictHostKeyChecking=yes                       administrator@172.16.50.93                       "test -s '${REMOTE}' && ls -lh '${REMOTE}'"
-
-                    echo "Transfer verified successfully."
-                '''
-            }
-        }
     }
 
     post {

@@ -1,4 +1,5 @@
 import SearchInput from './SearchInput';
+import DirectoryRetryButton from './DirectoryRetryButton';
 import { useTabs } from '../lib/tabs';
 import {
   useEffect,
@@ -28,6 +29,7 @@ import {
 } from '../lib/api/client';
 import { useToast } from './Toast';
 import './operations.css';
+import './directory-cards.css';
 const tabs = [
   'Overview',
   'Live View',
@@ -108,6 +110,8 @@ export default function Employees({
   const [directoryLoading, setDirectoryLoading] = useState(false);
   const [directoryError, setDirectoryError] = useState('');
   const [directoryAttempt, setDirectoryAttempt] = useState(0);
+  const directoryReady = directory && !directoryLoading && !directoryError;
+  const unavailableTotal = directoryError ? 'Unavailable' : 'Loading...';
   useEffect(() => {
     let current = true;
     setDirectoryLoading(true);
@@ -622,13 +626,16 @@ export default function Employees({
           <div className="ops-metrics">
             <div>
               <span>Employees</span>
-              <strong>{directory?.counts.total ?? employees.length}</strong>
+              <strong>
+                {directoryReady ? directory.counts.total : unavailableTotal}
+              </strong>
             </div>
             <div>
               <span>Assigned Devices</span>
               <strong>
-                {directory?.counts.assigned_devices ??
-                  devices.filter((device) => device.assignment).length}
+                {directoryReady
+                  ? directory.counts.assigned_devices
+                  : unavailableTotal}
               </strong>
             </div>
           </div>
@@ -702,11 +709,11 @@ export default function Employees({
               {directoryError && (
                 <p role="alert">
                   {directoryError}{' '}
-                  <button
-                    onClick={() => setDirectoryAttempt((value) => value + 1)}
+                  <DirectoryRetryButton
+                    onRetry={() => setDirectoryAttempt((value) => value + 1)}
                   >
                     Retry employees
-                  </button>
+                  </DirectoryRetryButton>
                 </p>
               )}
               <div
@@ -714,7 +721,7 @@ export default function Employees({
                 aria-busy={directoryLoading}
                 data-directory-scroll
                 role="region"
-                aria-label="Employee directory, scroll for more columns"
+                aria-label="Employee directory"
                 tabIndex={0}
               >
                 <table>
@@ -734,15 +741,15 @@ export default function Employees({
                       : []
                     ).map((employee) => (
                       <tr key={employee.id}>
-                        <th>
+                        <th scope="row">
                           <a
                             href={`#/employees/${encodeURIComponent(employee.id)}`}
                           >
                             {employee.name}
                           </a>
                         </th>
-                        <td>{employee.employeeCode}</td>
-                        <td>
+                        <td data-label="ID">{employee.employeeCode}</td>
+                        <td data-label="Department">
                           {departments.find(
                             (item) => item.id === employee.departmentId,
                           )?.name ??
@@ -751,17 +758,17 @@ export default function Employees({
                             )?.department_name ??
                             'Unassigned'}
                         </td>
-                        <td>
+                        <td data-label="Devices">
                           {directory?.items.find(
                             (item) => item.id === employee.id,
                           )?.device_ids.length ?? employee.devices.length}
                         </td>
-                        <td>
+                        <td data-label="Status">
                           {employee.status === 'inactive'
                             ? 'Inactive'
                             : 'Active'}
                         </td>
-                        <td>
+                        <td data-label="Actions">
                           <a
                             className="emp-list__details"
                             href={`#/employees/${encodeURIComponent(employee.id)}`}
@@ -779,7 +786,7 @@ export default function Employees({
                     <p>No matching employee or device found.</p>
                   )}
               </div>
-              {directory && (
+              {directoryReady && (
                 <nav
                   className="directory-pagination"
                   aria-label="Employee pages"

@@ -1,0 +1,86 @@
+# Local pilot only. Start through the reviewed operator procedure, never Jenkins.
+name: lingaasys360-pilot-${LAB_ID:?Set a unique approved LAB_ID}
+
+x-pilot-logging: &pilot-logging
+  driver: json-file
+  options: { max-size: '10m', max-file: '3' }
+
+services:
+  db:
+    extends: { file: ../docker/compose.yaml, service: db }
+    mem_limit: 4g
+    cpus: 2
+    logging: *pilot-logging
+  backend:
+    extends: { file: ../docker/compose.yaml, service: backend }
+    mem_limit: 2g
+    cpus: 2
+    environment:
+      LINGAASYS_MONITORING_FOUNDATION_ENABLED: 'false'
+      LINGAASYS_MONITORING_IMPORT_ENABLED: 'false'
+      LINGAASYS_WEBAUTHN_ENABLED: 'false'
+      LINGAASYS_SCREENSHOT_RETENTION_DAYS: '7'
+    logging: *pilot-logging
+  frontend:
+    extends: { file: ../docker/compose.yaml, service: frontend }
+    mem_limit: 512m
+    cpus: 1
+    logging: *pilot-logging
+  proxy:
+    extends: { file: ../docker/compose.yaml, service: proxy }
+    mem_limit: 256m
+    cpus: 1
+    ports: !override
+      - '${HTTPS_BIND_IP:?Bind only the approved lab interface}:443:8443'
+      - '${HTTPS_BIND_IP:?Bind only the approved lab interface}:80:8080'
+    logging: *pilot-logging
+  maintenance:
+    extends: { file: ../docker/compose.yaml, service: maintenance }
+    mem_limit: 2g
+    logging: *pilot-logging
+  qualification-db:
+    profiles: [qualification]
+    image: ${POSTGRES_IMAGE:?Use the existing reviewed PostgreSQL digest}
+    platform: linux/amd64
+    restart: 'no'
+    mem_limit: 3g
+    environment:
+      POSTGRES_USER: ls360_qualification
+      POSTGRES_DB: ls360_qualification
+      POSTGRES_PASSWORD_FILE: /run/secrets/qualification_password
+      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
+      PGDATA: /var/lib/postgresql/18/docker
+    secrets: [qualification_password]
+    volumes: [qualification_data:/var/lib/postgresql]
+    networks: [qualification]
+    healthcheck:
+      test: [CMD, pg_isready, -U, ls360_qualification, -d, ls360_qualification]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+    logging: *pilot-logging
+
+# Project-scoped, non-external volumes; never reference a staging volume.
+volumes:
+  postgres_data: {}
+  qualification_data: {}
+networks:
+  edge: {}
+  smtp_egress: { internal: true }
+  web: { internal: true }
+  data: { internal: true }
+  qualification: { internal: true }
+  api:
+    internal: true
+    ipam:
+      { config: [{ subnet: '${API_NETWORK_CIDR:?Review isolated subnet}' }] }
+secrets:
+  postgres_admin_password: { file: '${SECRETS_DIR:?}/postgres_admin_password' }
+  db_runtime_password: { file: '${SECRETS_DIR}/db_runtime_password' }
+  db_migrator_password: { file: '${SECRETS_DIR}/db_migrator_password' }
+  app_encryption_key: { file: '${SECRETS_DIR}/app_encryption_key' }
+  smtp_password: { file: '${SECRETS_DIR}/smtp_password' }
+  smtp_ca_bundle: { file: '${SECRETS_DIR}/smtp_ca_bundle.pem' }
+  tls_certificate: { file: '${SECRETS_DIR}/tls_certificate.pem' }
+  tls_private_key: { file: '${SECRETS_DIR}/tls_private_key.pem' }
+  qualification_password: { file: '${SECRETS_DIR}/qualification_password' }

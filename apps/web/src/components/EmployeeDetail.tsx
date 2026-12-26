@@ -803,6 +803,16 @@ export default function EmployeeDetail({
           </dl>
         </div>
         <div className="emp360__top-actions">
+          {tab === 'overview' && can('employees:view') && (
+            <button
+              className="emp360__back"
+              type="button"
+              disabled={state === 'loading' || deviceState === 'loading'}
+              onClick={() => setRevision((value) => value + 1)}
+            >
+              Refresh device status
+            </button>
+          )}
           <a className="emp360__back" href={backHref}>
             <Icon name="chevron" size={16} /> {backLabel}
           </a>
@@ -832,6 +842,10 @@ export default function EmployeeDetail({
           </div>
           <span className="emp360__scope-note">This employee only</span>
         </div>
+        <p className="ops-hint" role="note">
+          Device status reflects the latest server-received heartbeat, not a
+          live connectivity test.
+        </p>
         {state === 'ready' && devices.length > 0 && (
           <label className="employee-endpoint-select">
             Selected endpoint

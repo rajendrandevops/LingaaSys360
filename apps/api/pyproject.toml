@@ -8,12 +8,15 @@ version = "0.1.0"
 description = "LingaaSys360 FastAPI application"
 requires-python = ">=3.12"
 dependencies = [
-  "Pillow>=12,<13",
+  "Pillow>=13.0.0,<14",
   "reportlab>=5.0.1,<6",
   "webauthn>=2.6,<2.7",
   "alembic>=1.14,<2",
   "email-validator>=2.2,<3",
-  "cryptography>=44,<46",
+  "cryptography>=50.0.2,<51",
+  "dnspython>=2.9.2,<3",
+  "opentelemetry-api>=1.45.2,<1.46",
+  "pyOpenSSL>=26.4.0,<27",
   "fastapi>=0.115,<1",
   "psycopg[binary]>=3.2,<4",
   "pwdlib[argon2]>=0.2,<1",

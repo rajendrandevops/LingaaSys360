@@ -34,6 +34,9 @@ const routesModule = await import(
 const dashboardSummaryModule = await import(
   `data:text/javascript,${encodeURIComponent(ts.transpileModule(readFileSync(new URL('../src/lib/dashboard-summary.ts', import.meta.url), 'utf8'), { compilerOptions: { module: ts.ModuleKind.ES2022, target: ts.ScriptTarget.ES2022 } }).outputText)}`
 );
+const reportColumnsModule = await import(
+  `data:text/javascript,${encodeURIComponent(ts.transpileModule(readFileSync(new URL('../src/lib/report-columns.ts', import.meta.url), 'utf8'), { compilerOptions: { module: ts.ModuleKind.ES2022, target: ts.ScriptTarget.ES2022 } }).outputText)}`
+);
 function component(name, hash) {
   const source = readFileSync(
     new URL(`../src/components/${name}.tsx`, import.meta.url),
@@ -55,6 +58,7 @@ function component(name, hash) {
       if (name === '../lib/read-polling') return {};
       if (name === '../lib/routes') return routesModule;
       if (name === '../lib/dashboard-summary') return dashboardSummaryModule;
+      if (name === '../lib/report-columns') return reportColumnsModule;
       if (name.endsWith('.css')) return {};
       if (name === '../lib/tabs')
         return {
@@ -69,6 +73,8 @@ function component(name, hash) {
         };
 
       if (name === './PasskeySecurity') return { default: () => null };
+      if (name === './OrganizationLogoForm')
+        return { default: component('OrganizationLogoForm', hash) };
       if (name === './Devices') return { default: () => null };
       if (name === './EmailTransportForm')
         return { default: component('EmailTransportForm', hash) };
@@ -278,19 +284,13 @@ test('Agent Management shows read-only inventory and keeps enrollment in Employe
     html,
     /Generate Enrollment Credential|Authorize replacement|Device security &amp; removal status/,
   );
-  // Deployment limitations now belong to the single page-level disclosure.
+  // Downloads no longer repeats inventory or endpoint controls.
   const page = readFileSync(
     new URL('../src/components/AdministrationPage.tsx', import.meta.url),
     'utf8',
   );
-  assert.match(
-    page,
-    /Deployment capabilities &amp; limitations|Deployment capabilities & limitations/,
-  );
-  assert.match(
-    page,
-    /Employee-bound enrollment and\s+endpoint-removal authorization are managed in Employee 360/,
-  );
+  assert.match(page, /Windows installer unavailable/);
+  assert.match(page, /href="#\/devices"/);
   assert.doesNotMatch(
     page,
     /Generate Enrollment Token|Administrative enrollment & recovery/,
@@ -314,3 +314,29 @@ test('Agent inventory read permission is checked before presenting records or se
     /Loading enrolled agents|Revoke credential|Authorize replacement/,
   );
 });
+
+for (const canUpload of [true, false]) {
+  test(`organization logo initial controls respect upload authority: ${canUpload}`, () => {
+    const html = renderToStaticMarkup(
+      createElement(component('OrganizationLogoForm', '#/settings'), {
+        profile: null,
+        canUpload,
+        onSaved() {
+          throw new Error('No upload during initial render');
+        },
+      }),
+    );
+    assert.match(html, /Approved LingaaSys\u221e branding remains in use/);
+    assert.match(html, /four million pixels/);
+    assert.doesNotMatch(html, /Logo uploaded and validated/);
+    if (canUpload) {
+      assert.match(html, /type="file"/);
+      assert.match(html, /accept="image\/png,image\/jpeg,image\/webp"/);
+      assert.match(html, /aria-describedby="organization-logo-help"/);
+      assert.match(html, /disabled=""[^>]*>Upload logo/);
+    } else {
+      assert.doesNotMatch(html, /type="file"|>Upload logo</);
+      assert.match(html, /Only the Super Admin/);
+    }
+  });
+}

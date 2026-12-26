@@ -4,12 +4,13 @@ import hashlib
 import json
 import mimetypes
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from app.core.config import get_settings
+from app.domains.agent_artifacts.release_policy import approved_release
 
 SAFE_FILENAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,180}$")
 ALLOWED_PLATFORMS = {"windows"}
@@ -29,6 +30,7 @@ class AgentArtifact:
     content_type: str
     created_at: str | None = None
     published_at: str | None = None
+    release_approved: bool = False
 
 
 def manifest_path() -> Path:
@@ -70,6 +72,8 @@ def calculate_sha256(path: Path) -> str:
 
 
 def normalize_record(record: dict[str, Any], root: Path) -> AgentArtifact | None:
+    if not isinstance(record, dict):
+        return None
     artifact_id = str(record.get("id") or "").strip()
     platform = str(record.get("platform") or "").strip().lower()
     architecture = str(record.get("architecture") or "").strip().lower()
@@ -89,8 +93,16 @@ def normalize_record(record: dict[str, Any], root: Path) -> AgentArtifact | None
         return None
     size = path.stat().st_size
     sha256 = calculate_sha256(path)
+    # A supplied release digest is a pin, not a hint to silently recompute.
+    expected = record.get("sha256")
+    if expected is not None and (
+        not isinstance(expected, str)
+        or not re.fullmatch(r"[0-9a-fA-F]{64}", expected)
+        or sha256 != expected.lower()
+    ):
+        return None
     content_type = mimetypes.guess_type(filename)[0] or "application/octet-stream"
-    return AgentArtifact(
+    artifact = AgentArtifact(
         id=artifact_id,
         platform=platform,
         architecture=architecture,
@@ -101,8 +113,11 @@ def normalize_record(record: dict[str, Any], root: Path) -> AgentArtifact | None
         status=status,
         content_type=content_type,
         created_at=str(record.get("created_at") or "") or None,
-        published_at=str(record.get("published_at") or datetime.fromtimestamp(path.stat().st_mtime).isoformat()),
+        published_at=str(
+            record.get("published_at") or datetime.fromtimestamp(path.stat().st_mtime).isoformat()
+        ),
     )
+    return replace(artifact, release_approved=approved_release(record, artifact))
 
 
 def list_published_artifacts() -> list[AgentArtifact]:
@@ -121,6 +136,18 @@ def artifact_file_path(artifact: AgentArtifact) -> Path:
     return path
 
 
+def read_artifact_bytes(artifact: AgentArtifact) -> bytes:
+    """Validate the bytes actually sent, including a change after catalog lookup.
+
+    The publication store must remain read-only to the API. This detects drift;
+    it does not attest signing, approval or native installer qualification.
+    """
+    content = artifact_file_path(artifact).read_bytes()
+    if len(content) != artifact.size or hashlib.sha256(content).hexdigest() != artifact.sha256:
+        raise FileNotFoundError("Published artifact integrity check failed")
+    return content
+
+
 def serialize_artifact(artifact: AgentArtifact) -> dict[str, Any]:
     return {
         "id": artifact.id,
@@ -133,4 +160,5 @@ def serialize_artifact(artifact: AgentArtifact) -> dict[str, Any]:
         "status": artifact.status,
         "created_at": artifact.created_at,
         "published_at": artifact.published_at,
+        "release_approved": artifact.release_approved,
     }

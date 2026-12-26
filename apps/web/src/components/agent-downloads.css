@@ -1,0 +1,49 @@
+.agent-downloads {
+  max-width: 58rem;
+  display: grid;
+  gap: 1.25rem;
+}
+.agent-download-card {
+  display: grid;
+  gap: 1rem;
+}
+.agent-download-card h2,
+.agent-download-card p {
+  margin: 0;
+}
+.agent-download-card > button,
+.agent-download-unavailable > button {
+  min-height: 44px;
+  justify-self: start;
+}
+.agent-download-unavailable {
+  display: grid;
+  gap: 1rem;
+  padding-block: 1rem;
+}
+.agent-download-facts {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1.25rem;
+  margin: 0;
+}
+.agent-download-facts dt {
+  color: var(--muted);
+  font-size: var(--font-size-label);
+}
+.agent-download-facts dd {
+  margin: 0.35rem 0 0;
+  overflow-wrap: anywhere;
+}
+.agent-download-checksum {
+  grid-column: 1 / -1;
+}
+@media (max-width: 500px) {
+  .agent-download-facts {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .agent-download-card > button,
+  .agent-download-unavailable > button {
+    width: 100%;
+  }
+}

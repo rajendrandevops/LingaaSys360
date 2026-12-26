@@ -94,7 +94,9 @@ def gated(api, monkeypatch):
     from auth_helpers import finish_fixture_mfa
 
     client, sessions = api
-    client.webauthn_test_password = secrets.token_urlsafe(32) + "!aA7"
+    # Preserve 256 random bits without accidentally embedding identity words
+    # such as "MFA", which the real password policy correctly rejects.
+    client.webauthn_test_password = secrets.token_hex(32) + "!aA7"
     result = client.post(
         "/api/v1/bootstrap",
         json={

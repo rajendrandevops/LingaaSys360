@@ -98,11 +98,18 @@ def main():
                     def intercept(route):
                         if route.request.resource_type == "document":
                             route.fulfill(content_type="text/html", body=document)
-                        elif route.request.url.endswith("/brand/lingaasys360-logo.png"):
+                        elif route.request.url.endswith(
+                            (
+                                "/brand/lingaasys360-logo.png",
+                                "/brand/lingaasys-infinity.png",
+                            )
+                        ):
                             route.fulfill(
                                 content_type="image/png",
                                 body=(
-                                    ROOT / "apps/web/public/brand/lingaasys360-logo.png"
+                                    ROOT
+                                    / "apps/web/public/brand"
+                                    / route.request.url.rsplit("/", 1)[-1]
                                 ).read_bytes(),
                             )
                         else:

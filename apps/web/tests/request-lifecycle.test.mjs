@@ -357,3 +357,68 @@ test('existing signal-owned monitoring reads preserve deliberate AbortError', as
   await pending;
   assert.equal(c.calls.length, 1);
 });
+
+for (const [label, read] of [
+  [
+    'department directory',
+    (c, signal) => c.api.departmentDirectory({}, signal),
+  ],
+  [
+    'department by UUID',
+    (c, signal) => c.api.departmentById('department-uuid', signal),
+  ],
+  ['employee directory', (c, signal) => c.api.employeeDirectory({}, signal)],
+  [
+    'employee by UUID',
+    (c, signal) => c.api.getEmployeeById('employee-uuid', signal),
+  ],
+]) {
+  test(`${label} honors owner cancellation without retries`, async () => {
+    const c = client(() => new Promise(() => {}));
+    const owner = new AbortController();
+    const pending = assert.rejects(
+      read(c, owner.signal),
+      (e) => e.name === 'AbortError',
+    );
+    owner.abort();
+    await pending;
+    assert.equal(c.calls.length, 1);
+    assert.equal(c.calls[0].init.signal.aborted, true);
+    assert.equal(c.time.size, 0);
+  });
+}
+
+test('department employee paging carries exact scope, category and assignment filters', async () => {
+  const c = client(async () => response({ items: [], total: 0 }));
+  await c.api.employeeDirectory({
+    departmentId: 'department-uuid',
+    q: 'EC-123',
+    category: 'Employee',
+    assignment: 'unassigned',
+    includeDevices: true,
+    page: 3,
+    pageSize: 12,
+  });
+  const query = new URL(c.calls[0].url, 'https://synthetic.test').searchParams;
+  assert.equal(query.get('department_id'), 'department-uuid');
+  assert.equal(query.get('q'), 'EC-123');
+  assert.equal(query.get('category'), 'Employee');
+  assert.equal(query.get('assignment'), 'unassigned');
+  assert.equal(query.get('include_devices'), 'true');
+  assert.equal(query.get('page'), '3');
+  assert.equal(query.get('page_size'), '12');
+});
+
+test('directory choices do not reuse prior response data as an authorization cache', async () => {
+  let generation = 0;
+  const c = client(async () => response({ items: [{ id: ++generation }] }));
+  assert.equal((await c.api.employeeDirectory()).items[0].id, 1);
+  assert.equal((await c.api.employeeDirectory()).items[0].id, 2);
+  assert.equal(c.calls.length, 2);
+  assert.ok(
+    c.calls.every(
+      (call) =>
+        call.init.cache === 'no-store' && call.init.credentials === 'include',
+    ),
+  );
+});

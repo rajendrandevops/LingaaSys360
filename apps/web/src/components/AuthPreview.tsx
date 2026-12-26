@@ -1,4 +1,5 @@
 import { browserCeremony } from '../lib/webauthn';
+import { PRODUCT_NAME } from '../lib/branding';
 import QRCode from 'qrcode';
 import { useEffect, useState, type FormEvent, type KeyboardEvent } from 'react';
 import {
@@ -51,7 +52,7 @@ function EyeIcon({ hidden }: { hidden: boolean }) {
 export default function AuthPreview({
   screen,
   logo,
-  organizationName = 'LingaaSys360',
+  organizationName = PRODUCT_NAME,
   sessionMessage = '',
   canRestoreRoute,
 }: {
@@ -391,15 +392,6 @@ export default function AuthPreview({
     <main
       className={`auth-page${screen === 'verify' && pending.state === 'two_factor_enrollment_required' ? ' auth-page--enrollment' : ''}`}
     >
-      <div className="auth-building" aria-hidden="true">
-        <img
-          src="/brand/lingaasys360-reference.png"
-          alt=""
-          width={1672}
-          height={941}
-          decoding="async"
-        />
-      </div>
       <div className="auth-ambient" aria-hidden="true">
         <span />
         <span />
@@ -408,7 +400,7 @@ export default function AuthPreview({
       <div className="auth-layout">
         <section
           className="auth-story"
-          aria-label="LingaaSys360 administration"
+          aria-label={`${PRODUCT_NAME} administration`}
         >
           <p className="auth-story__eyebrow">WORKPLACE INTELLIGENCE</p>
           <h2>One secure view of your managed workplace.</h2>

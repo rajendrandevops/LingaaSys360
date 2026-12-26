@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <AssemblyName>LingaaSysSetup-LAB-0.1.0-preview.1</AssemblyName>
+    <Version>0.1.0</Version>
+    <FileVersion>0.1.0.1</FileVersion>
+    <ApplicationManifest>app.manifest</ApplicationManifest>
+    <SelfContained>false</SelfContained>
+    <PublishSingleFile>false</PublishSingleFile>
+    <PublishTrimmed>false</PublishTrimmed>
+    <NuGetAudit>false</NuGetAudit>
+    <RestoreSources></RestoreSources>
+  </PropertyGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="$(BrokerPath)" LogicalName="setup.broker" />
+    <EmbeddedResource Include="$(LabMsiPath)" LogicalName="setup.msi" />
+    <EmbeddedResource Include="$(LogoPath)" LogicalName="setup.logo" />
+  </ItemGroup>
+</Project>

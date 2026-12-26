@@ -9,10 +9,12 @@ import fastapi.dependencies.utils
 import fastapi.routing
 import httpx
 import starlette.concurrency
+from app.core.config import get_settings
 from app.core.database import Base, get_db
 from app.domains.auth.router import login_attempts
 from app.domains.auth.service import _totp_code
 from app.main import create_app
+from cryptography.fernet import Fernet
 from lingaasys_agent.config import AgentConfig
 from lingaasys_agent.credentials import FileCredentialStore
 from lingaasys_agent.enrollment import enroll
@@ -44,7 +46,9 @@ starlette.concurrency.run_in_threadpool = inline_run_in_threadpool
 fastapi.routing.run_in_threadpool = inline_run_in_threadpool
 fastapi.dependencies.utils.run_in_threadpool = inline_run_in_threadpool
 fastapi.concurrency.contextmanager_in_threadpool = inline_contextmanager_in_threadpool
-fastapi.dependencies.utils.contextmanager_in_threadpool = inline_contextmanager_in_threadpool
+fastapi.dependencies.utils.contextmanager_in_threadpool = (
+    inline_contextmanager_in_threadpool
+)
 
 
 class LocalAsgiClient:
@@ -55,7 +59,9 @@ class LocalAsgiClient:
     def request(self, method: str, url: str, **kwargs) -> httpx.Response:
         async def send() -> httpx.Response:
             transport = httpx.ASGITransport(app=self.app)
-            async with httpx.AsyncClient(transport=transport, base_url=self.base_url) as client:
+            async with httpx.AsyncClient(
+                transport=transport, base_url=self.base_url
+            ) as client:
                 response = await client.request(method, url, **kwargs)
                 await response.aread()
                 return response
@@ -77,11 +83,20 @@ class BackendTransport:
         headers = {}
         if credential:
             headers["Authorization"] = f"LingaaSys360-Agent {credential}"
-        response = self.client.post(f"/api/v1/{path.lstrip('/')}", json=payload, headers=headers)
+        response = self.client.post(
+            f"/api/v1/{path.lstrip('/')}", json=payload, headers=headers
+        )
         return HttpResponse(response.status_code, response.json())
 
 
-def test_agent_local_backend_enrollment_and_heartbeat(tmp_path):
+def test_agent_local_backend_enrollment_and_heartbeat(tmp_path, monkeypatch):
+    # This module also runs without the API suite/conftest. Never rely on its key.
+    settings = get_settings()
+    monkeypatch.setattr(settings, "environment", "test")
+    monkeypatch.setattr(settings, "database_url", "sqlite+pysqlite:///:memory:")
+    monkeypatch.setattr(
+        settings, "secret_encryption_key", Fernet.generate_key().decode()
+    )
     engine = create_engine(
         "sqlite+pysqlite:///:memory:",
         connect_args={"check_same_thread": False},
@@ -113,13 +128,18 @@ def test_agent_local_backend_enrollment_and_heartbeat(tmp_path):
     )
     assert login.status_code == 200
     pending = login.json()["data"]["pending_token"]
-    setup = client.post("/api/v1/auth/challenge/totp/start", json={"pending_token": pending})
+    setup = client.post(
+        "/api/v1/auth/challenge/totp/start", json={"pending_token": pending}
+    )
     assert setup.status_code == 200
     secret = parse_qs(urlparse(setup.json()["data"]["otpauth_uri"]).query)["secret"][0]
-    login = client.post("/api/v1/auth/challenge/totp/verify", json={
-        "pending_token": pending,
-        "code": _totp_code(secret, int(__import__("time").time()) // 30),
-    })
+    login = client.post(
+        "/api/v1/auth/challenge/totp/verify",
+        json={
+            "pending_token": pending,
+            "code": _totp_code(secret, int(__import__("time").time()) // 30),
+        },
+    )
     assert login.status_code == 200
     headers = {"Authorization": f"Bearer {login.json()['data']['access_token']}"}
     enrollment_response = client.post("/api/v1/agent-enrollments", headers=headers)
@@ -143,7 +163,9 @@ def test_agent_local_backend_enrollment_and_heartbeat(tmp_path):
         credential_store=credential_store,
         transport=transport,
     )
-    device = client.get(f"/api/v1/devices/{result.device_id}", headers=headers).json()["data"]
+    device = client.get(f"/api/v1/devices/{result.device_id}", headers=headers).json()[
+        "data"
+    ]
     assert device["enrollment_status"] == "unassigned"
     assert device["employee_id"] is None
 
@@ -154,7 +176,9 @@ def test_agent_local_backend_enrollment_and_heartbeat(tmp_path):
         transport=transport,
     )
     assert heartbeat.accepted is True
-    updated = client.get(f"/api/v1/devices/{result.device_id}", headers=headers).json()["data"]
+    updated = client.get(f"/api/v1/devices/{result.device_id}", headers=headers).json()[
+        "data"
+    ]
     assert updated["connection_status"] == "online"
     assert updated["last_seen_at"] is not None
 

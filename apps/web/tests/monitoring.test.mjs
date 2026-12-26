@@ -1,3 +1,4 @@
+import { brandingModule } from './branding-fixture.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -34,6 +35,8 @@ function load(file, dependencies = {}, globals = {}) {
   runInNewContext(outputText, {
     exports,
     require: (name) => {
+      if (name === '../lib/branding' || name === './lib/branding')
+        return brandingModule;
       if (name.endsWith('.css')) return {};
       if (name in dependencies) return dependencies[name];
       if (name === 'react' || name === 'react/jsx-runtime')

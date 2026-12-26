@@ -27,6 +27,7 @@ function load(relative, mocks = {}) {
   return exports;
 }
 const dateTime = load('../src/lib/date-time.ts');
+const retryButton = load('../src/components/DirectoryRetryButton.tsx');
 
 test('one employee PATCH refreshes names and department counts without changing device identity', async () => {
   let calls = 0;
@@ -317,6 +318,7 @@ async function employeeForms(hash) {
         };
       if (name === './Toast') return { useToast: () => () => {} };
       if (name === './SearchInput') return { default: () => 'Search' };
+      if (name === './DirectoryRetryButton') return retryButton;
       throw new Error(`Unexpected import: ${name}`);
     },
   });

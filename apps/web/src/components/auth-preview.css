@@ -144,6 +144,8 @@
   }
 }
 .auth-card {
+  --auth-control-border: #73849b;
+  --auth-focus: #2563eb;
   width: 100%;
   max-height: calc(100vh - 2rem);
   overflow: auto;
@@ -226,15 +228,16 @@
   width: 100%;
   min-height: 44px;
   padding: 0.7rem 0.8rem;
-  border: 1px solid #b8cfcd;
+  border: 1px solid var(--auth-control-border);
   border-radius: 0.7rem;
   background: linear-gradient(140deg, #f2f6ff, #f9fbff);
   color: #15333b;
   font: var(--font-control);
 }
 .auth-card input:focus {
-  outline: 3px solid rgba(255, 122, 0, 0.22);
-  border-color: var(--brand-orange);
+  outline: 3px solid var(--auth-focus);
+  outline-offset: 2px;
+  border-color: var(--auth-focus);
 }
 .auth-password {
   position: relative;

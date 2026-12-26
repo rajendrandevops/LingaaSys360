@@ -133,6 +133,7 @@ def main():
                     r.fulfill(status=200, content_type="text/html", body=html)
                 elif r.request.url in [
                     ORIGIN + "/brand/lingaasys360-logo.png",
+                    ORIGIN + "/brand/lingaasys-infinity.png",
                     ORIGIN + "/brand/lingaasys360-reference.png",
                 ]:
                     r.fulfill(

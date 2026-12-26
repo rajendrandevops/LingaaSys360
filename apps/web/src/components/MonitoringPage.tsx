@@ -168,7 +168,7 @@ export default function MonitoringPage({
             <p>
               {page === 'attendance'
                 ? 'Attendance is entered explicitly by authorized operators. Device heartbeats never imply attendance.'
-                : 'Records originate from explicit operator imports, not verified endpoint collection. Missing data is not inactivity or poor performance.'}
+                : 'Records are stored operator imports or device submissions. Native endpoint collection is not qualified. Missing data is not inactivity or poor performance.'}
             </p>
             <p>
               {module === 'attendance'

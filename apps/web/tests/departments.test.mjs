@@ -9,6 +9,22 @@ import { runInNewContext } from 'node:vm';
 import ts from 'typescript';
 
 const localRequire = createRequire(import.meta.url);
+const retryExports = {};
+runInNewContext(
+  ts.transpileModule(
+    readFileSync(
+      new URL('../src/components/DirectoryRetryButton.tsx', import.meta.url),
+      'utf8',
+    ),
+    {
+      compilerOptions: {
+        module: ts.ModuleKind.CommonJS,
+        jsx: ts.JsxEmit.ReactJSX,
+      },
+    },
+  ).outputText,
+  { exports: retryExports, require: localRequire },
+);
 const source = readFileSync(
   new URL('../src/components/Departments.tsx', import.meta.url),
   'utf8',
@@ -75,6 +91,31 @@ function render(
   } = {},
 ) {
   const exports = {};
+  let stateIndex = 0;
+  const scopedEmployees = employees.filter(
+    (item) => item.departmentId === 'tech-infra',
+  );
+  const selected = records.find((item) => item.id === 'tech-infra');
+  const loadedStates = {
+    1: records,
+    2: selected ? { ...selected, employeeCount: scopedEmployees.length } : null,
+    3: {
+      items: scopedEmployees.slice(0, 12).map((item) => ({
+        id: item.id,
+        employee_code: item.employeeCode,
+        display_name: item.displayName || item.name,
+        category: item.category,
+        department_id: item.departmentId,
+        device_ids: [],
+        device_hostnames: [],
+      })),
+      total: scopedEmployees.length,
+      page: 1,
+      page_size: 12,
+    },
+    4: { items: [], total: 0, page: 1, page_size: 20 },
+    5: [...new Set(scopedEmployees.map((item) => item.category))],
+  };
   runInNewContext(outputText, {
     exports,
     window: {
@@ -104,18 +145,29 @@ function render(
           getManagedDevices: () => [],
           setOperationalDepartments: () => {},
           mapApiDepartment: (value) => value,
+          mapApiDevice: (value) => value,
         };
       if (name === '../lib/api/client')
         return { api: {}, apiErrorMessage: () => 'Unavailable' };
       if (name === '../lib/routes') return routeExports;
       if (name === './department-employee-directory') return directoryExports;
       if (name === './Toast') return { useToast: () => () => {} };
+      if (name === './DirectoryRetryButton') return retryExports;
       if (name === './SearchInput')
         return { default: ({ label }) => createElement('label', null, label) };
       if (name === './ui')
         return { Icon: () => createElement('span', null, 'icon') };
-      if (name === 'react' || name === 'react/jsx-runtime')
-        return localRequire(name);
+      if (name === 'react')
+        return {
+          ...localRequire(name),
+          useState(initial) {
+            const slot = ++stateIndex;
+            return localRequire(name).useState(
+              slot in loadedStates ? loadedStates[slot] : initial,
+            );
+          },
+        };
+      if (name === 'react/jsx-runtime') return localRequire(name);
       throw new Error(`Unexpected import: ${name}`);
     },
   });

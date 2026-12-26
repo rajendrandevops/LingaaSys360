@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from .backoff import retry_delay
 from .config import AgentConfig
 from .credentials import CredentialStore
+from .diagnostics import safe_diagnostic
 from .heartbeat import AgentNotEnrolled, send_heartbeat
 from .state import AgentState, StateStore
 from .transport import AgentTransport, AuthenticationRejected, TransportError
@@ -48,6 +49,16 @@ class AgentServiceRuntime:
         self.jitter = jitter
         self.backoff = 1.0
         self.rejected_credential_digest: bytes | None = None
+        self._enrollment_binding = self._binding(state) if state.enrolled else None
+
+    @staticmethod
+    def _binding(state: AgentState) -> tuple:
+        return (
+            state.device_uid,
+            state.device_id,
+            state.server_url,
+            state.allow_loopback_http,
+        )
 
     def stop(self) -> None:
         self.stop_event.set()
@@ -65,11 +76,25 @@ class AgentServiceRuntime:
             return False
         if self.state_store is not None:
             try:
-                self.state = self.state_store.load()
+                candidate = self.state_store.load()
             except (OSError, ValueError):
-                self.logger("Agent local state unreadable; administrator attention required")
+                self.logger(
+                    "Agent local state unreadable; administrator attention required"
+                )
                 self.wait_or_stop(self.config.max_backoff_seconds)
                 return False
+            if (
+                self._enrollment_binding is not None
+                and self._binding(candidate) != self._enrollment_binding
+            ):
+                self.logger(
+                    "[AGENT_SERVICE_IDENTITY_CHANGED] Enrolled identity or destination changed; heartbeat paused for administrator review; no state was modified."
+                )
+                self.wait_or_stop(self.config.max_backoff_seconds)
+                return False
+            self.state = candidate
+            if candidate.enrolled and self._enrollment_binding is None:
+                self._enrollment_binding = self._binding(candidate)
         if not self.state.enrolled:
             self.logger(
                 "Agent service is not enrolled; waiting for administrator enrollment"
@@ -79,7 +104,9 @@ class AgentServiceRuntime:
         try:
             credential = self.credential_store.load_device_credential()
         except (OSError, ValueError):
-            self.logger("Agent credential protection unavailable; administrator attention required")
+            self.logger(
+                "Agent credential protection unavailable; administrator attention required"
+            )
             self.wait_or_stop(self.config.max_backoff_seconds)
             return False
         if not credential:
@@ -116,14 +143,17 @@ class AgentServiceRuntime:
             self.wait_or_stop(self.config.max_backoff_seconds)
             return False
         except (OSError, ValueError):
-            self.logger("Agent credential or configuration unavailable; administrator attention required")
+            self.logger(
+                "Agent credential or configuration unavailable; administrator attention required"
+            )
             self.wait_or_stop(self.config.max_backoff_seconds)
             return False
         except TransportError as exc:
-            self.logger(str(exc))
+            self.logger(safe_diagnostic(exc))
             self.wait_or_stop(
                 retry_delay(self.backoff, self.config.max_backoff_seconds, self.jitter)
-                if exc.retryable else self.config.max_backoff_seconds
+                if exc.retryable
+                else self.config.max_backoff_seconds
             )
             if exc.retryable:
                 self.backoff = min(self.config.max_backoff_seconds, self.backoff * 2)

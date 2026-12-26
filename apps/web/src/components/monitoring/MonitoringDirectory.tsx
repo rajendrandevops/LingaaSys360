@@ -25,6 +25,11 @@ import AttendanceHistory from './AttendanceHistory';
 import MediaViewer from './MediaViewer';
 
 type Row = Attendance | Observation | StoredScreenshot | Aggregate;
+function observationSource(source: Observation['source']) {
+  return source === 'device_agent'
+    ? 'Device submission — native collector unqualified'
+    : 'Operator import';
+}
 function hashContext() {
   const query = new URLSearchParams(window.location.hash.split('?')[1] ?? '');
   return {
@@ -497,7 +502,10 @@ export default function MonitoringDirectory({
                     <p className="monitoring-id">
                       Employee {r.employee_id} · Device {r.device_id}
                     </p>
-                    <p>Source: operator import · event-time assignment</p>
+                    <p>
+                      Source: {observationSource(r.source)} · event-time
+                      assignment
+                    </p>
                     <button onClick={() => setDetail(r)}>Event details</button>
                   </li>
                 ))}
@@ -615,7 +623,10 @@ export default function MonitoringDirectory({
             <dt>Ended</dt>
             <dd>{timestamp(detail.ended_at)}</dd>
             <dt>Source</dt>
-            <dd>Operator import — not verified endpoint telemetry</dd>
+            <dd>
+              {observationSource(detail.source)} — not verified endpoint
+              telemetry
+            </dd>
             <dt>Read expiry</dt>
             <dd>{timestamp(detail.expires_at)}</dd>
             {detail.kind === 'usb' ? (

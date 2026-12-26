@@ -6,6 +6,7 @@ from datetime import UTC, datetime, timedelta
 from fastapi import APIRouter, Depends, File, HTTPException, Request, Response, UploadFile, status
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from app.core.audit import record_audit
 from app.core.database import get_db
@@ -18,6 +19,12 @@ from app.domains.notifications.service import (
     get_effective_smtp_configuration,
     send_smtp_message,
     server_smtp_configuration,
+)
+from app.domains.settings.images import (
+    ALLOWED_LOGOS,
+    MAX_LOGO_BYTES,
+    normalize_logo,
+    processing_slot,
 )
 from app.domains.settings.schemas import (
     EmailConfigurationUpdate,
@@ -35,12 +42,6 @@ from app.models.entities import (
 )
 
 router = APIRouter(tags=["settings"], dependencies=[Depends(require_recent_mfa_for_mutation)])
-ALLOWED_LOGOS = {
-    "image/png": (b"\x89PNG\r\n\x1a\n",),
-    "image/jpeg": (b"\xff\xd8\xff",),
-    "image/webp": (b"RIFF",),
-}
-MAX_LOGO_BYTES = 5 * 1024 * 1024
 
 
 def organization(db: Session, *, create: bool = False) -> OrganizationProfile:
@@ -78,7 +79,12 @@ def public_logo(db: Session = Depends(get_db)):
     return Response(
         profile.logo_content,
         media_type=profile.logo_content_type,
-        headers={"Cache-Control": "public, max-age=300", "ETag": profile.logo_sha256 or ""},
+        headers={
+            "Cache-Control": "public, max-age=300",
+            "ETag": profile.logo_sha256 or "",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Disposition": 'inline; filename="organization-logo"',
+        },
     )
 
 
@@ -129,39 +135,34 @@ async def upload_logo(
             status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
             {"code": "logo_type_invalid", "message": "Use a PNG, JPEG, or WEBP image."},
         )
-    content = await image.read(MAX_LOGO_BYTES + 1)
-    if not content or len(content) > MAX_LOGO_BYTES:
-        raise HTTPException(
-            status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            {"code": "logo_size_invalid", "message": "Logo must be no larger than 5 MB."},
+    with processing_slot():
+        try:
+            content = await image.read(MAX_LOGO_BYTES + 1)
+            content = await run_in_threadpool(normalize_logo, content, content_type)
+        finally:
+            await image.close()
+        content_type = "image/png"
+        filename = (
+            re.sub(r"[^A-Za-z0-9._-]", "_", image.filename or "logo")[:170].rsplit(".", 1)[0]
+            + ".png"
         )
-    if content_type == "image/webp":
-        valid = content.startswith(b"RIFF") and content[8:12] == b"WEBP"
-    else:
-        valid = any(content.startswith(signature) for signature in ALLOWED_LOGOS[content_type])
-    if not valid:
-        raise HTTPException(
-            status.HTTP_422_UNPROCESSABLE_ENTITY,
-            {"code": "logo_content_invalid", "message": "The image content is invalid."},
+        profile = organization(db, create=True)
+        profile.logo_content = content
+        profile.logo_content_type = content_type
+        profile.logo_filename = filename
+        profile.logo_sha256 = hashlib.sha256(content).hexdigest()
+        record_audit(
+            db,
+            action="settings.branding_updated",
+            actor=user,
+            target_type="organization_profile",
+            target_id=str(profile.id),
+            source_ip=request_ip(request),
+            metadata={"content_type": content_type, "size_bytes": len(content)},
         )
-    filename = re.sub(r"[^A-Za-z0-9._-]", "_", image.filename or "logo")[:180]
-    profile = organization(db, create=True)
-    profile.logo_content = content
-    profile.logo_content_type = content_type
-    profile.logo_filename = filename
-    profile.logo_sha256 = hashlib.sha256(content).hexdigest()
-    record_audit(
-        db,
-        action="settings.branding_updated",
-        actor=user,
-        target_type="organization_profile",
-        target_id=str(profile.id),
-        source_ip=request_ip(request),
-        metadata={"content_type": content_type, "size_bytes": len(content)},
-    )
-    db.commit()
-    db.refresh(profile)
-    return {"data": serialize_organization(profile)}
+        db.commit()
+        db.refresh(profile)
+        return {"data": serialize_organization(profile)}
 
 
 @router.delete("/settings/organization/logo", status_code=status.HTTP_204_NO_CONTENT)

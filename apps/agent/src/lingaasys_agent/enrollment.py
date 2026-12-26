@@ -27,25 +27,55 @@ def enroll(
     state_store: StateStore,
     credential_store: CredentialStore,
     transport: AgentTransport,
+    replace_existing: bool = False,
 ) -> EnrollmentResult:
     config.validate()
     state = state_store.load()
-    if state.enrolled and credential_store.load_device_credential():
-        raise AlreadyEnrolled("Device already enrolled.")
+    if state.enrolled:
+        if not replace_existing:
+            raise AlreadyEnrolled("Device already enrolled.")
+        if config.normalized_server_url() != state.server_url.rstrip("/"):
+            raise TransportError(
+                "Credential replacement requires the enrolled server", retryable=False
+            )
+    elif replace_existing:
+        raise TransportError(
+            "Credential replacement requires an enrolled identity", retryable=False
+        )
     device_uid = ensure_device_uid(state_store)
     payload = collect_metadata(
         device_uid=device_uid, agent_version=config.agent_version
     )
     payload["enrollment_token"] = token
     response = transport.post_json("agent-enrollments/consume", payload)
+    if response.status_code not in {200, 201}:
+        raise TransportError(
+            "Enrollment response status was invalid",
+            retryable=False,
+            code="AGENT_RESPONSE_INVALID",
+            http_status=response.status_code,
+        )
     data = response.data.get("data")
     if not isinstance(data, dict):
-        raise TransportError("Enrollment response was invalid", retryable=False)
-    device_id = str(data.get("device_id") or "")
-    credential = str(data.get("agent_credential") or "")
-    if not device_id or not credential:
         raise TransportError(
-            "Enrollment response did not include device credentials", retryable=False
+            "Enrollment response was invalid",
+            retryable=False,
+            code="AGENT_RESPONSE_INVALID",
+        )
+    device_id = data.get("device_id")
+    credential = data.get("agent_credential")
+    if (
+        not isinstance(device_id, str)
+        or not device_id
+        or not isinstance(credential, str)
+        or not credential
+        or data.get("device_uid", device_uid) != device_uid
+        or (replace_existing and device_id != state.device_id)
+    ):
+        raise TransportError(
+            "Enrollment response did not include device credentials",
+            retryable=False,
+            code="AGENT_RESPONSE_INVALID",
         )
     credential_store.save_device_credential(credential)
     persist_enrollment(

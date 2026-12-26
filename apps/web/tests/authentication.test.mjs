@@ -1,3 +1,4 @@
+import { brandingModule } from './branding-fixture.mjs';
 import assert from 'node:assert/strict';
 import { Blob } from 'node:buffer';
 import { readFileSync } from 'node:fs';
@@ -61,6 +62,8 @@ function client(globals = {}) {
   ).replaceAll('import.meta.env', '({ DEV: false })');
   const client = load(source, {
     require: (name) => {
+      if (name === '../lib/branding' || name === './lib/branding')
+        return brandingModule;
       if (name === '../authentication')
         return {
           challengeExpired: (deadline) => challengeExpired(deadline, now),
@@ -328,6 +331,8 @@ function renderAuth(state, token = 'synthetic-pending-token') {
     exports,
     window: { location: { hash: '#/verify' } },
     require: (name) => {
+      if (name === '../lib/branding' || name === './lib/branding')
+        return brandingModule;
       if (name.endsWith('.css')) return {};
       if (name === '../lib/webauthn')
         return {
@@ -367,6 +372,8 @@ test('recovery failures use concise assistance instead of exposing internal deta
   );
   const presentation = load(source, {
     require: (name) => {
+      if (name === '../lib/branding' || name === './lib/branding')
+        return brandingModule;
       if (name.endsWith('.css')) return {};
       if (name === '../lib/webauthn')
         return {

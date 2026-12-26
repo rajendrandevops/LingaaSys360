@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from .backoff import retry_delay
 from .config import AgentConfig
 from .credentials import CredentialStore
+from .diagnostics import safe_diagnostic
 from .metadata import collect_metadata
 from .state import AgentState
 from .transport import AgentTransport, AuthenticationRejected, TransportError
@@ -43,12 +44,22 @@ def send_heartbeat(
     )
     response = transport.post_json("agent/heartbeat", payload, credential=credential)
     data = response.data.get("data")
-    if not isinstance(data, dict):
-        raise TransportError("Heartbeat response was invalid", retryable=False)
+    if (
+        response.status_code != 200
+        or not isinstance(data, dict)
+        or data.get("device_id") != state.device_id
+        or data.get("connection_status") != "online"
+    ):
+        raise TransportError(
+            "Heartbeat response was invalid",
+            retryable=False,
+            code="AGENT_RESPONSE_INVALID",
+            http_status=response.status_code,
+        )
     return HeartbeatResult(
         accepted=True,
-        device_id=str(data.get("device_id") or state.device_id),
-        connection_status=str(data.get("connection_status") or "online"),
+        device_id=data["device_id"],
+        connection_status=data["connection_status"],
     )
 
 
@@ -92,7 +103,7 @@ class HeartbeatLoop:
             self.authentication_rejected = True
             return False
         except TransportError as exc:
-            self.logger(str(exc))
+            self.logger(safe_diagnostic(exc))
             if not exc.retryable:
                 self.sleeper(self.config.max_backoff_seconds)
                 return False

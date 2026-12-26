@@ -25,6 +25,11 @@ export type ApiEmployee = {
   status: string;
   device_ids: string[];
   device_hostnames: string[];
+  device_summary?: {
+    id: string;
+    hostname: string;
+    connection_status: string;
+  } | null;
 };
 
 export type ApiDevice = {
@@ -142,6 +147,7 @@ export type AgentArtifact = {
   size: number;
   sha256: string;
   status: 'published';
+  release_approved: boolean;
   created_at: string | null;
   published_at: string | null;
 };
@@ -963,9 +969,16 @@ export const api = {
   departments: () => request<ApiDepartment[]>('/departments'),
   departmentDirectory: (
     options: { q?: string; status?: string; page?: number } = {},
+    signal?: AbortSignal,
   ) =>
-    request<DirectoryPage<ApiDepartment>>(
+    readRequest<DirectoryPage<ApiDepartment>>(
       `/departments/directory?${new URLSearchParams({ q: options.q ?? '', status: options.status ?? 'all', page: String(options.page ?? 1), page_size: '20' })}`,
+      signal,
+    ),
+  departmentById: (id: string, signal?: AbortSignal) =>
+    readRequest<ApiDepartment>(
+      `/departments/${encodeURIComponent(id)}`,
+      signal,
     ),
   departmentDependencies: (id: string) =>
     request<{
@@ -978,20 +991,30 @@ export const api = {
       departmentId?: string;
       status?: string;
       category?: string;
+      assignment?: 'all' | 'assigned' | 'unassigned';
+      includeDevices?: boolean;
+      pageSize?: number;
       page?: number;
     } = {},
+    signal?: AbortSignal,
   ) => {
     const query = new URLSearchParams({
       q: options.q ?? '',
       status: options.status ?? 'all',
       page: String(options.page ?? 1),
-      page_size: '20',
+      page_size: String(options.pageSize ?? 20),
     });
     if (options.departmentId && options.departmentId !== 'all')
       query.set('department_id', options.departmentId);
     if (options.category && options.category !== 'all')
       query.set('category', options.category);
-    return request<DirectoryPage<ApiEmployee>>(`/employees/directory?${query}`);
+    if (options.assignment && options.assignment !== 'all')
+      query.set('assignment', options.assignment);
+    if (options.includeDevices) query.set('include_devices', 'true');
+    return readRequest<DirectoryPage<ApiEmployee>>(
+      `/employees/directory?${query}`,
+      signal,
+    );
   },
   employees: (options: { departmentId?: string } = {}) =>
     request<ApiEmployee[]>(
@@ -1130,7 +1153,10 @@ export const api = {
       { method: 'POST' },
     ),
   agentArtifacts: () => request<AgentArtifact[]>('/agent-artifacts'),
-  downloadAgentArtifact: async (id: string) => {
+  downloadAgentArtifact: async (
+    id: string,
+    expected: Pick<AgentArtifact, 'sha256' | 'size' | 'filename'>,
+  ) => {
     const headers = new Headers();
     const response = await fetch(
       `${API_ROOT}/agent-artifacts/${encodeURIComponent(id)}/download`,
@@ -1142,13 +1168,29 @@ export const api = {
         response.status,
       );
     }
-    const disposition = response.headers.get('content-disposition') ?? '';
-    const filename = /filename\*=UTF-8''([^;]+)/.exec(disposition)?.[1];
+    const blob = await response.blob();
+    const pin = response.headers.get('x-lingaasys360-agent-sha256');
+    const digest = Array.from(
+      new Uint8Array(
+        await crypto.subtle.digest('SHA-256', await blob.arrayBuffer()),
+      ),
+      (value) => value.toString(16).padStart(2, '0'),
+    ).join('');
+    if (
+      !/^[a-f0-9]{64}$/.test(expected.sha256) ||
+      pin !== expected.sha256 ||
+      digest !== expected.sha256 ||
+      blob.size !== expected.size ||
+      !/^[A-Za-z0-9][A-Za-z0-9._-]{0,180}$/.test(expected.filename)
+    ) {
+      throw new ApiError(
+        'Agent download integrity check failed. No file was saved.',
+        422,
+      );
+    }
     return {
-      blob: await response.blob(),
-      filename: filename
-        ? decodeURIComponent(filename)
-        : 'LingaaSys360Agent.msi',
+      blob,
+      filename: expected.filename,
     };
   },
   assignDevice: (
@@ -1290,8 +1332,11 @@ export const api = {
   search: (query: string) =>
     request<SearchResult[]>(`/search?q=${encodeURIComponent(query)}`),
   /** Employee 360 profile keyed by the stable database primary key. */
-  getEmployeeById: (employeeId: string) =>
-    request<EmployeeDetail>(`/employees/id/${encodeURIComponent(employeeId)}`),
+  getEmployeeById: (employeeId: string, signal?: AbortSignal) =>
+    readRequest<EmployeeDetail>(
+      `/employees/id/${encodeURIComponent(employeeId)}`,
+      signal,
+    ),
   employeeDevicesById: (employeeId: string) =>
     request<EmployeeDetailDevice[]>(
       `/employees/id/${encodeURIComponent(employeeId)}/devices`,

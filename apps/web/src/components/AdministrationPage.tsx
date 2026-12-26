@@ -1,7 +1,6 @@
 import PasskeySecurity from './PasskeySecurity';
 import { useTabs } from '../lib/tabs';
 import SearchInput from './SearchInput';
-import AgentInventory from './AgentInventory';
 import {
   useEffect,
   useMemo,
@@ -22,7 +21,7 @@ import {
   type UserDirectory,
 } from '../lib/api/client';
 import { pages, type PageId } from '../navigation';
-import { accountSection, employeeDetailHash } from '../lib/routes';
+import { accountSection } from '../lib/routes';
 import { formatIstTimestamp } from '../lib/date-time';
 import Skeleton from './Skeleton';
 import { useToast } from './Toast';
@@ -33,6 +32,7 @@ import {
   type PasswordPolicy,
 } from '../lib/password-policy';
 import './operations.css';
+import './agent-downloads.css';
 
 type DialogState =
   | { kind: 'create' }
@@ -120,24 +120,41 @@ export default function AdministrationPage({
   const notify = useToast();
   const [accountPasswordPolicy, setAccountPasswordPolicy] =
     useState<PasswordPolicy | null>(null);
+  const [passwordBusy, setPasswordBusy] = useState(false);
+  const [passwordPolicyError, setPasswordPolicyError] = useState(false);
+  const [passwordPolicyAttempt, setPasswordPolicyAttempt] = useState(0);
+  const passwordInFlight = useRef(false);
+  const profileInFlight = useRef(false);
+  const [selectedArtifact, setSelectedArtifact] = useState('');
+  const [downloadBusy, setDownloadBusy] = useState(false);
+  const downloadInFlight = useRef(false);
+  const [downloadError, setDownloadError] = useState('');
+  const approvedArtifacts = artifacts.filter(
+    (item) => item.platform === 'windows' && item.release_approved === true,
+  );
+  const release =
+    approvedArtifacts.find((item) => item.id === selectedArtifact) ??
+    approvedArtifacts[0];
+
   useEffect(() => {
     if (page !== 'account') return;
     let current = true;
     setAccountPasswordPolicy(null);
+    setPasswordPolicyError(false);
     api.passwordPolicy().then(
       (policy) => current && setAccountPasswordPolicy(policy),
-      (requestError) => current && setError(apiErrorMessage(requestError)),
+      (requestError) => {
+        if (current) {
+          setPasswordPolicyError(true);
+          setError(apiErrorMessage(requestError));
+        }
+      },
     );
     return () => {
       current = false;
     };
-  }, [page, currentUser?.id]);
+  }, [page, currentUser?.id, passwordPolicyAttempt]);
   const detail = pages[page];
-  const agentContext = new URLSearchParams(
-    window.location.hash.split('?')[1] ?? '',
-  );
-  const agentEmployeeId = agentContext.get('employee');
-  const agentDeviceId = agentContext.get('device');
   const isRoot = currentUser?.is_super_admin === true;
   const can = (permission: string) =>
     Boolean(
@@ -154,6 +171,11 @@ export default function AdministrationPage({
     let current = true;
     setLoading(true);
     setArtifactError(false);
+    if (page === 'agent-management') {
+      setArtifacts([]);
+      setError('');
+      setDownloadError('');
+    }
     const loader =
       page === 'user-management' ||
       page === 'roles-permissions' ||
@@ -172,8 +194,7 @@ export default function AdministrationPage({
             }
           })
         : page === 'agent-management'
-          ? api
-              .agentArtifacts()
+          ? (can('agents:view') ? api.agentArtifacts() : Promise.resolve([]))
               .then((items) => current && setArtifacts(items))
               .catch((reason) => {
                 if (current) setArtifactError(true);
@@ -182,13 +203,22 @@ export default function AdministrationPage({
           : Promise.resolve();
     loader
       .catch(
-        (requestError) => current && setError(apiErrorMessage(requestError)),
+        (requestError) =>
+          current &&
+          page !== 'agent-management' &&
+          setError(apiErrorMessage(requestError)),
       )
       .finally(() => current && setLoading(false));
     return () => {
       current = false;
     };
-  }, [page, userRevision]);
+  }, [
+    page,
+    userRevision,
+    currentUser?.id,
+    currentUser?.is_super_admin,
+    currentUser?.permissions,
+  ]);
 
   useEffect(() => {
     if (dialog && !dialogRef.current?.open) dialogRef.current?.showModal();
@@ -294,8 +324,17 @@ export default function AdministrationPage({
   }
 
   async function downloadArtifact(artifact: AgentArtifact) {
+    if (
+      !can('agents:view') ||
+      artifact.release_approved !== true ||
+      downloadInFlight.current
+    )
+      return;
+    downloadInFlight.current = true;
+    setDownloadBusy(true);
+    setDownloadError('');
     try {
-      const downloaded = await api.downloadAgentArtifact(artifact.id);
+      const downloaded = await api.downloadAgentArtifact(artifact.id, artifact);
       const url = URL.createObjectURL(downloaded.blob);
       const anchor = document.createElement('a');
       anchor.href = url;
@@ -304,9 +343,12 @@ export default function AdministrationPage({
       anchor.click();
       anchor.remove();
       URL.revokeObjectURL(url);
-      notify('Windows Agent download started.');
+      notify('Windows Agent checksum verified. Download started.');
     } catch (requestError) {
-      notify(apiErrorMessage(requestError), 'error');
+      setDownloadError(apiErrorMessage(requestError));
+    } finally {
+      downloadInFlight.current = false;
+      setDownloadBusy(false);
     }
   }
 
@@ -595,7 +637,7 @@ export default function AdministrationPage({
 
   async function profileChange(event: FormEvent) {
     event.preventDefault();
-    if (profileBusy || !currentUser) return;
+    if (profileInFlight.current || !currentUser) return;
     const username = profile.username.trim();
     const displayName = profile.display_name.trim();
     setError('');
@@ -613,6 +655,7 @@ export default function AdministrationPage({
       setError('Confirm your current password to change your username.');
       return;
     }
+    profileInFlight.current = true;
     setProfileBusy(true);
     try {
       const result = await api.updateProfile({
@@ -630,6 +673,7 @@ export default function AdministrationPage({
     } catch (requestError) {
       setError(apiErrorMessage(requestError));
     } finally {
+      profileInFlight.current = false;
       setProfilePassword('');
       setProfileBusy(false);
     }
@@ -637,6 +681,8 @@ export default function AdministrationPage({
 
   async function passwordChange(event: FormEvent) {
     event.preventDefault();
+    if (passwordInFlight.current || !currentUser) return;
+    setError('');
     if (!accountPasswordPolicy) {
       setError(
         'Password requirements could not be loaded. Reload this page before changing your password.',
@@ -665,16 +711,22 @@ export default function AdministrationPage({
       setError(confirmationError);
       return;
     }
+    passwordInFlight.current = true;
+    setPasswordBusy(true);
     try {
       await api.changePassword({
         current_password: password.current,
         new_password: password.next,
         confirm_password: password.confirm,
       });
+      setPassword({ current: '', next: '', confirm: '' });
       notify('Password changed. Sign in again.');
       window.location.hash = '#/login';
     } catch (requestError) {
       setError(apiErrorMessage(requestError));
+    } finally {
+      passwordInFlight.current = false;
+      setPasswordBusy(false);
     }
   }
 
@@ -722,11 +774,13 @@ export default function AdministrationPage({
           visibility and creation follow your existing permissions.
         </p>
       )}
-      {error && !dialog && (
-        <p className="ops-error" role="alert">
-          {error}
-        </p>
-      )}
+      {error &&
+        !dialog &&
+        (page !== 'account' || selectedAccountSection === 'security') && (
+          <p className="ops-error" role="alert">
+            {error}
+          </p>
+        )}
       {loading ? (
         <section className="ops-panel">
           <Skeleton lines={6} />
@@ -1103,164 +1157,124 @@ export default function AdministrationPage({
           )}
         </section>
       ) : page === 'agent-management' ? (
-        <section className="agent-workspace" aria-label="Agent administration">
-          {(agentEmployeeId || agentDeviceId) && (
-            <p className="ops-hint">
-              This older management link is read-only. Endpoint security actions
-              are managed from Employee 360.{' '}
-              <a
-                className="nav-action"
-                href={
-                  agentEmployeeId
-                    ? employeeDetailHash(
-                        agentEmployeeId,
-                        'agent',
-                        null,
-                        agentDeviceId,
-                      )
-                    : `#/devices?device=${encodeURIComponent(agentDeviceId ?? '')}`
-                }
-              >
-                Open Employee 360 security
-              </a>
-            </p>
-          )}
-          <section
-            className="ops-panel agent-security-boundary"
-            aria-labelledby="agent-protection-boundary"
+        <section
+          className="agent-downloads"
+          aria-label="Windows Agent downloads"
+        >
+          <div
+            className="ops-panel agent-download-card"
+            aria-busy={loading || downloadBusy}
           >
-            <h2 id="agent-protection-boundary">Endpoint protection limits</h2>
+            <p className="ops-kicker">WINDOWS SOFTWARE</p>
+            <h2>Windows Agent</h2>
             <p>
-              Tamper protection is not enforced by the current MSI. Local
-              administrators can stop or remove the service outside the Agent
-              CLI workflow. Device-specific CLI authorization does not protect
-              Apps &amp; Features uninstall.
+              Install the approved LingaaSys&#8734; Agent. Device assignment is
+              managed separately in Devices.
             </p>
-          </section>
-          <div className="agent-administration-grid">
-            <section
-              className="ops-panel product-form"
-              aria-label="Windows Agent releases"
-            >
-              <h2>Windows Agent Releases</h2>
-              <p>
-                Published Windows packages appear here. Employee endpoints do
-                not need Python, Git or the source repository. Publication alone
-                does not verify signing or installation.
+            {!can('agents:view') ? (
+              <p role="status">
+                You need Agent viewing permission to access downloads.
               </p>
-              {loading ? (
-                <p role="status">Loading published releases…</p>
-              ) : artifactError ? (
-                <p>
-                  Release availability could not be verified. Refresh to retry.
-                </p>
-              ) : artifacts.some(
-                  (artifact) => artifact.platform === 'windows',
-                ) ? (
-                artifacts
-                  .filter((artifact) => artifact.platform === 'windows')
-                  .map((artifact) => (
-                    <div className="ops-artifact" key={artifact.id}>
-                      <div>
-                        <span>Version</span>
-                        <strong>{artifact.version}</strong>
-                      </div>
-                      <div>
-                        <span>Artifact</span>
-                        <strong>{artifact.filename}</strong>
-                        <small>
-                          Publication does not certify signing or service
-                          installation tests.
-                        </small>
-                      </div>
-                      <div>
-                        <span>Architecture</span>
-                        <strong>{artifact.architecture}</strong>
-                      </div>
-                      <div>
-                        <span>Status</span>
-                        <strong>Published</strong>
-                        <small>
-                          {artifact.published_at
-                            ? formatIstTimestamp(artifact.published_at)
-                            : 'Publication time not reported'}
-                        </small>
-                      </div>
-                      <div>
-                        <span>SHA-256</span>
-                        <code>{artifact.sha256}</code>
-                      </div>
-                      <button
-                        className="ops-primary"
-                        type="button"
-                        onClick={() => downloadArtifact(artifact)}
-                      >
-                        Download Windows Agent
-                      </button>
-                    </div>
-                  ))
-              ) : (
-                <div className="ops-empty ops-empty--flat">
-                  <h3>Windows Agent Build Not Published</h3>
-                  <p>
-                    No verified Windows installer artifact is available from the
-                    server manifest. This page enables downloads only after a
-                    real release artifact is published.
+            ) : loading ? (
+              <p role="status">Checking approved Windows releases?</p>
+            ) : artifactError ? (
+              <div role="alert">
+                <p>Release availability could not be checked.</p>
+                <button
+                  type="button"
+                  onClick={() => setUserRevision((v) => v + 1)}
+                >
+                  Retry release lookup
+                </button>
+              </div>
+            ) : release ? (
+              <>
+                {approvedArtifacts.length > 1 && (
+                  <label>
+                    Release / architecture
+                    <select
+                      value={release.id}
+                      disabled={downloadBusy}
+                      onChange={(event) =>
+                        setSelectedArtifact(event.target.value)
+                      }
+                    >
+                      {approvedArtifacts.map((item) => (
+                        <option key={item.id} value={item.id}>
+                          {item.version} ? Windows {item.architecture}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+                <dl className="agent-download-facts">
+                  <div>
+                    <dt>Approved version</dt>
+                    <dd>{release.version}</dd>
+                  </div>
+                  <div>
+                    <dt>Architecture</dt>
+                    <dd>Windows {release.architecture}</dd>
+                  </div>
+                  <div>
+                    <dt>Release status</dt>
+                    <dd>Approved for distribution</dd>
+                  </div>
+                  <div>
+                    <dt>Download size</dt>
+                    <dd>{release.size.toLocaleString()} bytes</dd>
+                  </div>
+                  <div className="agent-download-checksum">
+                    <dt>SHA-256</dt>
+                    <dd>
+                      <code>{release.sha256}</code>
+                    </dd>
+                  </div>
+                </dl>
+                <button
+                  className="ops-primary"
+                  type="button"
+                  disabled={downloadBusy}
+                  onClick={() => downloadArtifact(release)}
+                >
+                  {downloadBusy
+                    ? 'Downloading and verifying?'
+                    : 'Download Windows Agent'}
+                </button>
+                {downloadBusy && (
+                  <p role="status">
+                    Verifying the downloaded file before saving. Please wait.
                   </p>
-                  <button className="ops-primary" type="button" disabled>
-                    Download Windows Agent
-                  </button>
-                </div>
-              )}
-            </section>
+                )}
+                {downloadError && <p role="alert">{downloadError}</p>}
+              </>
+            ) : (
+              <div className="agent-download-unavailable" role="status">
+                <h3>Windows installer unavailable</h3>
+                <p>
+                  No approved Windows installer is available yet. Diagnostic
+                  builds are not distributed here.
+                </p>
+                <button
+                  className="ops-primary"
+                  type="button"
+                  disabled
+                  aria-describedby="agent-download-unavailable"
+                >
+                  Download Windows Agent
+                </button>
+                <p id="agent-download-unavailable" className="ops-hint">
+                  Download becomes available after signing, native qualification
+                  and release approval.
+                </p>
+              </div>
+            )}
           </div>
-          <details className="ops-panel agent-release-history">
-            <summary>
-              Release History <span className="ops-hint">Unavailable</span>
-            </summary>
-            <p>
-              Release history is unavailable. The catalog above does not report
-              withdrawal, rollout history, signing verification or supported
-              Windows-version certification.
-            </p>
-          </details>
-          <AgentInventory
-            canRead={can('devices:view')}
-            employeeId={agentEmployeeId}
-          />
-          <details
-            className="ops-panel"
-            aria-labelledby="agent-management-readiness"
-          >
-            <summary id="agent-management-readiness">
-              Deployment capabilities & limitations
-            </summary>
-            <p>
-              Remote service control, automatic updates and monitoring
-              collectors are unavailable. Employee-bound enrollment and
-              endpoint-removal authorization are managed in Employee 360 and
-              require recent MFA.
-            </p>
-            <p className="ops-hint">
-              Device health, agent version, and last heartbeat are shown on
-              Devices when reported by an enrolled agent. Assignment is reviewed
-              there after enrollment. The standard MSI uninstall path currently
-              does not enforce endpoint-removal authorization.
-            </p>
-            <ul className="ops-list">
-              <li>
-                Tamper protection and MSI/Apps & Features authorization — not
-                enforced; local administrators can remove the service outside
-                the Agent CLI workflow.
-              </li>
-              <li>
-                Employee-bound enrollment and endpoint-specific, short-lived
-                removal authorization are available in Employee 360.
-              </li>
-              <li>Agent update version and rollout status — planned.</li>
-              <li>Device-scoped agent audit history — planned.</li>
-            </ul>
-          </details>
+          <p className="ops-hint">
+            Existing devices, enrollment status, assignment and heartbeats
+            remain in <a href="#/devices">Devices</a>. Downloading does not
+            enroll or activate monitoring.
+          </p>
         </section>
       ) : page === 'account' ? (
         <section className="ops-panel product-form account-workspace">
@@ -1295,11 +1309,12 @@ export default function AdministrationPage({
                   ? 'Super Admin'
                   : currentUser?.roles.join(', ') || 'No role'}
               </p>
-              <form onSubmit={profileChange} noValidate>
+              <form onSubmit={profileChange} noValidate aria-busy={profileBusy}>
                 <label>
                   Edit Username
                   <input
                     autoComplete="username"
+                    disabled={profileBusy}
                     value={profile.username}
                     maxLength={80}
                     onChange={(event) =>
@@ -1311,6 +1326,7 @@ export default function AdministrationPage({
                   Edit Display Name
                   <input
                     autoComplete="name"
+                    disabled={profileBusy}
                     value={profile.display_name}
                     maxLength={120}
                     onChange={(event) =>
@@ -1333,6 +1349,7 @@ export default function AdministrationPage({
                       <input
                         type="password"
                         autoComplete="current-password"
+                        disabled={profileBusy}
                         value={profilePassword}
                         onChange={(event) =>
                           setProfilePassword(event.target.value)
@@ -1352,6 +1369,20 @@ export default function AdministrationPage({
                 >
                   {profileBusy ? 'Saving…' : 'Save Changes'}
                 </button>
+                <button
+                  type="button"
+                  disabled={profileBusy || !currentUser}
+                  onClick={() => {
+                    setProfile({
+                      username: currentUser?.username ?? '',
+                      display_name: currentUser?.display_name ?? '',
+                    });
+                    setProfilePassword('');
+                    setError('');
+                  }}
+                >
+                  Cancel profile changes
+                </button>
               </form>
             </div>
           )}
@@ -1362,7 +1393,11 @@ export default function AdministrationPage({
                 A successful change revokes every active session, including this
                 one.
               </p>
-              <form onSubmit={passwordChange} noValidate>
+              <form
+                onSubmit={passwordChange}
+                noValidate
+                aria-busy={passwordBusy}
+              >
                 <input
                   className="sr-only"
                   type="text"
@@ -1377,6 +1412,7 @@ export default function AdministrationPage({
                   <input
                     type="password"
                     autoComplete="current-password"
+                    disabled={passwordBusy}
                     value={password.current}
                     onChange={(event) =>
                       setPassword({ ...password, current: event.target.value })
@@ -1388,6 +1424,7 @@ export default function AdministrationPage({
                   <input
                     type="password"
                     autoComplete="new-password"
+                    disabled={passwordBusy}
                     value={password.next}
                     onChange={(event) =>
                       setPassword({ ...password, next: event.target.value })
@@ -1397,13 +1434,27 @@ export default function AdministrationPage({
                 <small>
                   {accountPasswordPolicy
                     ? passwordRequirements(accountPasswordPolicy)
-                    : 'Loading password requirements…'}
+                    : passwordPolicyError
+                      ? 'Password requirements are unavailable. Retry before changing your password.'
+                      : 'Loading password requirements…'}
                 </small>
+                {passwordPolicyError && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setError('');
+                      setPasswordPolicyAttempt((value) => value + 1);
+                    }}
+                  >
+                    Retry password requirements
+                  </button>
+                )}
                 <label>
                   Confirm New Password
                   <input
                     type="password"
                     autoComplete="new-password"
+                    disabled={passwordBusy}
                     value={password.confirm}
                     onChange={(event) =>
                       setPassword({ ...password, confirm: event.target.value })
@@ -1417,10 +1468,23 @@ export default function AdministrationPage({
                 )}
                 <button
                   className="ops-primary"
-                  disabled={!accountPasswordPolicy}
+                  disabled={passwordBusy || !accountPasswordPolicy}
                 >
-                  Change Password
+                  {passwordBusy ? 'Changing password…' : 'Change Password'}
                 </button>
+                <button
+                  type="button"
+                  disabled={passwordBusy}
+                  onClick={() => {
+                    setPassword({ current: '', next: '', confirm: '' });
+                    setError('');
+                  }}
+                >
+                  Cancel password changes
+                </button>
+                {passwordBusy && (
+                  <p role="status">Waiting for password change confirmation…</p>
+                )}
               </form>
             </div>
           )}

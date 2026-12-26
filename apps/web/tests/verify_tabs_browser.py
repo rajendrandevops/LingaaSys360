@@ -25,6 +25,8 @@ const rawDevice={id:'device',device_uid:'synthetic-device',hostname:device.hostn
 export class ApiError extends Error {}
 export const apiErrorMessage=e=>e.message;
 export const api={departments:async()=>[dep],employees:async()=>[rawEmployee],employeeCategories:async()=>['Employee'],employeeDirectory:async()=>({items:[rawEmployee],total:1,page:1,page_size:20}),departmentDirectory:async()=>({items:[dep],total:1,page:1,page_size:20,counts:{total:1,active:1}}),deviceById:async()=>rawDevice,deviceDirectory:async q=>{window.requests.push(q);return {items:[],total:0,page:1,page_size:20,counts:Object.fromEntries(['All Devices','Assigned','Unassigned','Online','Offline','Stale','Never Connected','Needs Attention','Unknown'].map(v=>[v,0]))}},passwordPolicy:async()=>({min_length:14,max_length:128,require_categories:true})};
+api.departmentById=async()=>dep;
+
 `;
 const c=n=>JSON.stringify(path.join(root,'apps/web/src/components',n+'.tsx'));
 const entry=`

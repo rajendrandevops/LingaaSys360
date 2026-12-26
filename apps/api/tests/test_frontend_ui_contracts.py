@@ -199,7 +199,10 @@ def test_mutation_controls_require_action_permissions():
     endpoint = read("components/EmployeeEndpointSecurity.tsx")
     assert "{canConfigure ? (" in endpoint
     assert "item.status === 'active' && canConfigure" in endpoint
-    assert "canRead={can('devices:view')}" in read("components/AdministrationPage.tsx")
+    downloads = read("components/AdministrationPage.tsx")
+    assert "!can('agents:view')" in downloads
+    assert "artifact.release_approved !== true" in downloads
+    assert "<AgentInventory" not in downloads
     productivity = read("components/Productivity.tsx")
     assert "can('productivity:configure')" in productivity
     assert "scope !== 'organization' || isSuperAdmin" in productivity

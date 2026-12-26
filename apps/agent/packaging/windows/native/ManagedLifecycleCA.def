@@ -1,0 +1,6 @@
+LIBRARY LingaaSysManagedLifecycleCA
+EXPORTS
+    PrepareManagedLifecycle
+    BeginManagedLifecycle
+    RecordManagedRecovery
+    RecordManagedOutcome

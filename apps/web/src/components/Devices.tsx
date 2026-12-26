@@ -1,12 +1,12 @@
+import DirectorySelect from './DirectorySelect';
 import { pollRead } from '../lib/read-polling';
 import SearchInput from './SearchInput';
 import DeviceDetailsDrawer from './DeviceDetailsDrawer';
 import { employeeDetailHash } from '../lib/routes';
+import { formatIstTimestamp } from '../lib/date-time';
 import { useEffect, useRef, useState, type FormEvent, type Ref } from 'react';
 import {
   getManagedDevices,
-  getOperationalDepartments,
-  getOperationalEmployees,
   mapApiDepartment,
   mapApiDevice,
   setManagedDevices,
@@ -17,6 +17,7 @@ import {
   ApiError,
   apiErrorMessage,
   type ApiEmployee,
+  type ApiDepartment,
   type DeviceDirectory,
 } from '../lib/api/client';
 import {
@@ -24,11 +25,11 @@ import {
   deviceMatchesView,
   deviceViewDescriptions,
   deviceViews,
-  dashboardViews,
   type DeviceView,
 } from '../lib/device-dashboard';
 import { useToast } from './Toast';
 import './operations.css';
+import './device-inventory.css';
 function inventoryRoute() {
   return window.location.hash.split('?')[0] === '#/dashboard'
     ? '#/dashboard'
@@ -79,7 +80,7 @@ export default function Devices({
   compact?: boolean;
   can: (permission: string) => boolean;
 }) {
-  const [devices, setDevices] = useState(getManagedDevices);
+  const [devices, setDevices] = useState<ManagedDevice[]>([]);
   const [view, setView] = useState<DeviceView>(requestedView);
   const [selectedId, setSelectedId] = useState(requestedDevice);
   const [assignOpen, setAssignOpen] = useState(false);
@@ -91,7 +92,6 @@ export default function Devices({
   const [removeTarget, setRemoveTarget] = useState<ManagedDevice | null>(null);
   const [removeOpen, setRemoveOpen] = useState(false);
   const [employeeId, setEmployeeId] = useState('');
-  const [employeeSearch, setEmployeeSearch] = useState('');
   const [assignmentConfirmed, setAssignmentConfirmed] = useState(false);
   const [error, setError] = useState('');
   const [search, setSearch] = useState(() => hashParams().get('q') ?? '');
@@ -106,7 +106,9 @@ export default function Devices({
   const assignRef = useRef<HTMLDialogElement>(null);
   const removeRef = useRef<HTMLDialogElement>(null);
   const notify = useToast();
-  const [departments, setDepartments] = useState(getOperationalDepartments);
+  const [departments, setDepartments] = useState<
+    ReturnType<typeof mapApiDepartment>[]
+  >([]);
   const [directoryError, setDirectoryError] = useState('');
   const [directoryLoading, setDirectoryLoading] = useState(false);
   const [assignmentDepartment, setAssignmentDepartment] = useState('');
@@ -119,103 +121,15 @@ export default function Devices({
   const assignmentInFlight = useRef(false);
   const canReadDepartments = can('departments:view');
   const canReadEmployees = can('employees:view');
-  const [employees, setFilterEmployees] = useState(() =>
-    getOperationalEmployees().map((item) => ({
-      id: item.id,
-      name: item.name,
-      employeeCode: item.employeeCode,
-      departmentId: item.departmentId,
-    })),
-  );
-  useEffect(() => {
-    if (!canReadEmployees) return;
-    let current = true;
-    api
-      .employees()
-      .then((items) => {
-        if (current)
-          setFilterEmployees(
-            items.map((item) => ({
-              id: item.id,
-              name: item.display_name ?? item.employee_code,
-              employeeCode: item.employee_code,
-              departmentId: item.department_id,
-            })),
-          );
-      })
-      .catch((reason) => current && setDirectoryError(apiErrorMessage(reason)));
-    return () => {
-      current = false;
-    };
-  }, [canReadEmployees]);
   const chosenEmployee = assignmentEmployees.find(
     (employee) =>
       employee.id === employeeId &&
       employee.department_id === assignmentDepartment,
   );
-  const matchingEmployees = assignmentEmployees.filter((employee) =>
-    [
-      employee.employee_code,
-      employee.ec_number ?? '',
-      employee.display_name ?? '',
-    ]
-      .join(' ')
-      .toLowerCase()
-      .includes(employeeSearch.trim().toLowerCase()),
-  );
   const [directory, setDirectory] = useState<DeviceDirectory | null>(null);
   const [pageNumber, setPageNumber] = useState(1);
   const [refresh, setRefresh] = useState(0);
   const counts = directory?.counts ?? countDeviceViews(devices);
-  useEffect(() => {
-    if (!canReadDepartments) return;
-    let current = true;
-    setDirectoryLoading(true);
-    api
-      .departments()
-      .then((items) => {
-        if (current) {
-          setDepartments(items.map(mapApiDepartment));
-          setDirectoryError('');
-        }
-      })
-      .catch((reason) => {
-        if (current) setDirectoryError(apiErrorMessage(reason));
-      })
-      .finally(() => {
-        if (current) setDirectoryLoading(false);
-      });
-    return () => {
-      current = false;
-    };
-  }, [canReadDepartments, assignOpen]);
-  useEffect(() => {
-    let current = true;
-    setAssignmentEmployees([]);
-    setEmployeesError('');
-    if (!assignOpen || !assignmentDepartment || !canReadEmployees) {
-      setEmployeesLoading(false);
-      return;
-    }
-    setEmployeesLoading(true);
-    api
-      .employees({ departmentId: assignmentDepartment })
-      .then((items) => {
-        if (current)
-          setAssignmentEmployees(
-            items.filter((item) => item.department_id === assignmentDepartment),
-          );
-      })
-      .catch((reason) => {
-        if (current) setEmployeesError(apiErrorMessage(reason));
-      })
-      .finally(() => {
-        if (current) setEmployeesLoading(false);
-      });
-    return () => {
-      current = false;
-    };
-  }, [assignOpen, assignmentDepartment, canReadEmployees]);
   const listed = directory
     ? devices
     : devices.filter(
@@ -291,6 +205,7 @@ export default function Devices({
         },
         onError: (requestError) => {
           setDevices([]);
+          setDirectory(null);
           setLoadError(apiErrorMessage(requestError));
           return !(
             requestError instanceof ApiError &&
@@ -324,7 +239,6 @@ export default function Devices({
     setEmployeeId(device?.assignment?.employeeId ?? '');
     setAssignmentDepartment(device?.assignment?.departmentId ?? '');
     setAssignmentEmployees([]);
-    setEmployeeSearch('');
     setAssignmentConfirmed(false);
     setError('');
     setAssignOpen(true);
@@ -465,7 +379,8 @@ export default function Devices({
         </button>
         {directory && (
           <small>
-            Updated {new Date(directory.as_of).toLocaleTimeString()}. Counts
+            Inventory snapshot:{' '}
+            {formatIstTimestamp(directory.as_of, 'time unavailable')}. Counts
             follow search and department/employee filters; views overlap.
           </small>
         )}
@@ -478,34 +393,7 @@ export default function Devices({
       <>
         {!compact && (
           <div
-            className="ops-metrics ops-metrics--devices"
-            aria-label="Device categories"
-          >
-            {dashboardViews.map((item) => (
-              <button
-                key={item}
-                type="button"
-                className="ops-metric-button"
-                aria-pressed={view === item}
-                aria-label={`${item}: ${loading || loadError ? 'count unavailable' : counts[item]}. ${deviceViewDescriptions[item]}`}
-                onClick={() => {
-                  setView(item);
-                  updateDeviceRoute(
-                    'status',
-                    item === 'All Devices' ? '' : item.toLowerCase(),
-                  );
-                }}
-              >
-                <span>{item === 'Assigned' ? `${item} Devices` : item}</span>
-                <strong>{loading || loadError ? '—' : counts[item]}</strong>
-                <small>{deviceViewDescriptions[item]}</small>
-              </button>
-            ))}
-          </div>
-        )}
-        {!compact && (
-          <div
-            className="ops-tabs"
+            className="ops-tabs device-inventory-views"
             role="group"
             aria-label="Device inventory views"
           >
@@ -520,6 +408,7 @@ export default function Devices({
               <button
                 key={item}
                 type="button"
+                title={deviceViewDescriptions[item]}
                 aria-pressed={view === item}
                 onClick={() => {
                   setView(item);
@@ -539,7 +428,7 @@ export default function Devices({
         )}
         <section className="ops-panel">
           {!compact && (
-            <div className="ops-filters">
+            <div className="ops-filters device-inventory-filters">
               <SearchInput
                 label="Search devices"
                 value={search}
@@ -571,51 +460,38 @@ export default function Devices({
                   {(
                     ['Online', 'Offline', 'Stale', 'Never Connected'] as const
                   ).map((item) => (
-                    <option key={item}>{item}</option>
-                  ))}
-                </select>
-              </label>
-              <label>
-                Department
-                <select
-                  aria-label="Department"
-                  value={departmentFilter}
-                  onChange={(event) =>
-                    updateDeviceRoute('department', event.target.value)
-                  }
-                >
-                  <option value="">All departments</option>
-                  {departments.map((item) => (
-                    <option key={item.id} value={item.id}>
-                      {item.name}
+                    <option key={item} value={item}>
+                      {item}
+                      {!loading && !loadError ? ` (${counts[item]})` : ''}
                     </option>
                   ))}
                 </select>
               </label>
-              <label>
-                Employee
-                <select
-                  aria-label="Employee"
-                  value={employeeFilter}
-                  onChange={(event) =>
-                    updateDeviceRoute('employee', event.target.value)
-                  }
-                >
-                  <option value="">All employees</option>
-                  {employees.map((item) => (
-                    <option key={item.id} value={item.id}>
-                      {item.name} · {item.employeeCode}
-                    </option>
-                  ))}
-                </select>
-              </label>
+              <DirectorySelect
+                presentation="filter"
+                kind="department"
+                label="Department"
+                value={departmentFilter}
+                canRead={canReadDepartments}
+                onPick={(item) =>
+                  updateDeviceRoute('department', item?.id ?? '')
+                }
+              />
+              <DirectorySelect
+                presentation="filter"
+                kind="employee"
+                label="Employee"
+                value={employeeFilter}
+                canRead={canReadEmployees}
+                onPick={(item) => updateDeviceRoute('employee', item?.id ?? '')}
+              />
             </div>
           )}
           {loading ? (
             <p role="status">Loading device inventory…</p>
           ) : loadError ? null : listed.length ? (
             <div
-              className="ops-table devices-table"
+              className="ops-table devices-table device-inventory-table"
               role="region"
               tabIndex={0}
               aria-label="Device inventory table"
@@ -623,12 +499,11 @@ export default function Devices({
               <table>
                 <thead>
                   <tr>
-                    <th>Device / Hostname</th>
+                    <th>Hostname</th>
+                    <th>IP address</th>
                     <th>Assigned employee</th>
                     <th>Department</th>
-                    <th>IP Address</th>
-                    <th>Operating System</th>
-                    <th>Agent Status</th>
+                    <th>Connectivity</th>
                     <th>Last heartbeat</th>
                     <th>Actions</th>
                   </tr>
@@ -641,44 +516,15 @@ export default function Devices({
                     >
                       <td data-label="Device">
                         <a
-                          title={`${device.hostname} · ${device.id}`}
-                          aria-label={`Open endpoint details for ${device.hostname || device.deviceUid}`}
+                          title={device.hostname}
+                          aria-label={`Open endpoint details for ${device.hostname || 'Hostname not reported'}`}
                           aria-current={
                             selectedId === device.id ? 'true' : undefined
                           }
                           href={deviceDetailHash(device.id)}
                         >
-                          {device.hostname || device.deviceUid}
+                          {device.hostname || 'Hostname not reported'}
                         </a>
-                        <small title={device.id}>{device.id}</small>
-                        <small title={device.deviceUid}>
-                          Agent UID: {device.deviceUid}
-                        </small>
-                        <small>
-                          {[device.os, device.osVersion]
-                            .filter(Boolean)
-                            .join(' ') || 'OS not reported'}
-                        </small>
-                      </td>
-                      <td
-                        data-label="Assigned employee"
-                        title={device.assignment?.displayName}
-                      >
-                        {device.assignment?.displayName ?? 'Unassigned'}
-                        {device.assignment && (
-                          <small>{device.assignment.employeeCode}</small>
-                        )}
-                      </td>
-                      <td data-label="Department">
-                        {device.assignment
-                          ? (device.assignment.departmentName ??
-                            departments.find(
-                              (department) =>
-                                department.id ===
-                                device.assignment?.departmentId,
-                            )?.name ??
-                            'Unknown department')
-                          : '—'}
                       </td>
                       <td data-label="IP address" title={device.ipAddress}>
                         {device.ipAddress ? (
@@ -692,23 +538,29 @@ export default function Devices({
                           'Not reported'
                         )}
                       </td>
-                      <td data-label="Operating system" title={device.os}>
-                        {device.os || 'Not reported'}
-                      </td>
                       <td
-                        data-label="Agent status"
-                        title={`Agent ${device.agentVersion || 'not reported'} · ${device.enrollmentStatus}`}
+                        data-label="Assigned employee"
+                        title={device.assignment?.displayName}
                       >
+                        {device.assignment?.displayName ?? 'Unassigned'}
+                      </td>
+                      <td data-label="Department">
+                        {device.assignment
+                          ? (device.assignment.departmentName ??
+                            departments.find(
+                              (department) =>
+                                department.id ===
+                                device.assignment?.departmentId,
+                            )?.name ??
+                            'Unknown department')
+                          : '—'}
+                      </td>
+                      <td data-label="Connectivity">
                         <span
                           className={`endpoint-badge ${device.connectionStatus === 'Online' ? 'endpoint-badge--online' : device.connectionStatus === 'Offline' ? 'endpoint-badge--offline' : 'endpoint-badge--attention'}`}
                         >
                           {device.connectionStatus}
                         </span>
-                        <small>
-                          Agent {device.agentVersion || 'Not reported'}
-                        </small>
-                        <small>Enrollment: {device.enrollmentStatus}</small>
-                        <small>Reported health: {device.agentHealth}</small>
                       </td>
                       <td data-label="Last heartbeat">
                         {device.lastSeen || 'Never received'}
@@ -871,133 +723,72 @@ export default function Devices({
                   {directoryError}
                 </p>
               )}
-              <div className="device-assignment-field">
-                <label htmlFor="device-assignment-department">
-                  Department *
-                </label>
-                <select
-                  id="device-assignment-department"
-                  required
-                  value={assignmentDepartment}
-                  disabled={
-                    assignmentBusy || directoryLoading || !canReadDepartments
-                  }
-                  onChange={(event) => {
-                    if (event.target.value === assignmentDepartment) return;
-                    setAssignmentDepartment(event.target.value);
-                    setEmployeeId('');
-                    setAssignmentConfirmed(false);
-                    setAssignmentEmployees([]);
-                    setEmployeeSearch('');
-                  }}
-                >
-                  <option value="">
-                    {directoryLoading
-                      ? 'Loading departments…'
-                      : 'Select department'}
-                  </option>
-                  {departments
-                    .filter((item) => item.status === 'Active')
-                    .map((item) => (
-                      <option key={item.id} value={item.id}>
-                        {item.name}
-                      </option>
-                    ))}
-                </select>
-              </div>
-              {!directoryLoading &&
-                !directoryError &&
-                canReadDepartments &&
-                !departments.length && (
-                  <p>
-                    No departments found.{' '}
-                    {can('departments:create') && (
-                      <a href="#/departments">Open Departments</a>
-                    )}
-                  </p>
-                )}
-              <label>
-                Search Employee ID, EC number or name
-                <input
-                  value={employeeSearch}
-                  onChange={(event) => {
-                    setEmployeeSearch(event.target.value);
-                    setEmployeeId('');
-                    setAssignmentConfirmed(false);
-                  }}
-                  placeholder="Employee ID, EC number or name"
-                  autoComplete="off"
-                  disabled={
-                    !assignmentDepartment || employeesLoading || assignmentBusy
-                  }
-                />
-              </label>
-              <div className="device-assignment-field">
-                <label htmlFor="device-assignment-employee">Employee *</label>
-                <select
-                  id="device-assignment-employee"
-                  required
-                  disabled={
-                    !assignmentDepartment ||
-                    employeesLoading ||
-                    assignmentBusy ||
-                    !canReadEmployees
-                  }
-                  value={employeeId}
-                  onChange={(event) => {
-                    setEmployeeId(event.target.value);
-                    setAssignmentConfirmed(false);
-                  }}
-                >
-                  <option value="">
-                    {employeesLoading
-                      ? 'Loading employees…'
-                      : 'Select employee'}
-                  </option>
-                  {matchingEmployees.map((item) => (
-                    <option
-                      value={item.id}
-                      key={item.id}
-                      disabled={item.status !== 'active'}
-                    >
-                      {item.display_name || 'Name not provided'} ·{' '}
-                      {item.employee_code}
-                      {item.status !== 'active' ? ` · ${item.status}` : ''}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              {employeesLoading && <p role="status">Loading employees…</p>}
-              {employeesError && (
-                <p role="alert" className="ops-error">
-                  {employeesError}
-                </p>
-              )}
-              {assignmentDepartment &&
-                !employeesLoading &&
-                !employeesError &&
-                !assignmentEmployees.length && (
-                  <p>
-                    No employees found in this department.{' '}
-                    {can('employees:view') && (
-                      <a
-                        href={`#/employees?department=${encodeURIComponent(assignmentDepartment)}`}
-                      >
-                        Open Employees
-                      </a>
-                    )}
-                  </p>
-                )}
-              {!!assignmentEmployees.length && !matchingEmployees.length && (
+              <DirectorySelect
+                kind="department"
+                label="Department *"
+                value={assignmentDepartment}
+                canRead={canReadDepartments}
+                disabled={assignmentBusy}
+                autoLoad
+                required
+                activeOnly
+                onStatus={(pending, message) => {
+                  setDirectoryLoading(pending);
+                  setDirectoryError(message);
+                }}
+                onResolved={(item) =>
+                  setDepartments((rows) => [
+                    ...rows.filter((row) => row.id !== item.id),
+                    mapApiDepartment(item as ApiDepartment),
+                  ])
+                }
+                onPick={(item) => {
+                  if (item)
+                    setDepartments((rows) => [
+                      ...rows.filter((row) => row.id !== item.id),
+                      mapApiDepartment(item as ApiDepartment),
+                    ]);
+                  setAssignmentDepartment(item?.id ?? '');
+                  setEmployeeId('');
+                  setAssignmentConfirmed(false);
+                  setAssignmentEmployees([]);
+                }}
+              />
+              <DirectorySelect
+                kind="employee"
+                label="Employee *"
+                searchLabel="Search Employee ID, EC number or name"
+                value={employeeId}
+                departmentId={assignmentDepartment}
+                canRead={canReadEmployees && !!assignmentDepartment}
+                disabled={assignmentBusy}
+                autoLoad
+                required
+                onStatus={(pending, message) => {
+                  setEmployeesLoading(pending);
+                  setEmployeesError(message);
+                }}
+                onQueryChange={() => {
+                  setEmployeeId('');
+                  setAssignmentEmployees([]);
+                  setAssignmentConfirmed(false);
+                }}
+                onResolved={(item) =>
+                  setAssignmentEmployees([item as ApiEmployee])
+                }
+                onPick={(item) => {
+                  setEmployeeId(item?.id ?? '');
+                  setAssignmentEmployees(item ? [item as ApiEmployee] : []);
+                  setAssignmentConfirmed(false);
+                }}
+              />
+              {assignmentDepartment && canReadEmployees && (
                 <p>
-                  No employees match your search.{' '}
-                  {can('employees:create') && (
-                    <a
-                      href={`#/employees?department=${encodeURIComponent(assignmentDepartment)}`}
-                    >
-                      Open Employees to create a record separately
-                    </a>
-                  )}
+                  <a
+                    href={`#/employees?department=${encodeURIComponent(assignmentDepartment)}`}
+                  >
+                    Open Employees to review or create a record separately
+                  </a>
                 </p>
               )}
               {chosenEmployee && (
@@ -1017,6 +808,14 @@ export default function Devices({
                   <div>
                     <span>Employment status</span>
                     <strong>{chosenEmployee.status}</strong>
+                  </div>
+                  <div>
+                    <span>Employee category</span>
+                    <strong>{chosenEmployee.category || 'Not provided'}</strong>
+                  </div>
+                  <div>
+                    <span>Organizational level</span>
+                    <strong>Not provided by the employee directory</strong>
                   </div>
                   {chosenEmployee.display_name && (
                     <div>

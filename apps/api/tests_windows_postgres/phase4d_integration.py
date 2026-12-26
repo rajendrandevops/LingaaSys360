@@ -189,6 +189,7 @@ def verify_backup_restore(http_fixture, engine):
             "ownership": "SELECT c.relname,pg_get_userbyid(c.relowner),COALESCE(c.relacl::text,'') FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' ORDER BY 1",
             "constraint_flags": "SELECT c.relname,k.conname,k.contype,k.convalidated,k.condeferrable,k.condeferred FROM pg_constraint k JOIN pg_class c ON c.oid=k.conrelid JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' ORDER BY 1,2",
             "indexes": "SELECT c.relname,i.relname,k.indisvalid,k.indisready,pg_get_indexdef(i.oid) FROM pg_index k JOIN pg_class c ON c.oid=k.indrelid JOIN pg_class i ON i.oid=k.indexrelid JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' ORDER BY 1,2",
+            **dict(contract.RECOVERY_CATALOG_QUERIES),
         }.items():
             result[key] = conn.execute(query).fetchall()
         return result

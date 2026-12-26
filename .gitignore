@@ -42,3 +42,12 @@ apps/agent/*.zip
 apps/agent/*.tar.gz
 apps/agent/*.whl
 apps/agent/*.spec.bak
+
+# Local recovery files and backup copies
+/backups/
+apps/agent/pyinstaller.spec.backup.*
+
+# Generated design-reference bundle
+apps/web/public/lingaasys360_codex_assets.zip
+**/bin/
+**/obj/

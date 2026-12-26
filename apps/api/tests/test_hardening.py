@@ -240,7 +240,13 @@ def test_branding_and_department_policy_persist(authenticated):
         headers=headers,
         json={"name": "Security", "code": "SEC"},
     ).json()["data"]
-    logo = b"\x89PNG\r\n\x1a\n" + b"safe-local-image"
+    import io
+
+    from PIL import Image
+
+    encoded = io.BytesIO()
+    Image.new("RGB", (16, 16), (20, 80, 140)).save(encoded, format="PNG")
+    logo = encoded.getvalue()
     uploaded = client.post(
         "/api/v1/settings/organization/logo",
         headers=headers,
@@ -1145,7 +1151,13 @@ def test_non_super_admin_cannot_change_global_branding(authenticated):
     )
     token = login.json()["data"]["access_token"]
     user_headers = {"Authorization": f"Bearer {token}"}
-    logo = b"\x89PNG\r\n\x1a\n" + b"test-image"
+    import io
+
+    from PIL import Image
+
+    encoded = io.BytesIO()
+    Image.new("RGB", (16, 16), (20, 80, 140)).save(encoded, format="PNG")
+    logo = encoded.getvalue()
     assert (
         client.post(
             "/api/v1/settings/organization/logo",

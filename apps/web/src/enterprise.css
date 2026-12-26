@@ -1,4 +1,4 @@
-﻿/* Shared presentation layer for every registered workspace route. */
+ï»¿/* Shared presentation layer for every registered workspace route. */
 :root {
   --brand-action-gradient: linear-gradient(145deg, #c84b00, #b93800);
   --sidebar: #08283e;
@@ -1894,6 +1894,11 @@ body,
 .product-shell .topbar .global-search input::placeholder {
   color: var(--ds-text-secondary);
 }
+/* Form hints use the same readable palette as other secondary text. */
+.app-shell :is(input, textarea)::placeholder {
+  color: var(--ds-text-secondary);
+  opacity: 1;
+}
 .app-shell :is(a, button, input, select, textarea, [tabindex]):focus-visible {
   outline: 2px solid var(--ds-focus);
   outline-offset: 3px;
@@ -2129,8 +2134,157 @@ body,
   min-height: 42px;
   font-weight: 600;
 }
+
+/* Employee endpoint actions: summary first, bounded management sections below. */
+.employee-security-workspace {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
+  gap: 12px;
+}
+.employee-security-workspace > :first-child,
+.employee-security-workspace > [role='alert'],
+.employee-security-workspace > [role='status'],
+.employee-security-workspace > .endpoint-security-error {
+  grid-column: 1 / -1;
+}
+.employee-security-workspace .ops-panel {
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  align-items: start;
+  gap: 12px;
+}
+.employee-security-workspace :is(h3, h4, p, dl) {
+  margin: 0;
+}
+.employee-security-workspace h3 {
+  font-size: 1rem;
+}
+.employee-security-workspace .device-drawer-facts {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  width: 100%;
+  gap: 12px 16px;
+}
+.employee-security-workspace .device-drawer-facts > div {
+  display: block;
+  min-width: 0;
+  padding: 0;
+}
+.employee-security-workspace .device-drawer-facts dd {
+  margin: 4px 0 0;
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+.employee-security-workspace .ops-token {
+  width: 100%;
+  min-width: 0;
+  display: grid;
+  gap: 12px;
+}
+.employee-security-workspace textarea {
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+}
+.employee-security-workspace [role='note'] {
+  padding: 12px;
+  border-inline-start: 3px solid var(--brand-action);
+  background: var(--surface-soft);
+  color: var(--ink);
+}
+.endpoint-action-help {
+  width: 100%;
+  border-block: 1px solid var(--line);
+}
+.endpoint-action-help summary {
+  padding-block: 10px;
+  min-height: 42px;
+}
+.endpoint-action-help[open] p {
+  padding-bottom: 12px;
+}
+.employee-security-workspace :is(button, summary):focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 3px;
+}
+.employee-security-workspace button {
+  min-height: 42px;
+  white-space: normal;
+  max-width: 100%;
+}
+/* Method management rows retain all inline verification and policy content. */
+.security-workspace .authentication-methods {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+}
+.security-workspace .authentication-methods > .mfa-method {
+  display: grid;
+  grid-template-columns: 32px minmax(0, 1fr);
+  align-items: start;
+  gap: 8px 12px;
+}
+.security-workspace .mfa-method > :not(.method-symbol) {
+  grid-column: 2;
+  min-width: 0;
+}
+.security-workspace .mfa-method .method-state {
+  position: static;
+  justify-self: start;
+}
+.security-workspace .mfa-method-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.security-workspace .mfa-method-actions p {
+  flex: 1 1 260px;
+}
+@media (max-width: 1100px) {
+  .employee-security-workspace {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+@media (max-width: 600px) {
+  .employee-security-workspace .device-drawer-facts {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .employee-security-workspace .device-drawer-facts > div:nth-child(2),
+  .employee-security-workspace .device-drawer-facts > div:nth-child(3) {
+    grid-column: 1 / -1;
+  }
+}
 .agent-workspace .ops-empty--flat {
   padding: var(--space-4, 16px);
   min-height: 0;
   text-align: left;
+}
+
+.employee-security-workspace > [aria-label='Endpoint uninstall authorization'] {
+  grid-column: 1 / -1;
+}
+
+/* Approved infinity artwork: full original pixels, no crop/filter/blend. */
+.brand-logo--official {
+  aspect-ratio: 3;
+  overflow: visible;
+  background: #fff;
+}
+.brand-logo.brand-logo--official > img {
+  position: static;
+  inset: auto;
+  width: 100%;
+  max-width: 100%;
+  height: auto;
+  object-fit: contain;
+  max-height: none;
+}
+.brand-logo--official.brand-logo--symbol {
+  width: 40px;
+  aspect-ratio: 3;
+  clip-path: none;
+}
+.auth-card .brand-logo.brand-logo--official {
+  mix-blend-mode: normal;
+  background: #fff;
 }

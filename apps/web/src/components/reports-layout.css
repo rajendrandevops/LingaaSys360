@@ -1,0 +1,37 @@
+/* Keep all export fields available; wide datasets intentionally remain scrollable. */
+.reports-page .ops-filters {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  align-items: start;
+}
+.reports-page .reports-table table {
+  min-width: 64rem;
+}
+.reports-page .reports-table--short table {
+  min-width: 40rem;
+}
+.reports-page .reports-table :is(th, td):first-child {
+  position: sticky;
+  inset-inline-start: 0;
+  z-index: 1;
+  background: var(--surface);
+  box-shadow: 1px 0 0 var(--line);
+}
+.reports-page .reports-table thead th:first-child {
+  z-index: 2;
+  background: var(--surface-soft);
+}
+.report-table-guidance {
+  color: var(--muted);
+  font-size: var(--font-size-label);
+  line-height: 1.5;
+}
+@media (min-width: 1400px) {
+  .reports-page .ops-filters {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+@media (max-width: 599px) {
+  .reports-page .ops-filters {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

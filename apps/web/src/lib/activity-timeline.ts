@@ -1,5 +1,6 @@
 /** UTC interval contract. An absent interval is UNKNOWN, never idle or break. */
-export type ActivityState = 'ACTIVE' | 'IDLE' | 'BREAK' | 'OFFLINE' | 'UNKNOWN';
+export type ActivityState =
+  'ACTIVE' | 'IDLE' | 'LOCKED' | 'BREAK' | 'OFFLINE' | 'UNKNOWN';
 export type ActivityInterval = {
   id: string;
   state: ActivityState;
@@ -28,6 +29,7 @@ export type TimelineSegment = {
 const states: ActivityState[] = [
   'ACTIVE',
   'IDLE',
+  'LOCKED',
   'BREAK',
   'OFFLINE',
   'UNKNOWN',

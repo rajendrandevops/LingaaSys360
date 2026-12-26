@@ -1,37 +1,26 @@
 import SearchInput from './SearchInput';
+import DirectoryRetryButton from './DirectoryRetryButton';
 import { useTabs } from '../lib/tabs';
-import {
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  type FormEvent,
-  type Ref,
-} from 'react';
+import { useEffect, useRef, useState, type FormEvent, type Ref } from 'react';
 import {
   api,
   apiErrorMessage,
   type ApiDepartment,
+  type ApiEmployee,
+  type DeviceDirectory,
   type DirectoryPage,
 } from '../lib/api/client';
 import { useToast } from './Toast';
 import {
-  getOperationalDepartments,
-  getOperationalEmployees,
-  getManagedDevices,
-  hydrateOperationalData,
   mapApiDepartment,
-  setOperationalDepartments,
+  mapApiDevice,
   type OperationalDepartment,
 } from '../data/operational';
-import {
-  employeePage,
-  filterDepartmentEmployees,
-  type DeviceFilter,
-} from './department-employee-directory';
+import type { DeviceFilter } from './department-employee-directory';
 import { Icon } from './ui';
 import { employeeDetailHash } from '../lib/routes';
 import './departments.css';
+import './directory-cards.css';
 
 type Department = OperationalDepartment;
 type Draft = Omit<Department, 'id'> & { id?: string };
@@ -71,9 +60,17 @@ export default function Departments({
   can: (permission: string) => boolean;
 }) {
   const notify = useToast();
-  const [records, setRecords] = useState<Department[]>(
-    getOperationalDepartments,
+  const [records, setRecords] = useState<Department[]>([]);
+  const [selectedRecord, setSelectedRecord] = useState<Department | null>(null);
+  const [employeeResult, setEmployeeResult] =
+    useState<DirectoryPage<ApiEmployee> | null>(null);
+  const [deviceResult, setDeviceResult] = useState<DeviceDirectory | null>(
+    null,
   );
+  const [employeeCategories, setEmployeeCategories] = useState<string[]>([]);
+  const [devicePage, setDevicePage] = useState(1);
+  const [relatedLoading, setRelatedLoading] = useState(false);
+  const [relatedError, setRelatedError] = useState('');
   const [selectedId, setSelectedId] = useState(requestedDepartment);
   const [query, setQuery] = useState('');
   const [employeeQuery, setEmployeeQuery] = useState('');
@@ -101,59 +98,143 @@ export default function Departments({
   const [dependencyError, setDependencyError] = useState('');
   const canViewEmployees = can('employees:view');
   const canViewDevices = can('devices:view');
-  const relatedRead = useRef<{
-    key: string;
-    promise: ReturnType<typeof hydrateOperationalData>;
-  } | null>(null);
   useEffect(() => {
-    let current = true;
-    const permissions = [
-      'departments:view',
-      'devices:view',
-      'employees:view',
-    ].filter(can);
-    const key = `${revision}:${permissions.join(',')}`;
-    if (!relatedRead.current || relatedRead.current.key !== key) {
-      relatedRead.current = {
-        key,
-        promise: hydrateOperationalData(permissions, false),
-      };
-    }
-    relatedRead.current.promise
-      .then(({ departments }) => {
-        if (current) {
-          setRecords([...departments]);
-        }
-      })
-      .catch((reason) => current && setLoadError(apiErrorMessage(reason)));
-    return () => {
-      current = false;
-    };
-  }, [revision, canViewEmployees, canViewDevices]);
-  useEffect(() => {
-    let current = true;
+    const owner = new AbortController();
     setLoading(true);
     setLoadError('');
-    api
-      .departmentDirectory({
-        q: query,
-        status: statusFilter,
-        page: directoryPage,
-      })
-      .then((result) => {
-        if (!current) return;
-        if (!result.items.length && result.total && directoryPage > 1)
-          setDirectoryPage(
-            Math.max(1, Math.ceil(result.total / result.page_size)),
-          );
-        else setDirectory(result);
-      })
-      .catch((reason) => current && setLoadError(apiErrorMessage(reason)))
-      .finally(() => current && setLoading(false));
+    setSelectedRecord(null);
+    setDirectory(null);
+    setRecords([]);
+    const timer = window.setTimeout(() => {
+      const read = selectedId
+        ? api.departmentById(selectedId, owner.signal).then((item) => {
+            if (!owner.signal.aborted)
+              setSelectedRecord(mapApiDepartment(item));
+          })
+        : api
+            .departmentDirectory(
+              { q: query, status: statusFilter, page: directoryPage },
+              owner.signal,
+            )
+            .then((result) => {
+              if (owner.signal.aborted) return;
+              if (!result.items.length && result.total && directoryPage > 1)
+                setDirectoryPage(Math.ceil(result.total / result.page_size));
+              else {
+                setDirectory(result);
+                setRecords(result.items.map(mapApiDepartment));
+              }
+            });
+      void read
+        .catch((reason) => {
+          if (!owner.signal.aborted) setLoadError(apiErrorMessage(reason));
+        })
+        .finally(() => {
+          if (!owner.signal.aborted) setLoading(false);
+        });
+    }, 150);
+    return () => {
+      owner.abort();
+      window.clearTimeout(timer);
+    };
+  }, [selectedId, query, statusFilter, directoryPage, revision]);
+  useEffect(() => {
+    const owner = new AbortController();
+    setEmployeeResult(null);
+    setDeviceResult(null);
+    setRelatedError('');
+    setRelatedLoading(false);
+    if (
+      !selectedId ||
+      (tab !== 'employees' && tab !== 'devices') ||
+      (tab === 'employees' ? !canViewEmployees : !canViewDevices)
+    )
+      return;
+    setRelatedLoading(true);
+    const timer = window.setTimeout(() => {
+      const read =
+        tab === 'employees'
+          ? api
+              .employeeDirectory(
+                {
+                  departmentId: selectedId,
+                  q: employeeQuery,
+                  category: employeeCategory,
+                  assignment: canViewDevices ? deviceFilter : 'all',
+                  includeDevices: canViewDevices,
+                  page: employeePageNumber,
+                  pageSize: 12,
+                },
+                owner.signal,
+              )
+              .then((result) => {
+                if (owner.signal.aborted) return;
+                if (
+                  !result.items.length &&
+                  result.total &&
+                  employeePageNumber > 1
+                )
+                  setEmployeePageNumber(
+                    Math.ceil(result.total / result.page_size),
+                  );
+                else setEmployeeResult(result);
+              })
+          : api
+              .deviceDirectory(
+                {
+                  departmentId: selectedId,
+                  view: 'Assigned',
+                  page: devicePage,
+                },
+                owner.signal,
+              )
+              .then((result) => {
+                if (owner.signal.aborted) return;
+                if (!result.items.length && result.total && devicePage > 1)
+                  setDevicePage(Math.ceil(result.total / result.page_size));
+                else setDeviceResult(result);
+              });
+      void read
+        .catch((reason) => {
+          if (!owner.signal.aborted) setRelatedError(apiErrorMessage(reason));
+        })
+        .finally(() => {
+          if (!owner.signal.aborted) setRelatedLoading(false);
+        });
+    }, 180);
+    return () => {
+      owner.abort();
+      window.clearTimeout(timer);
+    };
+  }, [
+    selectedId,
+    tab,
+    employeeQuery,
+    employeeCategory,
+    deviceFilter,
+    employeePageNumber,
+    devicePage,
+    revision,
+    canViewEmployees,
+    canViewDevices,
+  ]);
+  useEffect(() => {
+    let current = true;
+    setEmployeeCategories([]);
+    if (selectedId && tab === 'employees' && canViewEmployees) {
+      void api
+        .employeeCategories()
+        .then((items) => {
+          if (current) setEmployeeCategories(items);
+        })
+        .catch((reason) => {
+          if (current) setRelatedError(apiErrorMessage(reason));
+        });
+    }
     return () => {
       current = false;
     };
-  }, [query, statusFilter, directoryPage, revision]);
+  }, [selectedId, tab, canViewEmployees, revision]);
   useEffect(() => {
     let current = true;
     setDependencies(null);
@@ -170,9 +251,6 @@ export default function Departments({
     };
   }, [deleteTarget]);
   useEffect(() => {
-    setOperationalDepartments(records);
-  }, [records]);
-  useEffect(() => {
     const onHash = () => {
       const requested = requestedDepartment();
       if (requested !== selectedId) {
@@ -180,6 +258,7 @@ export default function Departments({
         setEmployeeCategory('all');
         setDeviceFilter('all');
         setEmployeePageNumber(1);
+        setDevicePage(1);
       }
       setSelectedId(requested);
       setTab(requestedTab());
@@ -198,34 +277,35 @@ export default function Departments({
     if (deleteTarget && !dialog?.open) dialog?.showModal();
     if (!deleteTarget && dialog?.open) dialog.close();
   }, [deleteTarget]);
-  const selected = records.find((record) => record.id === selectedId);
-  const employees = getOperationalEmployees();
-  const departmentEmployees = selected
-    ? employees.filter((employee) => employee.departmentId === selected.id)
-    : [];
-  const employeeCategories = [
-    ...new Set(departmentEmployees.map((item) => item.category)),
-  ].sort();
-  const matchingEmployees = filterDepartmentEmployees(
-    departmentEmployees,
-    employeeQuery,
-    employeeCategory,
-    deviceFilter,
-  );
-  const employeeListing = employeePage(matchingEmployees, employeePageNumber);
-  const devices = getManagedDevices();
-  const matching = useMemo(
-    () =>
-      records.filter((record) =>
-        [record.name, record.code, record.manager, record.description].some(
-          (value) => value.toLowerCase().includes(query.trim().toLowerCase()),
-        ),
+  const selected = selectedRecord;
+  const departmentEmployees = (employeeResult?.items ?? []).map((item) => ({
+    id: item.id,
+    name: item.display_name || item.employee_code,
+    employeeCode: item.employee_code,
+    category: item.category,
+    deviceCount: item.device_ids?.length ?? 0,
+    deviceHostname: item.device_summary?.hostname ?? item.device_hostnames?.[0],
+    deviceId: item.device_ids?.[0],
+    connectionStatus: item.device_summary?.connection_status
+      ? item.device_summary.connection_status
+          .replaceAll('_', ' ')
+          .replace(/^./, (value) => value.toUpperCase())
+      : 'Unknown',
+  }));
+  const matchingEmployees = { length: employeeResult?.total ?? 0 };
+  const employeeListing = {
+    page: employeeResult?.page ?? employeePageNumber,
+    pageCount: Math.max(
+      1,
+      Math.ceil(
+        (employeeResult?.total ?? 0) / (employeeResult?.page_size ?? 12),
       ),
-    [records, query],
-  );
-  const shownDepartments = directory
-    ? directory.items.map(mapApiDepartment)
-    : matching;
+    ),
+    first: (employeePageNumber - 1) * (employeeResult?.page_size ?? 12),
+    items: departmentEmployees,
+  };
+  const devices = (deviceResult?.items ?? []).map(mapApiDevice);
+  const shownDepartments = directory?.items.map(mapApiDepartment) ?? [];
   const detailTabs = useTabs(
     tab,
     (['overview', 'employees', 'devices'] as const).map((value) => ({ value })),
@@ -344,17 +424,6 @@ export default function Departments({
     )
       return;
     const id = deleteTarget.id;
-    if (
-      getManagedDevices().some(
-        (device) => device.assignment?.departmentId === id,
-      )
-    ) {
-      notify(
-        'This department contains assigned devices. Move assignments to another department or unassign affected devices before deletion.',
-        'error',
-      );
-      return;
-    }
     mutationInFlight.current = true;
     setBusy(true);
     try {
@@ -382,7 +451,7 @@ export default function Departments({
           </h1>
           <p className="page__description">
             {selected
-              ? 'Department structure and future employee and device assignments.'
+              ? 'Department details, employee membership and assigned devices.'
               : 'Create the departments that reflect your organization.'}
           </p>
         </div>
@@ -440,24 +509,13 @@ export default function Departments({
             <div>
               <Icon name="people" />
               <span>Employees</span>
-              <strong>
-                {selected.employeeCount ??
-                  employees.filter(
-                    (employee) => employee.departmentId === selected.id,
-                  ).length}
-              </strong>
+              <strong>{selected.employeeCount ?? 0}</strong>
             </div>
             <div>
               <Icon name="devices" />
               <span>Assigned devices</span>
               <strong>
-                {canViewDevices
-                  ? (selected.deviceCount ??
-                    devices.filter(
-                      (device) =>
-                        device.assignment?.departmentId === selected.id,
-                    ).length)
-                  : 'Restricted'}
+                {canViewDevices ? (selected.deviceCount ?? 0) : 'Restricted'}
               </strong>
             </div>
             <div>
@@ -481,25 +539,30 @@ export default function Departments({
             {tab === 'overview' ? (
               <>
                 <h2>Overview</h2>
-                <p>
-                  Department identity and status appear above. Use Employees and
-                  Devices to review the records assigned to this department.
-                </p>
+                <dl className="department-overview-facts">
+                  <div>
+                    <dt>Code</dt>
+                    <dd>{selected.code || 'Not assigned'}</dd>
+                  </div>
+                  <div>
+                    <dt>Manager</dt>
+                    <dd>{selected.manager || 'Not assigned'}</dd>
+                  </div>
+                </dl>
               </>
             ) : tab === 'employees' ? (
               <>
                 <div className="org-dept__employee-heading">
                   <div>
-                    <p className="org-dept__eyebrow">DEPARTMENT DIRECTORY</p>
                     <h2>Employees</h2>
                     <p>People assigned to {selected.name}.</p>
                   </div>
                   <span className="org-dept__count">
-                    {departmentEmployees.length} employee
-                    {departmentEmployees.length === 1 ? '' : 's'}
+                    {selected.employeeCount ?? 0} employee
+                    {selected.employeeCount === 1 ? '' : 's'}
                   </span>
                 </div>
-                {departmentEmployees.length ? (
+                {(selected.employeeCount ?? 0) > 0 ? (
                   <>
                     <div className="org-dept__employee-filters">
                       <SearchInput
@@ -509,7 +572,7 @@ export default function Departments({
                           setEmployeeQuery(event.target.value);
                           setEmployeePageNumber(1);
                         }}
-                        placeholder="Name, Employee ID, category"
+                        placeholder="Name, Employee ID, EC number or category"
                       />
                       <label>
                         Category
@@ -547,12 +610,27 @@ export default function Departments({
                         </label>
                       )}
                     </div>
+                    {relatedLoading && (
+                      <p role="status">Loading department employees...</p>
+                    )}
+                    {relatedError && (
+                      <p role="alert">
+                        {relatedError}{' '}
+                        <button
+                          type="button"
+                          onClick={() => setRevision((n) => n + 1)}
+                        >
+                          Retry employees
+                        </button>
+                      </p>
+                    )}
                     <p className="org-dept__results" role="status">
                       {matchingEmployees.length
                         ? `Showing ${employeeListing.first + 1}–${employeeListing.first + employeeListing.items.length} of ${matchingEmployees.length} employees`
                         : 'No employees match these filters'}
                     </p>
-                    {matchingEmployees.length ? (
+                    {relatedLoading ||
+                    relatedError ? null : matchingEmployees.length ? (
                       <>
                         <div
                           className="org-dept__employee-grid"
@@ -584,16 +662,16 @@ export default function Departments({
                                 <span>
                                   {!canViewDevices
                                     ? 'Device details restricted'
-                                    : employee.devices.length
-                                      ? `${employee.devices.length} assigned device${employee.devices.length === 1 ? '' : 's'} · ${employee.devices[0].hostname || employee.devices[0].id}`
+                                    : employee.deviceCount
+                                      ? `${employee.deviceCount} assigned device${employee.deviceCount === 1 ? '' : 's'} · ${employee.deviceHostname || employee.deviceId}`
                                       : 'No device assigned'}
                                 </span>
-                                {canViewDevices &&
-                                  employee.devices.length > 0 && (
-                                    <strong>
-                                      {employee.devices[0].connectionStatus}
-                                    </strong>
-                                  )}
+                                {canViewDevices && employee.deviceCount > 0 && (
+                                  <strong>{employee.connectionStatus}</strong>
+                                )}
+                              </span>
+                              <span className="org-dept__profile-link">
+                                View Profile
                               </span>
                             </a>
                           ))}
@@ -641,50 +719,103 @@ export default function Departments({
                 ) : (
                   <div className="org-dept__filter-empty">
                     <p>No employees are assigned to this department.</p>
-                    <a href="#/devices">Review unassigned devices →</a>
+                    <a
+                      href={`#/employees?department=${encodeURIComponent(selected.id)}`}
+                    >
+                      Open employee directory →
+                    </a>
                   </div>
                 )}
               </>
             ) : tab === 'devices' ? (
               <>
                 <h2>Devices</h2>
+                {relatedLoading && (
+                  <p role="status">Loading department devices...</p>
+                )}
+                {relatedError && (
+                  <p role="alert">
+                    {relatedError}{' '}
+                    <button
+                      type="button"
+                      onClick={() => setRevision((n) => n + 1)}
+                    >
+                      Retry devices
+                    </button>
+                  </p>
+                )}
                 {!canViewDevices ? (
                   <p>Device details are not available for your role.</p>
-                ) : devices.some(
+                ) : relatedLoading || relatedError ? null : devices.some(
                     (device) => device.assignment?.departmentId === selected.id,
                   ) ? (
-                  <div className="org-dept__employee-grid">
-                    {devices
-                      .filter(
-                        (device) =>
-                          device.assignment?.departmentId === selected.id,
-                      )
-                      .map((device) => (
-                        <a
-                          className="org-dept__employee-card"
-                          key={device.id}
-                          href={
-                            canViewEmployees && device.assignment
-                              ? employeeDetailHash(
-                                  device.assignment.employeeId,
-                                  'overview',
-                                  selected.id,
-                                  device.id,
-                                )
-                              : `#/devices?device=${encodeURIComponent(device.id)}`
-                          }
-                        >
-                          <strong>{device.hostname || device.id}</strong>
-                          <span>
-                            {device.id} · {device.ipAddress || '—'}
-                          </span>
-                          <span>
-                            {device.connectionStatus} · Agent{' '}
-                            {device.agentVersion || 'not connected'}
-                          </span>
-                        </a>
-                      ))}
-                  </div>
+                  <>
+                    <div className="org-dept__employee-grid">
+                      {devices
+                        .filter(
+                          (device) =>
+                            device.assignment?.departmentId === selected.id,
+                        )
+                        .map((device) => (
+                          <a
+                            className="org-dept__employee-card"
+                            key={device.id}
+                            href={
+                              canViewEmployees && device.assignment
+                                ? employeeDetailHash(
+                                    device.assignment.employeeId,
+                                    'overview',
+                                    selected.id,
+                                    device.id,
+                                  )
+                                : `#/devices?device=${encodeURIComponent(device.id)}`
+                            }
+                          >
+                            <strong>{device.hostname || device.id}</strong>
+                            <span>
+                              {device.id} · {device.ipAddress || '—'}
+                            </span>
+                            <span>
+                              {device.connectionStatus} · Agent{' '}
+                              {device.agentVersion || 'not connected'}
+                            </span>
+                          </a>
+                        ))}
+                    </div>
+                    <nav
+                      className="directory-pagination"
+                      aria-label="Department device pages"
+                    >
+                      <span>
+                        {deviceResult?.total ?? 0} devices - Page {devicePage}{' '}
+                        of{' '}
+                        {Math.max(
+                          1,
+                          Math.ceil(
+                            (deviceResult?.total ?? 0) /
+                              (deviceResult?.page_size ?? 20),
+                          ),
+                        )}
+                      </span>
+                      <button
+                        type="button"
+                        disabled={devicePage === 1}
+                        onClick={() => setDevicePage((n) => n - 1)}
+                      >
+                        Previous
+                      </button>
+                      <button
+                        type="button"
+                        disabled={
+                          devicePage * (deviceResult?.page_size ?? 20) >=
+                          (deviceResult?.total ?? 0)
+                        }
+                        onClick={() => setDevicePage((n) => n + 1)}
+                      >
+                        Next
+                      </button>
+                    </nav>
+                  </>
                 ) : (
                   <p>No devices are assigned to this department.</p>
                 )}
@@ -723,9 +854,11 @@ export default function Departments({
           {loadError && (
             <p role="alert">
               {loadError}{' '}
-              <button onClick={() => setRevision((value) => value + 1)}>
+              <DirectoryRetryButton
+                onRetry={() => setRevision((value) => value + 1)}
+              >
                 Retry departments
-              </button>
+              </DirectoryRetryButton>
             </p>
           )}
           {records.length === 0 && !directory && !loading && !loadError ? (
@@ -772,7 +905,7 @@ export default function Departments({
                 aria-busy={loading}
                 data-directory-scroll
                 role="region"
-                aria-label="Department directory, scroll for more columns"
+                aria-label="Department directory"
                 tabIndex={0}
               >
                 <table>
@@ -791,23 +924,21 @@ export default function Departments({
                     {(!loading && !loadError ? shownDepartments : []).map(
                       (record) => (
                         <tr key={record.id}>
-                          <th>
+                          <th scope="row">
                             <a
                               href={`#/departments?department=${encodeURIComponent(record.id)}`}
                             >
                               {record.name}
                             </a>
                           </th>
-                          <td>{record.code || '—'}</td>
-                          <td>{record.manager || 'Unassigned'}</td>
-                          <td>
-                            {record.employeeCount ??
-                              employees.filter(
-                                (employee) =>
-                                  employee.departmentId === record.id,
-                              ).length}
+                          <td data-label="Code">{record.code || '—'}</td>
+                          <td data-label="Manager">
+                            {record.manager || 'Unassigned'}
                           </td>
-                          <td>
+                          <td data-label="Employees">
+                            {record.employeeCount ?? 0}
+                          </td>
+                          <td data-label="Devices">
                             {canViewDevices
                               ? (record.deviceCount ??
                                 devices.filter(
@@ -817,8 +948,8 @@ export default function Departments({
                                 ).length)
                               : 'Restricted'}
                           </td>
-                          <td>{record.status}</td>
-                          <td>
+                          <td data-label="Status">{record.status}</td>
+                          <td data-label="Actions">
                             <div className="people-row-actions">
                               <button
                                 type="button"

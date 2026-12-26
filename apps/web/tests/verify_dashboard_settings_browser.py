@@ -99,11 +99,15 @@ def main():
                     ORIGIN + "/"
                 ):
                     r.fulfill(content_type="text/html", body=html)
-                elif r.request.url.endswith("/brand/lingaasys360-logo.png"):
+                elif r.request.url.endswith(
+                    ("/brand/lingaasys360-logo.png", "/brand/lingaasys-infinity.png")
+                ):
                     r.fulfill(
                         content_type="image/png",
                         body=(
-                            ROOT / "apps/web/public/brand/lingaasys360-logo.png"
+                            ROOT
+                            / "apps/web/public/brand"
+                            / r.request.url.rsplit("/", 1)[-1]
                         ).read_bytes(),
                     )
                 else:

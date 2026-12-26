@@ -1,6 +1,5 @@
 """Monitoring control plane and validated operator data, never device collection."""
 
-import hashlib
 import io
 import uuid
 from datetime import UTC, date, datetime, timedelta
@@ -496,7 +495,7 @@ def observations(
     department_id: uuid.UUID | None = None,
     kind: str = Query(default="all", pattern="^(all|application|domain)$"),
     state: str | None = Query(
-        default=None, pattern="^(ACTIVE|IDLE|BREAK|OFFLINE|UNKNOWN|attached|detached)$"
+        default=None, pattern="^(ACTIVE|IDLE|LOCKED|BREAK|OFFLINE|UNKNOWN|attached|detached)$"
     ),
     classification: str | None = Query(default=None, pattern="^(productive|neutral|unproductive)$"),
     q: str = Query(default="", max_length=120),
@@ -569,27 +568,31 @@ def observations(
     return result
 
 
-def union_metrics(rows, start, end):
+def union_metrics(rows, start, end, *, activity=False):
     lower = datetime.combine(start, datetime.min.time(), UTC)
     upper = datetime.combine(end + timedelta(days=1), datetime.min.time(), UTC)
     edges = []
     for index, row in enumerate(rows):
+        value = row.state if activity else row.classification
         begin = max(lower, utc_aware(row.occurred_at))
         finish = min(upper, utc_aware(row.ended_at))
         if begin < finish:
-            edges.extend(
-                [(begin, 1, index, row.classification), (finish, -1, index, row.classification)]
-            )
+            edges.extend([(begin, 1, index, value), (finish, -1, index, value)])
     edges.sort()
     active = {}
     previous = None
-    totals = {"productive": 0, "neutral": 0, "unproductive": 0}
+    totals = dict.fromkeys(
+        ("ACTIVE", "IDLE", "LOCKED", "BREAK", "OFFLINE", "UNKNOWN")
+        if activity
+        else ("productive", "neutral", "unproductive"),
+        0,
+    )
     overlap = 0
     for point, operation, index, classification in edges:
         if previous is not None and active:
             seconds = (point - previous).total_seconds()
             classes = set(active.values())
-            key = next(iter(classes)) if len(classes) == 1 else "neutral"
+            key = next(iter(classes)) if len(classes) == 1 else "UNKNOWN" if activity else "neutral"
             totals[key] += seconds
             if len(active) > 1:
                 overlap += seconds
@@ -610,6 +613,63 @@ def union_metrics(rows, start, end):
             "Overlaps counted once; conflicting classification is neutral",
             "Work-time denominator and completeness are unknown",
         ],
+    }
+
+
+@router.get("/monitoring/activity/daily")
+def daily_activity(
+    date_from: date | None = None,
+    date_to: date | None = None,
+    employee_id: uuid.UUID | None = None,
+    department_id: uuid.UUID | None = None,
+    db: Session = Depends(get_db),
+    actor=Depends(service.protected_read("activity")),
+):
+    start, end = service.dates(date_from, date_to)
+    statement = service.observation_statement(
+        db,
+        actor,
+        kinds=["activity"],
+        start=start,
+        end=end,
+        employee_id=employee_id,
+        department_id=department_id,
+    )
+    rows = list(db.scalars(statement.limit(10001)))
+    if len(rows) > 10000:
+        service.fail("range_too_large", "Narrow activity report filters", 422)
+    groups = {}
+    for row in rows:
+        day = max(start, utc_aware(row.occurred_at).date())
+        last = min(end, (utc_aware(row.ended_at) - timedelta(microseconds=1)).date())
+        while day <= last:
+            groups.setdefault((row.employee_id, day), []).append(row)
+            day += timedelta(days=1)
+    items = []
+    for (person, day), records in sorted(groups.items()):
+        result = union_metrics(records, day, day, activity=True)
+        states = result["classification_seconds"]
+        items.append(
+            {
+                "employee_id": str(person),
+                "date": day.isoformat(),
+                "state_seconds": states,
+                "covered_seconds": sum(states.values()),
+                "observed_seconds": sum(states[k] for k in ("ACTIVE", "IDLE", "BREAK")),
+                "overlap_seconds": result["overlap_seconds"],
+            }
+        )
+    return {
+        "data": {
+            "items": items,
+            "time_zone": "UTC",
+            "collection_status": "not_implemented",
+            "employee_productivity_score": None,
+            "limitations": [
+                "Intervals are unioned per employee/day; conflicting states are UNKNOWN",
+                "Locked/offline/unobserved time is not active work; no attendance inferred",
+            ],
+        }
     }
 
 
@@ -708,43 +768,12 @@ def screenshot_import(
     payload: ScreenshotWrite, db: Session = Depends(get_db), actor=Depends(require_recent_mfa)
 ):
     require_super_admin(actor)
-    now = datetime.now(UTC)
-    expiry = payload.captured_at + timedelta(days=get_settings().screenshot_retention_days)
-    if payload.captured_at > now or expiry <= now:
-        service.fail(
-            "capture_time_invalid", "Capture must be within the approved retention window", 422
+    row, created = service.store_screenshot(db, payload)
+    if created:
+        service.audit_event(
+            db, actor, "screenshot.imported", row.id, department_id=row.department_id
         )
-    assignment = service.assignment_at(db, payload.device_id, payload.captured_at)
-    raw, width, height = service.clean_image(payload.image_base64.get_secret_value())
-    checksum = hashlib.sha256(raw).hexdigest()
-    old = db.scalar(
-        select(PrivateScreenshot).where(
-            PrivateScreenshot.device_id == payload.device_id,
-            PrivateScreenshot.event_id == payload.event_id,
-        )
-    )
-    if old:
-        if old.sha256 != checksum or utc_aware(old.captured_at) != payload.captured_at:
-            service.fail("event_conflict", "Screenshot event already has different content")
-        return {"data": service.screenshot_data(old)}
-    row = PrivateScreenshot(
-        event_id=payload.event_id,
-        device_id=payload.device_id,
-        assignment_id=assignment.id,
-        employee_id=assignment.employee_id,
-        department_id=assignment.department_id,
-        captured_at=payload.captured_at,
-        expires_at=expiry,
-        content_ciphertext=service.encrypt_image(raw),
-        sha256=checksum,
-        width=width,
-        height=height,
-        byte_size=len(raw),
-    )
-    db.add(row)
-    db.flush()
-    service.audit_event(db, actor, "screenshot.imported", row.id, department_id=row.department_id)
-    service.commit(db)
+        service.commit(db)
     return {"data": service.screenshot_data(row)}
 
 

@@ -2,6 +2,7 @@
 
 import base64
 import csv
+import hashlib
 import io
 import uuid
 import warnings
@@ -179,7 +180,7 @@ def page_data(db, statement, serializer, *, page, page_size, start, end, limit=N
             "data_status": "available" if total else "none",
             "applied_range": {"date_from": start, "date_to": end},
             "limitations": [
-                "Operator-supplied persisted records only; no agent collection",
+                "Persisted operator/device submissions; native collection is not qualified",
                 "Legacy records without reviewed provenance are excluded",
             ],
         }
@@ -319,7 +320,27 @@ def classify(db, kind, identity, department_id):
     return item.category_id, classification, source
 
 
-def import_observation(db, payload):
+def require_active_assignment(db, assignment):
+    from app.models.entities import Department, Employee
+
+    employee = db.get(Employee, assignment.employee_id)
+    department = db.get(Department, assignment.department_id)
+    if (
+        not employee
+        or employee.status != "active"
+        or not department
+        or department.status != "active"
+    ):
+        fail(
+            "assignment_inactive",
+            "Device collection requires an active employee and department",
+            403,
+        )
+
+
+def import_observation(db, payload, *, source="operator_import"):
+    if source not in {"operator_import", "device_agent"}:
+        fail("source_invalid", "Unsupported observation source", 422)
     now = datetime.now(UTC)
     expiry = payload.occurred_at + timedelta(days=get_settings().monitoring_retention_days)
     if (
@@ -333,6 +354,8 @@ def import_observation(db, payload):
             422,
         )
     assignment = assignment_at(db, payload.device_id, payload.occurred_at, payload.ended_at)
+    if source == "device_agent":
+        require_active_assignment(db, assignment)
     existing = db.scalar(
         select(Observation).where(
             Observation.device_id == payload.device_id, Observation.event_id == payload.event_id
@@ -345,6 +368,7 @@ def import_observation(db, payload):
         payload.state,
         payload.identity,
         bool(payload.serial_number),
+        source,
     )
     if existing:
         old = (
@@ -354,6 +378,7 @@ def import_observation(db, payload):
             existing.state,
             existing.identity,
             existing.serial_present,
+            existing.source,
         )
         if old != minimized:
             fail("event_conflict", "Event identity already has different content")
@@ -363,7 +388,7 @@ def import_observation(db, payload):
     )
     if payload.ended_at and seconds < 1:
         fail("interval_too_short", "Intervals must span at least one second", 422)
-    category, classification, source = (
+    category, classification, rule_source = (
         classify(db, payload.kind, payload.identity, assignment.department_id)
         if payload.kind in {"application", "domain"}
         else (None, "neutral", "system_default")
@@ -384,14 +409,15 @@ def import_observation(db, payload):
         serial_present=bool(payload.serial_number),
         category_id=category,
         classification=classification,
-        rule_source=source,
+        rule_source=rule_source,
+        source=source,
     )
     db.add(row)
     db.flush()
     return row, True
 
 
-def clean_image(value):
+def clean_image(value, *, expected_type=None):
     from PIL import Image, UnidentifiedImageError
 
     try:
@@ -403,6 +429,12 @@ def clean_image(value):
             with Image.open(io.BytesIO(raw)) as image:
                 if (
                     image.format not in {"PNG", "JPEG"}
+                    or (
+                        expected_type is not None
+                        and expected_type
+                        != {"PNG": "image/png", "JPEG": "image/jpeg"}.get(image.format)
+                    )
+                    or getattr(image, "n_frames", 1) != 1
                     or image.width > 4096
                     or image.height > 4096
                     or image.width * image.height > 4_194_304
@@ -440,6 +472,68 @@ def decrypt_image(raw):
         return base64.b64decode(reveal_secret(raw), validate=True)
     except (ValueError, RuntimeError):
         fail("media_unavailable", "Stored media is unavailable", 503)
+
+
+def store_screenshot(db, payload, *, expected_type=None, quota_bytes=None, device_submission=False):
+    """One decoder/encryption/idempotency path for operator and device ingress."""
+    from app.domains.monitoring.models import PrivateScreenshot
+
+    now = datetime.now(UTC)
+    expiry = payload.captured_at + timedelta(days=get_settings().screenshot_retention_days)
+    if payload.captured_at > now or expiry <= now:
+        fail("capture_time_invalid", "Capture must be within the approved retention window", 422)
+    assignment = assignment_at(db, payload.device_id, payload.captured_at)
+    if device_submission:
+        require_active_assignment(db, assignment)
+    raw, width, height = clean_image(
+        payload.image_base64.get_secret_value(), expected_type=expected_type
+    )
+    checksum = hashlib.sha256(raw).hexdigest()
+    old = db.scalar(
+        select(PrivateScreenshot).where(
+            PrivateScreenshot.device_id == payload.device_id,
+            PrivateScreenshot.event_id == payload.event_id,
+        )
+    )
+    if old:
+        if old.sha256 != checksum or utc_aware(old.captured_at) != payload.captured_at:
+            fail("event_conflict", "Screenshot event already has different content")
+        if old.deleted_at or old.content_ciphertext is None or utc_aware(old.expires_at) <= now:
+            fail("media_gone", "The screenshot is no longer available", 410)
+        return old, False
+    if quota_bytes is not None:
+        stored = db.scalar(
+            select(func.coalesce(func.sum(PrivateScreenshot.byte_size), 0)).where(
+                PrivateScreenshot.device_id == payload.device_id,
+                PrivateScreenshot.content_ciphertext.is_not(None),
+            )
+        )
+        if stored + len(raw) > quota_bytes:
+            fail("storage_quota", "Device screenshot storage limit reached", 429)
+        total = db.scalar(
+            select(func.coalesce(func.sum(PrivateScreenshot.byte_size), 0)).where(
+                PrivateScreenshot.content_ciphertext.is_not(None),
+            )
+        )
+        if total + len(raw) > 512 * 1024 * 1024:
+            fail("storage_quota", "Screenshot storage limit reached", 429)
+    row = PrivateScreenshot(
+        event_id=payload.event_id,
+        device_id=payload.device_id,
+        assignment_id=assignment.id,
+        employee_id=assignment.employee_id,
+        department_id=assignment.department_id,
+        captured_at=payload.captured_at,
+        expires_at=expiry,
+        content_ciphertext=encrypt_image(raw),
+        sha256=checksum,
+        width=width,
+        height=height,
+        byte_size=len(raw),
+    )
+    db.add(row)
+    db.flush()
+    return row, True
 
 
 def screenshot_data(row):

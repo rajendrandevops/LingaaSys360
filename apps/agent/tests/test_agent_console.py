@@ -203,7 +203,16 @@ def test_heartbeat_does_not_send_assignment_or_authoritative_status(tmp_path):
         transport=transport,
     )
     payload = transport.calls[0]["payload"]
-    forbidden = {"employee_id", "employee_code", "employee_email", "department", "department_id", "connection_status", "last_seen", "last_seen_at"}
+    forbidden = {
+        "employee_id",
+        "employee_code",
+        "employee_email",
+        "department",
+        "department_id",
+        "connection_status",
+        "last_seen",
+        "last_seen_at",
+    }
     assert forbidden.isdisjoint(payload)
 
 
@@ -238,7 +247,9 @@ def test_temporary_server_failure_triggers_bounded_retry_backoff(tmp_path):
         config=config,
         state=state,
         credential_store=credentials,
-        transport=FakeTransport(failures=[TransportError("Server unavailable; retrying")]),
+        transport=FakeTransport(
+            failures=[TransportError("Server unavailable; retrying")]
+        ),
         logger=messages.append,
         sleeper=sleeps.append,
         jitter=lambda: 0.5,
@@ -247,7 +258,8 @@ def test_temporary_server_failure_triggers_bounded_retry_backoff(tmp_path):
     assert loop.run_once() is False
     assert sleeps == [1.0]
     assert loop.backoff == 2.0
-    assert messages == ["Server unavailable; retrying"]
+    assert len(messages) == 1
+    assert messages[0].startswith("[AGENT_TRANSPORT_ERROR]")
 
 
 def test_retry_is_bounded_and_does_not_busy_loop(tmp_path):

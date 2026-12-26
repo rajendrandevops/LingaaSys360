@@ -85,9 +85,9 @@ class Observation(Base, IdentityMixin):
         CheckConstraint("ended_at IS NULL OR ended_at > occurred_at"),
         CheckConstraint("expires_at > occurred_at"),
         CheckConstraint("classification IN ('productive','neutral','unproductive')"),
-        CheckConstraint("source = 'operator_import'"),
+        CheckConstraint("source IN ('operator_import','device_agent')"),
         CheckConstraint(
-            "(kind = 'usb' AND duration_seconds = 0 AND state IS NOT NULL AND ended_at IS NULL AND state IN ('attached','detached') AND identity IS NULL) OR (kind = 'activity' AND duration_seconds > 0 AND state IS NOT NULL AND ended_at IS NOT NULL AND state IN ('ACTIVE','IDLE','BREAK','OFFLINE','UNKNOWN') AND identity IS NULL) OR (kind IN ('application','domain') AND duration_seconds > 0 AND ended_at IS NOT NULL AND identity IS NOT NULL AND state IS NULL)"
+            "(kind = 'usb' AND duration_seconds = 0 AND state IS NOT NULL AND ended_at IS NULL AND state IN ('attached','detached') AND identity IS NULL) OR (kind = 'activity' AND duration_seconds > 0 AND state IS NOT NULL AND ended_at IS NOT NULL AND state IN ('ACTIVE','IDLE','LOCKED','BREAK','OFFLINE','UNKNOWN') AND identity IS NULL) OR (kind IN ('application','domain') AND duration_seconds > 0 AND ended_at IS NOT NULL AND identity IS NOT NULL AND state IS NULL)"
         ),
     )
 
@@ -122,6 +122,37 @@ class PrivateScreenshot(Base, IdentityMixin):
     __table_args__ = (
         UniqueConstraint("device_id", "event_id"),
         CheckConstraint("byte_size > 0 AND byte_size <= 2097152"),
+    )
+
+
+class DeviceTelemetryReceipt(Base, IdentityMixin):
+    """Delivery binding only; media and observations stay in their existing tables."""
+
+    __tablename__ = "monitoring_device_receipts"
+    device_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("devices.id"), index=True)
+    event_id: Mapped[uuid.UUID] = mapped_column(Uuid)
+    kind: Mapped[str] = mapped_column(String(20))
+    session_ref: Mapped[uuid.UUID] = mapped_column(Uuid)
+    policy_epoch: Mapped[int] = mapped_column(Integer)
+    payload_digest: Mapped[str] = mapped_column(String(64))
+    observation_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("monitoring_observations.id", ondelete="CASCADE"), unique=True
+    )
+    screenshot_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("monitoring_private_screenshots.id", ondelete="CASCADE"), unique=True
+    )
+    received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+    __table_args__ = (
+        UniqueConstraint("device_id", "kind", "event_id", name="uq_device_telemetry_event"),
+        CheckConstraint(
+            "policy_epoch > 0 AND length(payload_digest) = 64", name="ck_telemetry_binding"
+        ),
+        CheckConstraint("expires_at > received_at", name="ck_telemetry_expiry"),
+        CheckConstraint(
+            "(kind='activity' AND observation_id IS NOT NULL AND screenshot_id IS NULL) OR (kind='screenshot' AND screenshot_id IS NOT NULL AND observation_id IS NULL)",
+            name="ck_telemetry_target",
+        ),
     )
 
 

@@ -8,7 +8,9 @@ import {
 } from '../lib/api/client';
 import { formatIstTimestamp } from '../lib/date-time';
 import { useToast } from './Toast';
+import { prioritizeReportColumns } from '../lib/report-columns';
 import './operations.css';
+import './reports-layout.css';
 
 type Section = 'roles' | 'audit' | 'alerts' | 'reports';
 const labels: Record<Section, string> = {
@@ -238,7 +240,7 @@ export default function GovernancePage({
           ]
         : section === 'alerts'
           ? ['occurred_at', 'rule_name', 'event_summary', 'severity', 'status']
-          : (data?.columns ?? []);
+          : prioritizeReportColumns(data?.columns ?? [], kind);
   const change = (setter: (value: string) => void, value: string) => {
     setter(value);
     setPage(1);
@@ -267,6 +269,11 @@ export default function GovernancePage({
             <button
               className="ops-primary"
               disabled={busy || !permissions.length || Boolean(permissionError)}
+              aria-describedby={
+                !permissions.length && !permissionError
+                  ? 'role-catalog-status'
+                  : undefined
+              }
               onClick={() => {
                 setError('');
                 setDraft({ name: '', description: '', permission_keys: [] });
@@ -290,6 +297,14 @@ export default function GovernancePage({
           {isRoot && <a href="#/user-management">Assign roles through Users</a>}
         </p>
       )}
+      {section === 'roles' &&
+        isRoot &&
+        !permissions.length &&
+        !permissionError && (
+          <p id="role-catalog-status" role="status" className="ops-hint">
+            Role creation is unavailable until the permission catalog is loaded.
+          </p>
+        )}
       {section === 'audit' && (
         <p>
           Read-only audit history. Legacy/global security events remain Super
@@ -305,22 +320,24 @@ export default function GovernancePage({
             evaluation and notification dispatch are unavailable.
           </p>
           {currentUser.is_super_admin && can('alerts:edit') && (
-            <button
-              disabled={busy}
-              onClick={() => {
-                if (
-                  window.confirm(
-                    'Evaluate active device-status policies against current server heartbeat records? This may create real alerts.',
+            <div className="ops-actions">
+              <button
+                disabled={busy}
+                onClick={() => {
+                  if (
+                    window.confirm(
+                      'Evaluate active device-status policies against current server heartbeat records? This may create real alerts.',
+                    )
                   )
-                )
-                  void mutate(
-                    () => api.evaluateAlerts(),
-                    'Server heartbeat policy evaluation completed.',
-                  );
-              }}
-            >
-              Evaluate heartbeat policies
-            </button>
+                    void mutate(
+                      () => api.evaluateAlerts(),
+                      'Server heartbeat policy evaluation completed.',
+                    );
+                }}
+              >
+                Evaluate heartbeat policies
+              </button>
+            </div>
           )}
         </div>
       )}
@@ -486,187 +503,197 @@ export default function GovernancePage({
                 </p>
               )}
               {data.items.length ? (
-                <div
-                  className={`ops-table governance-table${section === 'reports' ? ' reports-table' : ''}`}
-                  role="region"
-                  aria-label={
-                    section === 'reports'
-                      ? 'Report results, scroll horizontally for more columns'
-                      : `${labels[section]} table`
-                  }
-                  tabIndex={0}
-                >
-                  <table>
-                    <thead>
-                      <tr>
-                        {columns.map((column) => (
-                          <th key={column} scope="col">
-                            {columnLabel(column)}
-                          </th>
-                        ))}
-                        {section !== 'reports' && <th>Details / Actions</th>}
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {data.items.map((item) => (
-                        <tr key={String(item.id)}>
+                <>
+                  {section === 'reports' && (
+                    <p className="report-table-guidance">
+                      All {columns.length} report columns are included. Wide
+                      tables scroll horizontally; the identifying column stays
+                      visible. Focus the table to scroll with the arrow keys.
+                    </p>
+                  )}
+                  <div
+                    className={`ops-table governance-table${section === 'reports' ? ` reports-table${columns.length <= 5 ? ' reports-table--short' : ''}` : ''}`}
+                    role="region"
+                    aria-label={
+                      section === 'reports'
+                        ? 'Report results, scroll horizontally for more columns'
+                        : `${labels[section]} table`
+                    }
+                    tabIndex={0}
+                  >
+                    <table>
+                      <thead>
+                        <tr>
                           {columns.map((column) => (
-                            <td key={column}>
-                              {column.endsWith('_at') && item[column]
-                                ? formatIstTimestamp(String(item[column]))
-                                : display(item[column])}
-                            </td>
+                            <th key={column} scope="col">
+                              {columnLabel(column)}
+                            </th>
                           ))}
-                          {section !== 'reports' && (
-                            <td>
-                              {section === 'audit' && (
-                                <details>
-                                  <summary>Event details</summary>
-                                  <pre>
-                                    {JSON.stringify(item.metadata, null, 2)}
-                                  </pre>
-                                  <small>{display(item.source_ip)}</small>
-                                </details>
-                              )}
-                              {section === 'roles' && (
-                                <div className="ops-actions">
-                                  {item.built_in ? (
-                                    <span>Protected built-in role</span>
-                                  ) : (
-                                    <>
-                                      {isRoot && (
-                                        <button
-                                          disabled={busy}
-                                          onClick={() => {
-                                            setError('');
-                                            setDraft({
-                                              id: String(item.id),
-                                              name: String(item.name),
-                                              description: String(
-                                                item.description,
-                                              ),
-                                              permission_keys:
-                                                item.permission_keys as string[],
-                                            });
-                                          }}
-                                        >
-                                          Edit Role
-                                        </button>
-                                      )}
-                                      {isRoot && (
-                                        <button
-                                          disabled={
-                                            busy || Number(item.user_count) > 0
-                                          }
-                                          title={
-                                            Number(item.user_count) > 0
-                                              ? 'Reassign associated accounts first'
-                                              : 'Delete an unused custom role'
-                                          }
-                                          onClick={() => {
-                                            if (
-                                              window.confirm(
-                                                `Delete unused role ${String(item.name)}?`,
-                                              )
-                                            )
-                                              void mutate(
-                                                () =>
-                                                  api.deleteRole(
-                                                    String(item.id),
-                                                  ),
-                                                'Unused role deleted.',
-                                              );
-                                          }}
-                                        >
-                                          Delete Role
-                                        </button>
-                                      )}
-                                    </>
-                                  )}
+                          {section !== 'reports' && <th>Details / Actions</th>}
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {data.items.map((item) => (
+                          <tr key={String(item.id)}>
+                            {columns.map((column) => (
+                              <td key={column}>
+                                {column.endsWith('_at') && item[column]
+                                  ? formatIstTimestamp(String(item[column]))
+                                  : display(item[column])}
+                              </td>
+                            ))}
+                            {section !== 'reports' && (
+                              <td>
+                                {section === 'audit' && (
                                   <details>
-                                    <summary>Permissions</summary>
-                                    {(item.permission_keys as string[]).join(
-                                      ', ',
-                                    ) || 'No permissions'}
+                                    <summary>Event details</summary>
+                                    <pre>
+                                      {JSON.stringify(item.metadata, null, 2)}
+                                    </pre>
+                                    <small>{display(item.source_ip)}</small>
                                   </details>
-                                </div>
-                              )}
-                              {section === 'alerts' && (
-                                <div className="ops-actions">
-                                  {can('alerts:edit') &&
-                                    item.status !== 'resolved' && (
+                                )}
+                                {section === 'roles' && (
+                                  <div className="ops-actions">
+                                    {item.built_in ? (
+                                      <span>Protected built-in role</span>
+                                    ) : (
                                       <>
-                                        {item.status === 'open' && (
+                                        {isRoot && (
                                           <button
                                             disabled={busy}
-                                            onClick={() =>
-                                              void mutate(
-                                                () =>
-                                                  api.transitionAlert(
-                                                    String(item.id),
-                                                    'acknowledged',
-                                                  ),
-                                                'Alert acknowledged.',
-                                              )
-                                            }
+                                            onClick={() => {
+                                              setError('');
+                                              setDraft({
+                                                id: String(item.id),
+                                                name: String(item.name),
+                                                description: String(
+                                                  item.description,
+                                                ),
+                                                permission_keys:
+                                                  item.permission_keys as string[],
+                                              });
+                                            }}
                                           >
-                                            Acknowledge
+                                            Edit Role
                                           </button>
                                         )}
-                                        <button
-                                          disabled={busy}
-                                          onClick={() => {
-                                            if (
-                                              window.confirm(
-                                                'Resolve this alert and preserve its event history?',
+                                        {isRoot && (
+                                          <button
+                                            disabled={
+                                              busy ||
+                                              Number(item.user_count) > 0
+                                            }
+                                            title={
+                                              Number(item.user_count) > 0
+                                                ? 'Reassign associated accounts first'
+                                                : 'Delete an unused custom role'
+                                            }
+                                            onClick={() => {
+                                              if (
+                                                window.confirm(
+                                                  `Delete unused role ${String(item.name)}?`,
+                                                )
                                               )
-                                            )
-                                              void mutate(
-                                                () =>
-                                                  api.transitionAlert(
-                                                    String(item.id),
-                                                    'resolved',
-                                                  ),
-                                                'Alert resolved.',
-                                              );
-                                          }}
-                                        >
-                                          Resolve
-                                        </button>
+                                                void mutate(
+                                                  () =>
+                                                    api.deleteRole(
+                                                      String(item.id),
+                                                    ),
+                                                  'Unused role deleted.',
+                                                );
+                                            }}
+                                          >
+                                            Delete Role
+                                          </button>
+                                        )}
                                       </>
                                     )}
-                                  <button
-                                    disabled={busy}
-                                    onClick={() => {
-                                      void api
-                                        .alertHistory(String(item.id))
-                                        .then((events) =>
-                                          setHistory(
-                                            events
-                                              .map(
-                                                (entry) =>
-                                                  `${formatIstTimestamp(entry.occurred_at)}: ${entry.event_type}`,
+                                    <details>
+                                      <summary>Permissions</summary>
+                                      {(item.permission_keys as string[]).join(
+                                        ', ',
+                                      ) || 'No permissions'}
+                                    </details>
+                                  </div>
+                                )}
+                                {section === 'alerts' && (
+                                  <div className="ops-actions">
+                                    {can('alerts:edit') &&
+                                      item.status !== 'resolved' && (
+                                        <>
+                                          {item.status === 'open' && (
+                                            <button
+                                              disabled={busy}
+                                              onClick={() =>
+                                                void mutate(
+                                                  () =>
+                                                    api.transitionAlert(
+                                                      String(item.id),
+                                                      'acknowledged',
+                                                    ),
+                                                  'Alert acknowledged.',
+                                                )
+                                              }
+                                            >
+                                              Acknowledge
+                                            </button>
+                                          )}
+                                          <button
+                                            disabled={busy}
+                                            onClick={() => {
+                                              if (
+                                                window.confirm(
+                                                  'Resolve this alert and preserve its event history?',
+                                                )
                                               )
-                                              .join('\n') ||
-                                              'No lifecycle events recorded.',
-                                          ),
-                                        )
-                                        .catch((reason) =>
-                                          setError(apiErrorMessage(reason)),
-                                        );
-                                    }}
-                                  >
-                                    View History
-                                  </button>
-                                </div>
-                              )}
-                            </td>
-                          )}
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
+                                                void mutate(
+                                                  () =>
+                                                    api.transitionAlert(
+                                                      String(item.id),
+                                                      'resolved',
+                                                    ),
+                                                  'Alert resolved.',
+                                                );
+                                            }}
+                                          >
+                                            Resolve
+                                          </button>
+                                        </>
+                                      )}
+                                    <button
+                                      disabled={busy}
+                                      onClick={() => {
+                                        void api
+                                          .alertHistory(String(item.id))
+                                          .then((events) =>
+                                            setHistory(
+                                              events
+                                                .map(
+                                                  (entry) =>
+                                                    `${formatIstTimestamp(entry.occurred_at)}: ${entry.event_type}`,
+                                                )
+                                                .join('\n') ||
+                                                'No lifecycle events recorded.',
+                                            ),
+                                          )
+                                          .catch((reason) =>
+                                            setError(apiErrorMessage(reason)),
+                                          );
+                                      }}
+                                    >
+                                      View History
+                                    </button>
+                                  </div>
+                                )}
+                              </td>
+                            )}
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </>
               ) : (
                 <p>
                   No {labels[section].toLowerCase()} records match these

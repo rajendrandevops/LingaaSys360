@@ -15,13 +15,12 @@
               Name="LingaaSys360Agent"
               DisplayName="LingaaSys360 Agent"
               Description="LingaaSys360 endpoint management agent."
-              Start="auto"
+              Start="demand"
               Account="NT AUTHORITY\LocalService"
               ErrorControl="normal" />
             <ServiceControl
               Id="LingaaSys360AgentServiceControl"
               Name="LingaaSys360Agent"
-              Start="install"
               Stop="both"
               Remove="uninstall"
               Wait="yes" />
@@ -34,14 +33,14 @@
       <Directory Id="PROGRAMDATA_VENDOR" Name="LingaaSys360">
         <Directory Id="PROGRAMDATA_AGENT" Name="Agent">
           <Directory Id="PROGRAMDATA_AGENT_STATE" Name="state">
-            <Component Id="AgentStateDirectory" Guid="*" Permanent="yes">
+            <Component Id="AgentStateDirectory" Guid="D064D98A-ADB9-5BA3-9B93-03A26520078F" KeyPath="yes" Permanent="yes">
               <CreateFolder>
                 <PermissionEx Id="AgentStateAcl" Sddl="D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;LS)" />
               </CreateFolder>
             </Component>
           </Directory>
           <Directory Id="PROGRAMDATA_AGENT_LOGS" Name="logs">
-            <Component Id="AgentLogDirectory" Guid="*" Permanent="yes">
+            <Component Id="AgentLogDirectory" Guid="E7EF9AE7-760C-55C9-A4F4-46AD288574A4" KeyPath="yes" Permanent="yes">
               <CreateFolder>
                 <PermissionEx Id="AgentLogAcl" Sddl="D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1301bf;;;LS)" />
               </CreateFolder>

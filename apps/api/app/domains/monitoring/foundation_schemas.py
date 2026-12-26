@@ -215,7 +215,7 @@ class ObservationRead(BaseModel):
     rule_source: str
     classification_version: str
     serial_display: Literal["[redacted]"] | None
-    source: Literal["operator_import"]
+    source: Literal["operator_import", "device_agent"]
     expires_at: AwareDatetime
 
 

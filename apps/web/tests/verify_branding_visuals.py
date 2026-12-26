@@ -77,12 +77,12 @@ def main():
             images = page.locator(".brand-logo:visible > img")
             assert images.count() >= 1
             for img in images.all():
-                expect(img).to_have_attribute("src", "/brand/lingaasys360-logo.png")
+                expect(img).to_have_attribute("src", "/brand/lingaasys-infinity.png")
                 expect(img).to_have_attribute(
-                    "alt", "LingaaSys360 — CREATING SYSTEMS FOR HUMANITY"
+                    "alt", "LingaaSys∞ — CREATING SYSTEMS FOR HUMANITY"
                 )
-                expect(img).to_have_js_property("naturalWidth", 2048)
-                assert img.evaluate("el => el.complete && el.naturalHeight === 682")
+                expect(img).to_have_js_property("naturalWidth", 2172)
+                assert img.evaluate("el => el.complete && el.naturalHeight === 724")
             assert page.evaluate(
                 "document.documentElement.scrollWidth <= innerWidth + 1"
             ), name
@@ -93,7 +93,9 @@ def main():
             page.set_viewport_size({"width": width, "height": 900})
             fixture.signed_in = False
             page.goto(BASE + "/#/login")
-            expect(page.get_by_role("heading", name="Sign in to your account")).to_be_visible()
+            expect(
+                page.get_by_role("heading", name="Sign in to your account")
+            ).to_be_visible()
             assert page.locator(".auth-story .brand-logo").count() == 0
             assert page.locator(".auth-card .brand-logo").count() == 1
             assert (
@@ -106,7 +108,7 @@ def main():
                 page.locator(".auth-card .brand-logo").evaluate(
                     "el => getComputedStyle(el).mixBlendMode"
                 )
-                == "multiply"
+                == "normal"
             )
             capture(f"login-{width}")
             # Only synthetic values reach the intercepted fixture endpoint.

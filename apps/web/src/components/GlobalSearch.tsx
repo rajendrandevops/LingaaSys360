@@ -137,9 +137,46 @@ export default function GlobalSearch({
           setOpen(false);
       }}
       onKeyDown={(event) => {
+        if (
+          event.nativeEvent.isComposing ||
+          event.altKey ||
+          event.ctrlKey ||
+          event.metaKey
+        )
+          return;
+        const input = event.currentTarget.querySelector('input');
         if (event.key === 'Escape') {
+          event.preventDefault();
+          event.stopPropagation();
+          input?.focus();
           setOpen(false);
-          (event.target as HTMLElement).blur();
+          return;
+        }
+        if (!open || needle.length < 2) return;
+        const links = Array.from(
+          event.currentTarget.querySelectorAll<HTMLAnchorElement>(
+            '.global-search__results a[href]',
+          ),
+        );
+        if (!links.length) return;
+        if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+          event.preventDefault();
+          const current = links.indexOf(
+            document.activeElement as HTMLAnchorElement,
+          );
+          const next =
+            current < 0
+              ? event.key === 'ArrowDown'
+                ? 0
+                : links.length - 1
+              : (current +
+                  (event.key === 'ArrowDown' ? 1 : -1) +
+                  links.length) %
+                links.length;
+          links[next].focus();
+        } else if (event.key === 'Enter' && event.target === input) {
+          event.preventDefault();
+          links[0].click();
         }
       }}
     >
@@ -173,12 +210,13 @@ export default function GlobalSearch({
         <div
           className="global-search__results"
           id={compact ? 'top-search-results' : 'dashboard-search-results'}
-          role="status"
+          role="region"
+          aria-label="Search results"
         >
           {!hasAccessToken() ? (
             <p>Sign in to search persisted employee and device records.</p>
           ) : state === 'loading' ? (
-            <p>Searching persisted records…</p>
+            <p role="status">Searching persisted records…</p>
           ) : state === 'error' ? (
             <p>{message}</p>
           ) : results.length ? (
@@ -186,7 +224,11 @@ export default function GlobalSearch({
               <a
                 key={`${result.kind}-${result.id}`}
                 href={result.href}
-                onClick={() => {
+                onClick={(event) => {
+                  event.currentTarget
+                    .closest('.global-search')
+                    ?.querySelector('input')
+                    ?.focus();
                   setOpen(false);
                   setQuery('');
                 }}
@@ -198,9 +240,24 @@ export default function GlobalSearch({
               </a>
             ))
           ) : (
-            <p>No matching authorized records found.</p>
+            <p role="status">No matching authorized records found.</p>
           )}
           {message && state !== 'error' && <p>{message}</p>}
+          <div className="ops-actions">
+            <button
+              type="button"
+              onClick={(event) => {
+                event.currentTarget
+                  .closest('.global-search')
+                  ?.querySelector('input')
+                  ?.focus();
+                setOpen(false);
+                setQuery('');
+              }}
+            >
+              Clear search
+            </button>
+          </div>
           {isLoopbackSearch(needle) && (
             <p>
               Loopback addresses identify the local host, not a unique endpoint.

@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- NON-SHIPPING integration fragment. Excluded from the LAB builder.
+     QualifiedLifecycleCaDll must be a reviewed, signed native export DLL.
+     Native DLL source exists; compiled provider/deployment remains unqualified. No UI condition
+     or property grants authorization. Legacy cached packages are not secured. -->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Fragment>
+    <Binary Id="QualifiedLifecycleCa" SourceFile="$(var.QualifiedLifecycleCaDll)" />
+    <Property Id="ManagedLifecycleBegin" Hidden="yes" />
+    <Property Id="ManagedLifecycleRecovery" Hidden="yes" />
+    <Property Id="ManagedLifecycleOutcome" Hidden="yes" />
+    <!-- Prepare resolves actual component action states; no bearer secret in
+         CustomActionData. Deferred Begin must authenticate broker/server and
+         atomically claim BEFORE any scripted service/file/component mutation. -->
+    <CustomAction Id="ManagedLifecyclePrepare" BinaryRef="QualifiedLifecycleCa" DllEntry="PrepareManagedLifecycle" Execute="immediate" Return="check" />
+    <CustomAction Id="ManagedLifecycleRecovery" BinaryRef="QualifiedLifecycleCa" DllEntry="RecordManagedRecovery" Execute="rollback" Impersonate="no" Return="check" HideTarget="yes" />
+    <CustomAction Id="ManagedLifecycleBegin" BinaryRef="QualifiedLifecycleCa" DllEntry="BeginManagedLifecycle" Execute="deferred" Impersonate="no" Return="check" HideTarget="yes" />
+    <CustomAction Id="ManagedLifecycleOutcome" BinaryRef="QualifiedLifecycleCa" DllEntry="RecordManagedOutcome" Execute="commit" Impersonate="no" Return="check" HideTarget="yes" />
+    <InstallExecuteSequence>
+      <Custom Action="ManagedLifecyclePrepare" Before="InstallInitialize" Condition="1" />
+      <Custom Action="ManagedLifecycleRecovery" After="InstallInitialize" Condition="1" />
+      <Custom Action="ManagedLifecycleBegin" After="ManagedLifecycleRecovery" Condition="1" />
+      <Custom Action="ManagedLifecycleOutcome" Before="InstallFinalize" Condition="1" />
+    </InstallExecuteSequence>
+  </Fragment>
+</Wix>

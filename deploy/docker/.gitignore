@@ -1,0 +1,8 @@
+/secrets/
+/backups/
+/.env
+/release.env
+/resolved-compose.*
+!/provision.sql
+!/grants.sql
+!/.env.staging-ip.example

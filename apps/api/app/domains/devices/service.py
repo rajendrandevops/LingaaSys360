@@ -44,9 +44,7 @@ def create_enrollment(
 def create_employee_enrollment(
     db: Session, user: User, *, employee_id
 ) -> tuple[AgentEnrollment, str]:
-    employee = db.scalar(
-        select(Employee).where(Employee.id == employee_id).with_for_update()
-    )
+    employee = db.scalar(select(Employee).where(Employee.id == employee_id).with_for_update())
     if (
         not employee
         or employee.status != "active"
@@ -57,25 +55,35 @@ def create_employee_enrollment(
             status.HTTP_409_CONFLICT,
             {"code": "employee_unavailable", "message": "This employee cannot enroll endpoints"},
         )
-    assigned_count = db.scalar(
-        select(func.count()).select_from(DeviceAssignment).where(
-            DeviceAssignment.employee_id == employee.id,
-            DeviceAssignment.unassigned_at.is_(None),
+    assigned_count = (
+        db.scalar(
+            select(func.count())
+            .select_from(DeviceAssignment)
+            .where(
+                DeviceAssignment.employee_id == employee.id,
+                DeviceAssignment.unassigned_at.is_(None),
+            )
         )
-    ) or 0
+        or 0
+    )
     remaining = EMPLOYEE_AGENT_DEVICE_LIMIT - assigned_count
     if remaining <= 0:
         raise HTTPException(
             status.HTTP_409_CONFLICT,
-            {"code": "employee_device_limit", "message": "This employee has reached the endpoint limit"},
+            {
+                "code": "employee_device_limit",
+                "message": "This employee has reached the endpoint limit",
+            },
         )
     now = datetime.now(UTC)
     active = db.scalars(
-        select(AgentEnrollment).where(
+        select(AgentEnrollment)
+        .where(
             AgentEnrollment.employee_id == employee.id,
             AgentEnrollment.revoked_at.is_(None),
             AgentEnrollment.consumed_at.is_(None),
-        ).with_for_update()
+        )
+        .with_for_update()
     ).all()
     for previous in active:
         previous.revoked_at = now
@@ -120,15 +128,20 @@ def create_uninstall_authorization(
     if not device.agent_credential_hash:
         raise HTTPException(
             status.HTTP_409_CONFLICT,
-            {"code": "agent_credential_unavailable", "message": "This endpoint has no active Agent credential"},
+            {
+                "code": "agent_credential_unavailable",
+                "message": "This endpoint has no active Agent credential",
+            },
         )
     now = datetime.now(UTC)
     pending = db.scalars(
-        select(AgentUninstallAuthorization).where(
+        select(AgentUninstallAuthorization)
+        .where(
             AgentUninstallAuthorization.device_id == device.id,
             AgentUninstallAuthorization.revoked_at.is_(None),
             AgentUninstallAuthorization.used_at.is_(None),
-        ).with_for_update()
+        )
+        .with_for_update()
     ).all()
     for old in pending:
         old.revoked_at = now
@@ -164,6 +177,23 @@ def consume_uninstall_authorization(
         or not device.agent_credential_hash
         or grant.credential_hash != device.agent_credential_hash
     ):
+        return False
+    # Legacy grants cannot prove session/policy generation. At least retire them
+    # when their recorded issuer has lost current authority. Do not grant MSI
+    # readiness from this narrower check; the durable v2 contract is still absent.
+    issuer = db.scalar(
+        select(User)
+        .where(User.id == grant.created_by_user_id)
+        .execution_options(populate_existing=True)
+    )
+    if (
+        not issuer
+        or not issuer.is_active
+        or not issuer.is_super_admin
+        or issuer.deleted_at is not None
+        or issuer.password_change_required
+    ):
+        grant.revoked_at = now
         return False
     grant.used_at = now
     return True
@@ -224,18 +254,29 @@ def consume_enrollment(
         ):
             raise HTTPException(
                 status.HTTP_409_CONFLICT,
-                {"code": "employee_unavailable", "message": "Enrollment employee scope is no longer valid"},
+                {
+                    "code": "employee_unavailable",
+                    "message": "Enrollment employee scope is no longer valid",
+                },
             )
-        assigned_count = db.scalar(
-            select(func.count()).select_from(DeviceAssignment).where(
-                DeviceAssignment.employee_id == employee.id,
-                DeviceAssignment.unassigned_at.is_(None),
+        assigned_count = (
+            db.scalar(
+                select(func.count())
+                .select_from(DeviceAssignment)
+                .where(
+                    DeviceAssignment.employee_id == employee.id,
+                    DeviceAssignment.unassigned_at.is_(None),
+                )
             )
-        ) or 0
+            or 0
+        )
         if assigned_count >= EMPLOYEE_AGENT_DEVICE_LIMIT:
             raise HTTPException(
                 status.HTTP_409_CONFLICT,
-                {"code": "employee_device_limit", "message": "This employee has reached the endpoint limit"},
+                {
+                    "code": "employee_device_limit",
+                    "message": "This employee has reached the endpoint limit",
+                },
             )
     raw_credential = secrets.token_urlsafe(64)
     if existing:
@@ -279,6 +320,13 @@ def consume_enrollment(
     return device, raw_credential
 
 
+def credential_from_authorization(value: str) -> str | None:
+    parts = value.split(" ", 1)
+    if len(parts) != 2 or parts[0].lower() != AGENT_AUTH_SCHEME:
+        return None
+    return parts[1].strip() or None
+
+
 def authenticate_agent_credential(db: Session, credential: str | None) -> Device:
     if not credential:
         raise HTTPException(
@@ -287,7 +335,9 @@ def authenticate_agent_credential(db: Session, credential: str | None) -> Device
         )
     # Serialize per-device receipts (and credential revocation) in PostgreSQL.
     device = db.scalar(
-        select(Device).where(Device.agent_credential_hash == hash_token(credential)).with_for_update()
+        select(Device)
+        .where(Device.agent_credential_hash == hash_token(credential))
+        .with_for_update()
     )
     if not device:
         raise HTTPException(

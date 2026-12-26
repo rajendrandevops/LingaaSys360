@@ -1,0 +1,177 @@
+name: ${COMPOSE_PROJECT_NAME:-lingaasys360-staging}
+x-logging: &logging
+  driver: local
+  options: { max-size: '10m', max-file: '5' }
+x-api-environment: &api-environment
+  LINGAASYS_ENVIRONMENT: production
+  LINGAASYS_ALLOWED_ORIGINS: '["${APP_ORIGIN:?Set APP_ORIGIN}"]'
+  LINGAASYS_WEBAUTHN_ENABLED: ${WEBAUTHN_ENABLED:-false}
+  LINGAASYS_WEBAUTHN_RP_ID: ${WEBAUTHN_RP_ID:?Set WEBAUTHN_RP_ID}
+  LINGAASYS_WEBAUTHN_ORIGIN: ${APP_ORIGIN:?Set APP_ORIGIN}
+  LINGAASYS_WINDOWS_LOCAL_TEST_PASSWORD_POLICY: 'false'
+  LINGAASYS_WINDOWS_LOCAL_ABSOLUTE_SESSIONS: 'false'
+  LINGAASYS_MONITORING_FOUNDATION_ENABLED: 'false'
+  LINGAASYS_MONITORING_IMPORT_ENABLED: 'false'
+  LINGAASYS_AGENT_ARTIFACT_STORAGE_ROOT: /srv/agent-artifacts
+  LINGAASYS_AGENT_ARTIFACT_MANIFEST_PATH: /srv/agent-artifacts/manifest.json
+  DEPLOY_DB_NAME: ${POSTGRES_DB:-lingaasys360}
+  DEPLOY_APP_ORIGIN: ${APP_ORIGIN:?Set APP_ORIGIN}
+  DEPLOY_APPROVED_REVISION: ${APPROVED_SCHEMA_REVISION:-e6b4a92f7c31}
+services:
+  db:
+    image: ${POSTGRES_IMAGE:?Load base-images.env}
+    platform: linux/amd64
+    restart: unless-stopped
+    command: [postgres, -c, password_encryption=scram-sha-256]
+    environment:
+      POSTGRES_USER: ls360_bootstrap
+      POSTGRES_DB: ${POSTGRES_DB:-lingaasys360}
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_admin_password
+      POSTGRES_HOST_AUTH_METHOD: scram-sha-256
+      POSTGRES_INITDB_ARGS: --auth-host=scram-sha-256
+      PGDATA: /var/lib/postgresql/18/docker
+    secrets: [postgres_admin_password]
+    volumes: [postgres_data:/var/lib/postgresql]
+    networks: [data]
+    shm_size: 256mb
+    healthcheck:
+      test: [CMD-SHELL, 'pg_isready -U ls360_bootstrap -d "$${POSTGRES_DB}"']
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 30s
+    stop_grace_period: 90s
+    logging: *logging
+  backend:
+    image: ${API_IMAGE:?Set a prebuilt versioned API_IMAGE}
+    platform: linux/amd64
+    user: '10001:10001'
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+    init: true
+    command: [serve]
+    environment:
+      <<: *api-environment
+      DEPLOY_DB_USER: ls360_runtime
+      DEPLOY_DB_PASSWORD_FILE: /run/secrets/db_runtime_password
+      DEPLOY_FORWARDED_PROXY_IP: ${PROXY_API_IP:-172.29.236.2}
+      LINGAASYS_SMTP_HOST: ${SMTP_HOST:-}
+      LINGAASYS_SMTP_PORT: ${SMTP_PORT:-587}
+      LINGAASYS_SMTP_USERNAME: ${SMTP_USERNAME:-}
+      LINGAASYS_SMTP_FROM_EMAIL: ${SMTP_FROM_EMAIL:-}
+      LINGAASYS_SMTP_FROM_NAME: ${SMTP_FROM_NAME:-LingaaSys360}
+      LINGAASYS_SMTP_SECURITY_MODE: ${SMTP_SECURITY_MODE:-starttls}
+      LINGAASYS_SMTP_TLS_MODE: system
+      SSL_CERT_FILE: /run/secrets/smtp_ca_bundle
+    secrets:
+      [db_runtime_password, app_encryption_key, smtp_password, smtp_ca_bundle]
+    volumes:
+      - type: bind
+        source: ${AGENT_ARTIFACTS_DIR:?Set protected AGENT_ARTIFACTS_DIR}
+        target: /srv/agent-artifacts
+        read_only: true
+        bind: { create_host_path: false }
+    tmpfs: ['/tmp:rw,noexec,nosuid,size=64m,mode=1777']
+    networks:
+      api: { ipv4_address: '${BACKEND_API_IP:-172.29.236.3}' }
+      data: {}
+      smtp_egress: {}
+    depends_on: { db: { condition: service_healthy } }
+    healthcheck:
+      test:
+        [
+          CMD,
+          python,
+          -I,
+          -B,
+          -c,
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health',timeout=3).close()",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 4
+    stop_grace_period: 45s
+    logging: *logging
+  frontend:
+    image: ${FRONTEND_IMAGE:?Set a prebuilt versioned FRONTEND_IMAGE}
+    platform: linux/amd64
+    user: '10001:10001'
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+    tmpfs: ['/tmp:rw,noexec,nosuid,size=32m,mode=1777']
+    networks: [web]
+    healthcheck:
+      test: [CMD, wget, -q, -O, /dev/null, http://127.0.0.1:8080/healthz]
+      interval: 15s
+      timeout: 3s
+      retries: 4
+    logging: *logging
+  proxy:
+    image: ${PROXY_IMAGE:?Set a prebuilt versioned PROXY_IMAGE}
+    platform: linux/amd64
+    user: '10001:10001'
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+    environment: { APP_HOST: '${APP_HOST:?Set APP_HOST}' }
+    secrets: [tls_certificate, tls_private_key]
+    ports:
+      - '${HTTPS_BIND_IP:-0.0.0.0}:443:8443'
+      - '${HTTPS_BIND_IP:-0.0.0.0}:80:8080'
+    tmpfs: ['/tmp:rw,noexec,nosuid,size=32m,mode=1777']
+    networks:
+      edge: {}
+      web: {}
+      api: { ipv4_address: '${PROXY_API_IP:-172.29.236.2}' }
+    depends_on:
+      backend: { condition: service_healthy }
+      frontend: { condition: service_healthy }
+    healthcheck:
+      test: [CMD, wget, -q, -O, /dev/null, http://127.0.0.1:8081/healthz]
+      interval: 15s
+      timeout: 3s
+      retries: 4
+    logging: *logging
+  maintenance:
+    profiles: [maintenance]
+    image: ${API_IMAGE:?Set API_IMAGE}
+    platform: linux/amd64
+    user: '10001:10001'
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: 'no'
+    command: [help]
+    environment:
+      <<: *api-environment
+      DEPLOY_DB_USER: ls360_migrator
+      DEPLOY_DB_PASSWORD_FILE: /run/secrets/db_migrator_password
+    secrets: [db_migrator_password, app_encryption_key]
+    tmpfs: ['/tmp:rw,noexec,nosuid,size=64m,mode=1777']
+    networks: [data]
+    logging: *logging
+volumes:
+  postgres_data: {}
+networks:
+  edge: {}
+  smtp_egress: {}
+  web: { internal: true }
+  data: { internal: true }
+  api:
+    internal: true
+    ipam: { config: [{ subnet: '${API_NETWORK_CIDR:-172.29.236.0/24}' }] }
+secrets:
+  postgres_admin_password:
+    { file: '${SECRETS_DIR:?Set SECRETS_DIR}/postgres_admin_password' }
+  db_runtime_password: { file: '${SECRETS_DIR}/db_runtime_password' }
+  db_migrator_password: { file: '${SECRETS_DIR}/db_migrator_password' }
+  app_encryption_key: { file: '${SECRETS_DIR}/app_encryption_key' }
+  smtp_password: { file: '${SECRETS_DIR}/smtp_password' }
+  smtp_ca_bundle: { file: '${SECRETS_DIR}/smtp_ca_bundle.pem' }
+  tls_certificate: { file: '${SECRETS_DIR}/tls_certificate.pem' }
+  tls_private_key: { file: '${SECRETS_DIR}/tls_private_key.pem' }

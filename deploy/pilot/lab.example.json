@@ -1,0 +1,17 @@
+{
+  "schema": 1,
+  "approved": false,
+  "lab_id": "unapproved",
+  "owner": "NOT_APPROVED",
+  "hostname": "unapproved-ubuntu-lab",
+  "recovery_id": "NOT_APPROVED",
+  "origin": "https://pilot.example.invalid",
+  "bind_ip": "192.168.247.10",
+  "api_network": "192.168.246.0/24",
+  "root": "/srv/lingaasys360-pilot/unapproved",
+  "ram_gib": 16,
+  "disk_gb": 250,
+  "endpoints": 10,
+  "days": 30,
+  "schema_target": "e6b4a92f7c31"
+}

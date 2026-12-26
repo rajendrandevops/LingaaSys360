@@ -16,6 +16,8 @@ let nextId = 0;
 
 export function ToastProvider({ children }: { children: ReactNode }) {
   const [messages, setMessages] = useState<ToastMessage[]>([]);
+  const [hovered, setHovered] = useState(false);
+  const [focused, setFocused] = useState(false);
   const dismiss = useCallback(
     (id: number) =>
       setMessages((items) => items.filter((item) => item.id !== id)),
@@ -26,16 +28,32 @@ export function ToastProvider({ children }: { children: ReactNode }) {
     setMessages((items) => [...items.slice(-2), { id, message, tone }]);
   }, []);
   useEffect(() => {
-    if (!messages.length) return;
+    if (!messages.length) {
+      setHovered(false);
+      setFocused(false);
+      return;
+    }
+    if (hovered || focused) return;
     const timers = messages.map(({ id }) =>
       window.setTimeout(() => dismiss(id), 4500),
     );
     return () => timers.forEach(window.clearTimeout);
-  }, [messages, dismiss]);
+  }, [messages, dismiss, hovered, focused]);
   return (
     <ToastContext.Provider value={{ notify }}>
       {children}
-      <div className="toast-stack" aria-label="Notifications">
+      <div
+        className="toast-stack"
+        role="region"
+        aria-label="Notifications"
+        onMouseEnter={() => setHovered(true)}
+        onMouseLeave={() => setHovered(false)}
+        onFocusCapture={() => setFocused(true)}
+        onBlurCapture={(event) => {
+          if (!event.currentTarget.contains(event.relatedTarget as Node | null))
+            setFocused(false);
+        }}
+      >
         {messages.map(({ id, message, tone }) => (
           <div
             key={id}

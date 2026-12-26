@@ -23,6 +23,10 @@ export const mapApiDevice=map,mapApiDepartment=v=>v,setManagedDevices=()=>{};
 export class ApiError extends Error {}
 export const apiErrorMessage=e=>e.message;
 export const api={departments:async()=>[department],employees:async()=>[employee],deviceDirectory:async o=>{window.directoryReads.push(o);if(window.state==='loading')return new Promise(()=>{});if(window.state==='error')throw new Error('Synthetic inventory unavailable');const pool=rows.filter(d=>(!o.departmentId||d.department_id===o.departmentId)&&(!o.employeeId||d.employee_id===o.employeeId)&&(!o.q||[d.hostname,d.device_uid,d.employee_name].join(' ').toLowerCase().includes(o.q.toLowerCase())));let items=window.state==='empty'?[]:pool.filter(d=>o.view==='Assigned'?d.employee_id:o.view==='Unassigned'?!d.employee_id:o.view==='Offline'?d.connection_status==='offline':true);return {items,total:items.length,page:o.page,page_size:20,as_of:'2026-11-12T00:00:00Z',counts:{'All Devices':3,Assigned:2,Unassigned:1,Online:2,Offline:1,Stale:0,'Never Connected':0,'Needs Attention':0,Unknown:0}}},deviceById:async id=>{if(window.detailState==='loading')return new Promise(()=>{});if(window.detailState==='error')throw new Error('Synthetic details unavailable');return rows.find(d=>d.id===id)}};
+api.departmentDirectory=async o=>({items:[{...department,status:'active'}],total:1,page:o.page||1,page_size:20,counts:{}});
+api.departmentById=async()=>({...department,status:'active'});
+api.employeeDirectory=async o=>({items:[employee],total:1,page:o.page||1,page_size:20,counts:{}});
+api.getEmployeeById=async()=>({...employee,devices:[]});
 for(const method of ['assignDevice','unassignDevice','revokeAgentCredential'])api[method]=async(...args)=>{window.fixtureCalls.push({method,args});throw new Error('Synthetic write not permitted in layout fixtures')};
 `;
 require(path.join(root,'node_modules/esbuild')).build({stdin:{contents:`
@@ -308,9 +312,11 @@ def main():
                     "Synthetic"
                 )
                 page.wait_for_function("directoryReads.some(o=>o.q==='Synthetic')")
+                page.get_by_role("combobox", name="Department", exact=True).focus()
                 page.get_by_role(
                     "combobox", name="Department", exact=True
                 ).select_option("dep")
+                page.get_by_role("combobox", name="Employee", exact=True).focus()
                 page.get_by_role("combobox", name="Employee", exact=True).select_option(
                     "employee"
                 )

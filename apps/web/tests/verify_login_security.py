@@ -343,7 +343,7 @@ def quality(base):
                 expect(page.get_by_text("Welcome back", exact=True)).to_have_count(0)
                 expect(
                     page.get_by_text(
-                        "Sign in to the LingaaSys360 administration console.",
+                        "Sign in to the LingaaSys∞ administration console.",
                         exact=True,
                     )
                 ).to_have_count(0)

@@ -1,3 +1,4 @@
+import { brandingModule } from './branding-fixture.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
@@ -117,6 +118,8 @@ test('login following a cleared manual return route opens Dashboard', async () =
     {
       window,
       require: (name) => {
+        if (name === '../lib/branding' || name === './lib/branding')
+          return brandingModule;
         if (name.endsWith('.css')) return {};
         if (name === '../lib/tabs')
           return {
@@ -211,6 +214,8 @@ test('saving recovery codes continues required password recovery without request
     {
       window: { location },
       require: (name) => {
+        if (name === '../lib/branding' || name === './lib/branding')
+          return brandingModule;
         if (name.endsWith('.css')) return {};
         if (name === '../lib/tabs')
           return {
@@ -327,6 +332,8 @@ test('My Account routes show one section and keep password and MFA controls reac
         URLSearchParams,
         window: { location: { hash } },
         require: (name) => {
+          if (name === '../lib/branding' || name === './lib/branding')
+            return brandingModule;
           if (name.endsWith('.css')) return {};
           if (name === '../lib/tabs')
             return {
@@ -442,6 +449,8 @@ for (const scenario of ['display', 'username', 'rejected']) {
         URLSearchParams,
         window: { location },
         require: (name) => {
+          if (name === '../lib/branding' || name === './lib/branding')
+            return brandingModule;
           if (name.endsWith('.css')) return {};
           if (name === '../lib/tabs')
             return {

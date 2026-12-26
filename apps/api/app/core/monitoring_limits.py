@@ -13,12 +13,16 @@ class MonitoringBodyLimit:
             return await self.app(scope, receive, send)
         path = scope.get("path", "")
         budget = (
-            32 * 1024
+            8 * 1024
+            if path.startswith("/api/v1/installer-lifecycle/")
+            else 5 * 1024 * 1024 + 64 * 1024
+            if path == "/api/v1/settings/organization/logo"
+            else 32 * 1024
             if path.startswith(("/api/v1/auth/webauthn/", "/api/v1/auth/challenge/webauthn/"))
             else 3 * 1024 * 1024
-            if path == "/api/v1/monitoring/screenshots"
+            if path in {"/api/v1/monitoring/screenshots", "/api/v1/agent/monitoring/screenshots"}
             else 256 * 1024
-            if path == "/api/v1/monitoring/observations"
+            if path in {"/api/v1/monitoring/observations", "/api/v1/agent/monitoring/activity"}
             else 16 * 1024
             if path.startswith(
                 ("/api/v1/monitoring/access-grants", "/api/v1/attendance/", "/api/v1/live-view/")
@@ -32,6 +36,15 @@ class MonitoringBodyLimit:
             "message": "Request exceeds the endpoint resource limit",
         }
         headers = dict(scope.get("headers", []))
+        if (
+            path.startswith("/api/v1/agent/monitoring/")
+            and headers.get(b"content-type", b"").split(b";", 1)[0].strip().lower()
+            != b"application/json"
+        ):
+            return await JSONResponse(
+                {"error": {"code": "content_type_invalid", "message": "Use application/json"}},
+                status_code=415,
+            )(scope, receive, send)
         try:
             advertised = int(headers.get(b"content-length", b"0"))
         except ValueError:

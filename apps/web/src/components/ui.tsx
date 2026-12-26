@@ -1,4 +1,5 @@
 import type { ReactNode } from 'react';
+import { PRODUCT_LOGO, PRODUCT_NAME, PRODUCT_TAGLINE } from '../lib/branding';
 
 const paths = {
   live: (
@@ -207,11 +208,11 @@ export function Icon({ name, size = 20 }: { name: IconName; size?: number }) {
   );
 }
 
-/** The approved raster artwork, with CSS-only whitespace/symbol framing. */
+/** Original approved PNG; responsive containment never edits or crops the artwork. */
 export function BrandLogo({
   symbol = false,
   src,
-  organizationName = 'LingaaSys360',
+  organizationName = PRODUCT_NAME,
 }: {
   symbol?: boolean;
   src?: string | null;
@@ -219,17 +220,17 @@ export function BrandLogo({
 }) {
   return (
     <span
-      className={`brand-logo${symbol && !src ? ' brand-logo--symbol' : ''}${src ? ' brand-logo--custom' : ''}`}
+      className={`brand-logo${symbol && !src ? ' brand-logo--symbol' : ''}${src ? ' brand-logo--custom' : ' brand-logo--official'}`}
     >
       <img
-        src={src || '/brand/lingaasys360-logo.png'}
+        src={src || PRODUCT_LOGO}
         alt={
           src
             ? `${organizationName} logo`
-            : 'LingaaSys360 — CREATING SYSTEMS FOR HUMANITY'
+            : `${PRODUCT_NAME} — ${PRODUCT_TAGLINE}`
         }
-        width={2048}
-        height={682}
+        width={2172}
+        height={724}
         decoding="async"
         fetchPriority="high"
       />

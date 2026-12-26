@@ -1,0 +1,13 @@
+cmake_minimum_required(VERSION 3.25)
+project(LingaaSysManagedLifecycleCA LANGUAGES CXX)
+if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
+  message(FATAL_ERROR "Reviewed Windows x64 MSVC/SDK toolchain required; no fallback/download")
+endif()
+add_library(LingaaSysManagedLifecycleCA SHARED
+  ManagedLifecycleCA.cpp NativePeer.cpp NativePermit.cpp ManagedLifecycleCA.def)
+target_compile_features(LingaaSysManagedLifecycleCA PRIVATE cxx_std_17)
+target_compile_definitions(LingaaSysManagedLifecycleCA PRIVATE UNICODE _UNICODE _WIN32_WINNT=0x0A00)
+target_compile_options(LingaaSysManagedLifecycleCA PRIVATE /W4 /WX /GS /guard:cf /sdl)
+target_link_options(LingaaSysManagedLifecycleCA PRIVATE /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA /guard:cf /DEPENDENTLOADFLAG:0x800)
+set_property(TARGET LingaaSysManagedLifecycleCA PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+target_link_libraries(LingaaSysManagedLifecycleCA PRIVATE msi bcrypt wintrust crypt32 advapi32 shell32 ole32)

@@ -1,0 +1,12 @@
+# Explicit opt-in only. Combine AFTER compose.yaml; production defaults are unchanged.
+services:
+  backend:
+    environment:
+      DEPLOYMENT_MODE: staging-ip
+      DEPLOY_STAGING_HTTPS_IP: ${STAGING_HTTPS_IP:?Set the exact approved private staging IP}
+    secrets: [tls_certificate]
+  maintenance:
+    environment:
+      DEPLOYMENT_MODE: staging-ip
+      DEPLOY_STAGING_HTTPS_IP: ${STAGING_HTTPS_IP:?Set the exact approved private staging IP}
+    secrets: [tls_certificate]

@@ -1,0 +1,4 @@
+# Only this new host's generated outputs; preserve existing TrustProbe artifacts.
+/obj/OperationalBrokerHost/
+/obj/OperationalBrokerHost.csproj.nuget.*
+/obj/Debug/**/OperationalBrokerHost.*

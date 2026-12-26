@@ -12,6 +12,8 @@ from app.domains.departments.router import router as departments_router
 from app.domains.devices.router import router as devices_router
 from app.domains.governance.router import router as governance_router
 from app.domains.health import router as health_router
+from app.domains.installer_lifecycle.router import router as installer_lifecycle_router
+from app.domains.monitoring.device_ingestion import router as device_monitoring_router
 from app.domains.monitoring.foundation_router import capability_router
 from app.domains.monitoring.foundation_router import router as monitoring_foundation_router
 from app.domains.monitoring.router import router as monitoring_router
@@ -48,17 +50,27 @@ def create_app() -> FastAPI:
     @application.middleware("http")
     async def protect_authentication_responses(request, call_next):
         response = await call_next(request)
-        if request.url.path.startswith(
-            (
-                "/api/v1/auth/",
-                "/api/v1/governance/",
-                "/api/v1/monitoring/",
-                "/api/v1/attendance/",
-                "/api/v1/live-view/",
-                "/api/v1/productivity/",
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Referrer-Policy"] = "same-origin"
+        path = request.url.path
+        if path == "/api/v1" or path.startswith("/api/v1/"):
+            # API data/downloads do not execute scripts or host child documents.
+            # Swagger's separate development document is not governed by this policy.
+            response.headers["Content-Security-Policy"] = (
+                "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
             )
-        ):
-            response.headers["Cache-Control"] = "no-store"
+            public_logo = (
+                path == "/api/v1/public/organization/logo"
+                and request.method in {"GET", "HEAD"}
+                and response.status_code in {200, 304}
+            )
+            cache_directives = {
+                directive.strip().lower()
+                for directive in response.headers.get("Cache-Control", "").split(",")
+            }
+            if not public_logo and "no-store" not in cache_directives:
+                response.headers["Cache-Control"] = "no-store"
         return response
 
     install_error_handlers(application)
@@ -71,11 +83,13 @@ def create_app() -> FastAPI:
     application.include_router(departments_router, prefix=prefix)
     application.include_router(devices_router, prefix=prefix)
     application.include_router(agent_artifacts_router, prefix=prefix)
+    application.include_router(installer_lifecycle_router, prefix=prefix)
     application.include_router(productivity_router, prefix=prefix)
     application.include_router(policies_router, prefix=prefix)
     application.include_router(monitoring_router, prefix=prefix)
     application.include_router(monitoring_foundation_router, prefix=prefix)
     application.include_router(capability_router, prefix=prefix)
+    application.include_router(device_monitoring_router, prefix=prefix)
     application.include_router(search_router, prefix=prefix)
     application.include_router(governance_router, prefix=prefix)
     return application

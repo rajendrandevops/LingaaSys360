@@ -90,6 +90,8 @@ def test_authorized_admin_can_list_published_artifacts(authenticated, monkeypatc
     root = configure_artifacts(monkeypatch, tmp_path, [published_record()])
     content = b"test artifact bytes"
     (root / "LingaaSys360Agent-0.1.0-x64.msi").write_bytes(content)
+    from test_release_approval_phase2i import approve_synthetic_release
+    approve_synthetic_release(monkeypatch, root)
     response = client.get("/api/v1/agent-artifacts", headers=headers)
     assert response.status_code == 200
     data = response.json()["data"]
@@ -136,6 +138,8 @@ def test_download_uses_authoritative_filename_checksum_and_safe_headers(authenti
     root = configure_artifacts(monkeypatch, tmp_path, [published_record()])
     content = b"real test artifact bytes"
     (root / "LingaaSys360Agent-0.1.0-x64.msi").write_bytes(content)
+    from test_release_approval_phase2i import approve_synthetic_release
+    approve_synthetic_release(monkeypatch, root)
     response = client.get("/api/v1/agent-artifacts/windows-x64-0.1.0-msi/download", headers=headers)
     assert response.status_code == 200
     assert response.content == content
@@ -163,5 +167,5 @@ def test_only_expected_platform_architecture_metadata_returned(authenticated, mo
     data = client.get("/api/v1/agent-artifacts", headers=headers).json()["data"]
     assert [item["id"] for item in data] == ["windows"]
     assert set(data[0]).issubset(
-        {"id", "platform", "architecture", "version", "filename", "size", "sha256", "status", "created_at", "published_at"}
+        {"id", "platform", "architecture", "version", "filename", "size", "sha256", "status", "created_at", "published_at", "release_approved"}
     )

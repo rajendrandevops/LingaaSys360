@@ -37,6 +37,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--token",
         help="Development/automation only. Prefer prompt/stdin because command lines may expose tokens.",
     )
+    enroll.add_argument(
+        "--replace-credential",
+        action="store_true",
+        help="Use the enrolled identity/server with an administrator-issued replacement token.",
+    )
     run = subcommands.add_parser("run", help="Run the heartbeat loop")
     run.add_argument("--once", action="store_true", help="Send one heartbeat and exit")
     service = subcommands.add_parser("service", help="Manage the Windows Service")
@@ -82,6 +87,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     config = config_from_args(args)
     if args.command == "enroll":
+        if args.replace_credential:
+            return enroll_console(
+                config=config, token=args.token, replace_existing=True
+            )
         return enroll_console(config=config, token=args.token)
     if args.command == "run":
         return run_console(config=config, once=args.once)
@@ -105,7 +114,9 @@ def main(argv: list[str] | None = None) -> int:
             state_store = StateStore(config.state_dir)
             state = state_store.load()
             if not state.enrolled or not state.device_id:
-                print("This endpoint is not enrolled; no authorized removal is available.")
+                print(
+                    "This endpoint is not enrolled; no authorized removal is available."
+                )
                 return 2
             confirmation = input(
                 f"To remove enrolled endpoint {state.device_id}, type REMOVE {state.device_id}: "
@@ -113,7 +124,9 @@ def main(argv: list[str] | None = None) -> int:
             if confirmation != f"REMOVE {state.device_id}":
                 print("Removal cancelled; local identity and service were not changed.")
                 return 1
-            authorization_code = getpass.getpass("Endpoint-specific authorization code: ")
+            authorization_code = getpass.getpass(
+                "Endpoint-specific authorization code: "
+            )
             credential_store = default_credential_store(config.state_dir)
             transport = UrlLibTransport(
                 base_url=state.server_url or config.normalized_server_url(),

@@ -108,13 +108,32 @@ def contract():
     return module
 
 
+def reviewed_migrations(contract):
+    """Unit fixtures model the approved e6 target, not an approval of repo head."""
+    paths = {}
+    for path in sorted(MIGRATIONS.glob("*.py")):
+        for node in ast.parse(path.read_text(encoding="utf-8-sig")).body:
+            targets = (
+                node.targets
+                if isinstance(node, ast.Assign)
+                else [node.target]
+                if isinstance(node, ast.AnnAssign)
+                else []
+            )
+            if any(
+                isinstance(target, ast.Name) and target.id == "revision"
+                for target in targets
+            ):
+                revision = ast.literal_eval(node.value)
+                assert revision not in paths
+                paths[revision] = path
+    return [paths[revision] for revision in contract.REVIEWED_CHAIN]
+
+
 @pytest.fixture
 def graph(contract):
     return contract.parse_migration_graph(
-        [
-            path.read_text(encoding="utf-8-sig")
-            for path in sorted(MIGRATIONS.glob("*.py"))
-        ]
+        [path.read_text(encoding="utf-8-sig") for path in reviewed_migrations(contract)]
     )
 
 
@@ -216,9 +235,7 @@ def test_duplicate_migration_ids_are_ambiguous(contract):
 
 
 def test_graph_parser_never_executes_migration_bodies(contract):
-    sources = [
-        p.read_text(encoding="utf-8-sig") for p in sorted(MIGRATIONS.glob("*.py"))
-    ]
+    sources = [p.read_text(encoding="utf-8-sig") for p in reviewed_migrations(contract)]
     sources[0] += "\nraise AssertionError('Migration code must not execute')\n"
     assert (
         contract.validate_repository_graph(contract.parse_migration_graph(sources))
@@ -338,7 +355,7 @@ def verifier(tmp_path, monkeypatch, contract):
     (root / "scripts/recovery_revision_contract.py").write_bytes(CONTRACT.read_bytes())
     migrations = root / "apps/api/migrations/versions"
     migrations.mkdir(parents=True)
-    for path in MIGRATIONS.glob("*.py"):
+    for path in reviewed_migrations(contract):
         (migrations / path.name).write_bytes(path.read_bytes())
     run_id = "a" * 32
     data = root / "dist" / ("phase4d-pg-" + run_id) / "data"
@@ -411,6 +428,50 @@ def verifier(tmp_path, monkeypatch, contract):
                     else "fixture"
                 )
                 return Cursor([(content,)])
+            if "FROM pg_catalog.pg_trigger t" in text:
+                internal = "t.tgisinternal" in text and "NOT t.tgisinternal" not in text
+                if (
+                    self.phase == "restored"
+                    and options.get("catalog_trigger_missing")
+                    and not internal
+                ):
+                    return Cursor([])
+                enabled = "O"
+                if (
+                    self.phase == "restored"
+                    and options.get(
+                        "catalog_internal_disabled"
+                        if internal
+                        else "catalog_trigger_disabled"
+                    )
+                ) or (
+                    self.phase == "after"
+                    and options.get("catalog_source_trigger_disabled")
+                ):
+                    enabled = "D"
+                return Cursor(
+                    [
+                        (
+                            "fixture_table",
+                            "fixture_guard",
+                            enabled,
+                            "stable trigger definition",
+                        )
+                    ]
+                )
+            if "FROM pg_catalog.pg_proc p" in text:
+                body = (
+                    "altered body"
+                    if self.phase == "restored" and options.get("catalog_routine_body")
+                    else "original body"
+                )
+                owner = (
+                    "other_owner"
+                    if self.phase == "restored"
+                    and options.get("catalog_routine_privileges")
+                    else "phase4b_fixture"
+                )
+                return Cursor([("fixture_guard", "", body, owner)])
             if text.startswith("SELECT content_ciphertext"):
                 value = b"tampered" if options.get("media_changed") else b"ciphertext"
                 return Cursor([(value,)])
@@ -520,6 +581,47 @@ def test_verifier_reports_observed_current_revision_with_explicit_synthetic_scop
         "pg_dump.exe",
         "pg_restore.exe",
     ]
+
+
+def test_actual_unqualified_repository_graph_is_refused_before_native_work(verifier):
+    for path in MIGRATIONS.glob("*.py"):
+        (verifier.migrations / path.name).write_bytes(path.read_bytes())
+    with pytest.raises(ValueError, match="requires review"):
+        verifier.run()
+    assert verifier.calls == []
+    assert json.loads(verifier.result.read_text())["status"] == "incomplete"
+
+
+@pytest.mark.parametrize("revision", ["f4a83b29d610", "a2m2026112301", "a2n2026112301"])
+@pytest.mark.parametrize(
+    "field", ["source_revisions", "restored_revisions", "source_after_revisions"]
+)
+def test_unqualified_installer_revisions_never_become_recovery_approval(
+    contract, graph, evidence, field, revision
+):
+    evidence[field] = (revision,)
+    with pytest.raises(contract.RecoveryContractError):
+        contract.validate_recovery_evidence(graph, evidence)
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "catalog_trigger_missing",
+        "catalog_trigger_disabled",
+        "catalog_internal_disabled",
+        "catalog_routine_body",
+        "catalog_routine_privileges",
+        "catalog_source_trigger_disabled",
+    ],
+)
+def test_catalog_drift_cannot_certify_a_restore(verifier, failure):
+    verifier.options[failure] = True
+    with pytest.raises(ValueError):
+        verifier.run()
+    result = json.loads(verifier.result.read_text())
+    assert result["status"] == "incomplete"
+    assert "native_round_trip" not in result
 
 
 @pytest.mark.parametrize(
